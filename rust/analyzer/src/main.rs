@@ -106,8 +106,11 @@ fn stats(records: &[MetricRecord]) -> Option<(f64, f64)> {
 }
 
 fn alert_type(region: &str) -> String {
-    if region.to_ascii_lowercase().contains("d2h") {
+    let region = region.to_ascii_lowercase();
+    if region.contains("d2h") {
         "d2h_slow_node".to_string()
+    } else if region.contains("h2d") {
+        "h2d_slow_node".to_string()
     } else {
         "compute_slow_node".to_string()
     }
@@ -275,5 +278,12 @@ mod tests {
         let z = (values[3].elapsed_ms - med) / (1.4826 * mad);
         assert!(ratio > 1.1);
         assert!(z > 5.0);
+    }
+
+    #[test]
+    fn transfer_regions_have_directional_alert_types() {
+        assert_eq!(alert_type("optimizer_d2h"), "d2h_slow_node");
+        assert_eq!(alert_type("optimizer_h2d"), "h2d_slow_node");
+        assert_eq!(alert_type("mlp_compute"), "compute_slow_node");
     }
 }

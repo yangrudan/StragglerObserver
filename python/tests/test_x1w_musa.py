@@ -1,6 +1,15 @@
+import contextlib
+import sys
+import types
 import unittest
+from unittest.mock import patch
 
-from megatron_straggler_patch.platforms.x1w_musa import _checkpoint_bytes, _wrap_checkpoint_preload
+from megatron_straggler_patch.platforms.x1w_musa import (
+    _checkpoint_bytes,
+    _optimizer_bytes,
+    _wrap_checkpoint_preload,
+    _wrap_optimizer_h2d_registration,
+)
 
 
 class FakeTensor:
@@ -15,6 +24,55 @@ class FakeTensor:
         return self.bytes_per_element
 
 
+class FakeOptimizer:
+    def __init__(self):
+        self.param_groups = [{"params": [FakeTensor(8, 4), FakeTensor(3, 2)]}]
+        self.hooks = []
+
+    def register_step_post_hook(self, hook):
+        self.hooks.append(hook)
+
+
+class FakeStream:
+    def __init__(self, calls):
+        self.calls = calls
+
+    def wait_stream(self, stream):
+        self.calls.append(("wait", stream))
+
+
+class FakeCuda:
+    def __init__(self, calls):
+        self.calls = calls
+
+    def current_stream(self):
+        return "default"
+
+    @contextlib.contextmanager
+    def stream(self, stream):
+        self.calls.append(("enter", stream))
+        try:
+            yield
+        finally:
+            self.calls.append(("exit", stream))
+
+
+class FakeDetector:
+    def __init__(self, calls):
+        self.calls = calls
+
+    def claim_region(self, region, require_execution_context=False):
+        self.calls.append(("claim", region, require_execution_context))
+        return "ticket"
+
+    def start_claimed(self, ticket):
+        self.calls.append(("start", ticket))
+        return "active"
+
+    def finish_claimed(self, active, work_units):
+        self.calls.append(("finish", active, work_units))
+
+
 class TestX1WMusaAdapter(unittest.TestCase):
     def test_checkpoint_bytes_ignores_malformed_entries(self):
         buckets = [
@@ -22,6 +80,54 @@ class TestX1WMusaAdapter(unittest.TestCase):
             ("malformed",),
         ]
         self.assertEqual(_checkpoint_bytes(buckets), 38)
+
+    def test_optimizer_bytes_ignores_malformed_params(self):
+        optimizer = FakeOptimizer()
+        optimizer.param_groups[0]["params"].append(object())
+        self.assertEqual(_optimizer_bytes(optimizer), 38)
+
+    def test_optimizer_h2d_events_bracket_existing_copy_hook(self):
+        calls = []
+        optimizer = FakeOptimizer()
+
+        class HybridOptimizer:
+            def _register_param_copy_back_gpu_hook(self):
+                for sub_optimizer in self.cpu_optimizers:
+                    sub_optimizer.register_step_post_hook(
+                        lambda _optimizer, _args, _kwargs: calls.append(("copy",))
+                    )
+
+        owner = HybridOptimizer()
+        owner.cpu_optimizers = [optimizer]
+        owner._h2d_stream = FakeStream(calls)
+        detector = FakeDetector(calls)
+        fake_torch = types.SimpleNamespace(cuda=FakeCuda(calls))
+
+        with patch(
+            "megatron_straggler_patch.platforms.x1w_musa.get_detector",
+            return_value=detector,
+        ), patch.dict(sys.modules, {"torch": fake_torch}):
+            self.assertTrue(_wrap_optimizer_h2d_registration(HybridOptimizer))
+            owner._register_param_copy_back_gpu_hook()
+            self.assertEqual(len(optimizer.hooks), 3)
+            for hook in optimizer.hooks:
+                hook(optimizer, (), {})
+
+        self.assertEqual(
+            [call[0] for call in calls],
+            [
+                "claim",
+                "wait",
+                "enter",
+                "start",
+                "exit",
+                "copy",
+                "enter",
+                "finish",
+                "exit",
+            ],
+        )
+        self.assertEqual(calls[-2], ("finish", "active", 38))
 
     def test_checkpoint_wrapper_preserves_staticmethod(self):
         class Writer:

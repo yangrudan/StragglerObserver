@@ -40,6 +40,15 @@ class PendingSample:
     first_seen: float
 
 
+@dataclass
+class ActiveSample:
+    """A claimed sample whose start Event has already been recorded."""
+
+    ticket: SamplingTicket
+    start_event: Any
+    stop_event: Any
+
+
 class AsyncEventSampler:
     """Rotate one sample per region across micro-batches and local call sites."""
 
@@ -134,37 +143,51 @@ class AsyncEventSampler:
             if ticket.window_id == self.window_id:
                 self._captured_regions.discard(ticket.region)
 
+    def start(self, ticket: SamplingTicket) -> ActiveSample | None:
+        """Create both Events and record the start Event on the current stream."""
+        try:
+            active = ActiveSample(
+                ticket=ticket,
+                start_event=self.provider.create_event(),
+                stop_event=self.provider.create_event(),
+            )
+            self.provider.record(active.start_event)
+            return active
+        except Exception:
+            self._release(ticket)
+            return None
+
+    def finish(self, active: ActiveSample, work_units: int = 0) -> None:
+        """Record the stop Event on the current stream and enqueue the sample."""
+        try:
+            self.provider.record(active.stop_event)
+            pending = PendingSample(
+                ticket=active.ticket,
+                work_units=max(0, int(work_units)),
+                start_event=active.start_event,
+                stop_event=active.stop_event,
+                first_seen=time.monotonic(),
+            )
+            with self._lock:
+                if len(self._pending) >= self.queue_capacity:
+                    self.dropped_queue_full += 1
+                else:
+                    self._pending.append(pending)
+        except Exception:
+            self.query_failures += 1
+
     @contextlib.contextmanager
     def measure(self, ticket: SamplingTicket, work_units: int = 0) -> Iterator[None]:
         """Record Events around a previously claimed call."""
-        try:
-            start_event = self.provider.create_event()
-            stop_event = self.provider.create_event()
-            self.provider.record(start_event)
-        except Exception:
-            self._release(ticket)
+        active = self.start(ticket)
+        if active is None:
             yield
             return
 
         try:
             yield
         finally:
-            try:
-                self.provider.record(stop_event)
-                pending = PendingSample(
-                    ticket=ticket,
-                    work_units=max(0, int(work_units)),
-                    start_event=start_event,
-                    stop_event=stop_event,
-                    first_seen=time.monotonic(),
-                )
-                with self._lock:
-                    if len(self._pending) >= self.queue_capacity:
-                        self.dropped_queue_full += 1
-                    else:
-                        self._pending.append(pending)
-            except Exception:
-                self.query_failures += 1
+            self.finish(active, work_units)
 
     def advance_window(self) -> None:
         """Advance the sampling window and request one delayed query pass."""

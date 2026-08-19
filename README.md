@@ -4,12 +4,13 @@
 `StragglerDetector`、上下文管理器及 `--log-straggler` 入口，但不再执行
 world collective、world barrier、设备同步或 rank 0 汇总，也不依赖 pynvml。
 
-第一阶段只定位节点级计算慢和 D2H 慢。默认计时区间不包含通信：
+第一阶段只定位节点级计算慢、D2H 慢和 H2D 慢。默认计时区间不包含通信：
 
 - `MLP.forward`：`mlp_compute`
 - `TEGroupedMLP.forward`：`local_expert_compute`
 - `ChunkOffloadHandler.offload`：`activation_d2h`
 - `HybridDeviceOptimizer._set_sub_optimizer_grads`：`optimizer_d2h`
+- X1W CPU optimizer 参数回拷 hook：`optimizer_h2d`
 
 原有包围整段 `model(...)` 的 `with stimer` 默认是空操作，因为该区间包含
 PP/EP 通信。只有显式设置 `MCORE_STRAGGLER_COMPAT_CONTEXT_REGION` 才会恢复
@@ -148,6 +149,7 @@ import musa_patch
 → 安装通用 StragglerDetector 和 compute hooks
 → 向 megatron.training.training 与 musa_patch.training 注入同一个 stimer
 → 安装 X1W async-checkpoint D2H hook
+→ 安装 X1W CPU optimizer H2D hook
 → 执行原训练入口
 ```
 
@@ -187,6 +189,20 @@ python -m megatron_straggler_patch.x1w_launcher \
 `tensor.to("cpu", non_blocking=False)`。这个 region 不属于 micro-batch，执行元数据
 字段为 `-1/0`；Event 在下一个 log window 才 query。
 
+`optimizer_h2d` 不包围整个 optimizer step。适配层在
+`HybridDeviceOptimizer._register_param_copy_back_gpu_hook()` 注册的平台原生
+CPU 参数回拷 post-hook 前后各注册一个轻量 post-hook，并在相同 `_h2d_stream`
+上记录 Event：
+
+```text
+H2D stream wait dependency → start Event → non_blocking CPU→MUSA copies → stop Event
+```
+
+依赖等待先于 start Event 入队，因此 elapsed time 不包含上游默认 stream 的计算；
+stop Event 仍延迟到后续 log window 非阻塞 query。每个窗口只采第一个命中的 CPU
+sub-optimizer，`work_units` 是该 sub-optimizer 回拷参数的总字节数。未启用 optimizer
+CPU offload 时不会产生这个 region。
+
 在训练前可运行单设备真机探测：
 
 ```bash
@@ -221,8 +237,8 @@ export MCORE_STRAGGLER_EXTRA_HOOKS='[
 ```
 
 判断需同时满足相对中位数倍率、MAD robust-z 和连续窗口次数，避免把一次抖动
-直接判为慢节点。D2H region 输出 `d2h_slow_node`，其余输出
-`compute_slow_node`。后续可由日志采集系统消费 stdout，再关联 MUSA 频率、温度、
+直接判为慢节点。D2H region 输出 `d2h_slow_node`，H2D region 输出
+`h2d_slow_node`，其余输出 `compute_slow_node`。后续可由日志采集系统消费 stdout，再关联 MUSA 频率、温度、
 ECC、PCIe/NUMA 等硬件遥测。
 
 ## 性能与失效边界

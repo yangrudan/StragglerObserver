@@ -10,7 +10,7 @@ from typing import Any
 
 from .device import TorchEventProvider
 from .protocol import Topology
-from .sampler import AsyncEventSampler, SamplingTicket
+from .sampler import ActiveSample, AsyncEventSampler, SamplingTicket
 from .sink import UnixDatagramSink
 
 logger = logging.getLogger(__name__)
@@ -111,6 +111,18 @@ class StragglerDetector:
         if not self._enabled or self._sampler is None:
             return contextlib.nullcontext()
         return self._sampler.measure(ticket, work_units)
+
+    def start_claimed(self, ticket: SamplingTicket) -> ActiveSample | None:
+        """Record a claimed sample's start Event on the caller's current stream."""
+        if not self._enabled or self._sampler is None:
+            return None
+        return self._sampler.start(ticket)
+
+    def finish_claimed(self, active: ActiveSample, work_units: int = 0) -> None:
+        """Record a split sample's stop Event on the caller's current stream."""
+        if not self._enabled or self._sampler is None:
+            return
+        self._sampler.finish(active, work_units)
 
     def measure_region(self, region: str, work_units: int = 0):
         ticket = self.claim_region(region)

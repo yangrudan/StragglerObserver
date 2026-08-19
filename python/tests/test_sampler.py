@@ -97,6 +97,25 @@ class TestAsyncEventSampler(unittest.TestCase):
         finally:
             sampler.close()
 
+    def test_split_start_finish_supports_separate_stream_callbacks(self):
+        sampler, provider, sink = self.make_sampler()
+        try:
+            ticket = sampler.claim("optimizer_h2d")
+            self.assertIsNotNone(ticket)
+            active = sampler.start(ticket)
+            self.assertIsNotNone(active)
+            provider.clock += 7.5
+            sampler.finish(active, 4096)
+
+            sampler.advance_window()
+            wait_for_payloads(sink, 1)
+            record = json.loads(sink.payloads[0])
+            self.assertEqual(record["region"], "optimizer_h2d")
+            self.assertEqual(record["elapsed_ms"], 10.0)
+            self.assertEqual(record["work_units"], 4096)
+        finally:
+            sampler.close()
+
     def test_not_ready_event_is_retried_only_on_later_window(self):
         sampler, provider, sink = self.make_sampler()
         try:
