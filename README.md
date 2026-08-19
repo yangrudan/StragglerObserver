@@ -1,0 +1,256 @@
+# Straggler Observer
+
+这是一个与 Megatron-LM 源码解耦的低开销慢节点检测原型。它保留
+`StragglerDetector`、上下文管理器及 `--log-straggler` 入口，但不再执行
+world collective、world barrier、设备同步或 rank 0 汇总，也不依赖 pynvml。
+
+第一阶段只定位节点级计算慢和 D2H 慢。默认计时区间不包含通信：
+
+- `MLP.forward`：`mlp_compute`
+- `TEGroupedMLP.forward`：`local_expert_compute`
+- `ChunkOffloadHandler.offload`：`activation_d2h`
+- `HybridDeviceOptimizer._set_sub_optimizer_grads`：`optimizer_d2h`
+
+原有包围整段 `model(...)` 的 `with stimer` 默认是空操作，因为该区间包含
+PP/EP 通信。只有显式设置 `MCORE_STRAGGLER_COMPAT_CONTEXT_REGION` 才会恢复
+对兼容上下文的采样。
+
+## 架构
+
+每个训练 rank、每个 region、每个采样窗口最多记录两个 accelerator Event。
+窗口 N 只记录 Event；`stimer.report()` 推进到窗口 N+1 时才唤醒后台线程，对
+窗口 N 的 Event 做一次非阻塞 `Event.query()`。若未完成，就推迟到再下一个窗口，
+不再定时轮询，也绝不调用 `synchronize()`。
+完成后的单条 JSON 指标通过非阻塞 Unix datagram 发给本机 Rust Agent。
+Agent 批量转发到独立 Rust Analyzer，Analyzer 按同构 cohort 比较并输出 JSON 告警。
+
+```text
+training ranks --UDS--> one node-agent per host --UDP--> analyzer
+       |                                               |
+       +-- no collective / no barrier                  +-- JSON alert
+```
+
+Agent 和 Analyzer 使用 Rust 是合适的：常驻内存和调度抖动小、单二进制部署，
+并且与训练 Python 解释器和 GIL 隔离。accelerator Event 仍必须在训练进程内
+记录，因此 rank 侧保留很薄的 Python 层。
+
+## 构建
+
+```bash
+cd /home/yang/135-data/data/a100-megatron/straggler-observer/rust
+cargo build --release --workspace
+
+cd ../python
+python -m pip install --no-deps -e .
+```
+
+也可以不安装 Python 包，直接把 `python/src` 加入 `PYTHONPATH`。
+
+## 11904 卡部署参数
+
+`tp1-pp31-ep8-cp1` 下，训练数据并行大小是
+`11904 / (TP * PP * CP) = 11904 / 31 = 384`。EP=8 在这个 DP 轴内切分，
+所以 Expert DP 是 `384 / 8 = 48`。同一个 `pp_rank + ep_rank` 的同构
+Analyzer cohort 不是 248，而是 48 个 Expert-DP 副本。
+
+普通固定 batch 配置的 micro-batch 数为
+`global_batch_size / (micro_batch_size * 384)`；实际实现从每次
+`schedules.forward_step()` 的 `num_microbatches` 和 `current_microbatch` 读取，
+因此也支持 ramp-up batch size。cohort 进一步固定
+`region + layout + work_units + iteration + microbatch + vp_stage + call_index`：
+
+```bash
+/opt/straggler/bin/straggler-analyzer \
+  --bind 10.0.0.10:39091 \
+  --expected-per-cohort 48 \
+  --min-samples 36 \
+  --ratio-threshold 1.10 \
+  --robust-z-threshold 5.0 \
+  --history-windows 5 \
+  --required-bad-windows 3
+```
+
+Analyzer 最好运行在训练作业之外的可观测/管理节点。若只能放在训练节点，
+应绑定 CPU 和内存资源，并避免与 rank 争用核心。它不需要 GPU/MUSA。
+
+每台训练节点启动一个 Agent，所有本机 rank 共用一个 socket：
+
+```bash
+export MCORE_STRAGGLER_SOCKET=/tmp/straggler-${SLURM_JOB_ID}.sock
+/opt/straggler/bin/straggler-node-agent \
+  --socket-path "$MCORE_STRAGGLER_SOCKET" \
+  --analyzer-addr 10.0.0.10:39091 \
+  --batch-size 64 \
+  --flush-ms 250 &
+```
+
+在 Slurm 中应使用“每节点一个 task”的独立 step 或 prolog 启动 Agent；不要让
+每个 GPU rank 各启动一个 Agent。Agent/Analyzer 异常只会丢观测数据，不会
+回压或中止训练。
+
+## 启动未修改的 Megatron 入口
+
+Patch 必须早于 `pretrain_gpt.py` 导入，因为原入口在模块加载时保存了
+`StragglerDetector` 实例。推荐使用 launcher：
+
+```bash
+export PYTHONPATH=/home/yang/135-data/data/a100-megatron/straggler-observer/python/src:$PYTHONPATH
+export MCORE_STRAGGLER_SOCKET=/tmp/straggler-${SLURM_JOB_ID}.sock
+export MCORE_STRAGGLER_MODEL_LAYOUT_SIGNATURE=tp1-pp31-ep8-cp1-v1
+export MCORE_STRAGGLER_SAMPLE_EVERY_WINDOWS=1
+export MCORE_STRAGGLER_QUEUE_CAPACITY=32
+export MCORE_STRAGGLER_EVENT_TIMEOUT_SECONDS=30
+
+python -m megatron_straggler_patch.launcher \
+  /path/to/Megatron-LM/pretrain_gpt.py \
+  --log-straggler \
+  <其余原训练参数>
+```
+
+`--disable-straggler-on-startup` 在当前无控制端口实现中表示全程关闭，不要同时
+使用。现有 `--straggler-ctrlr-port` 和 `--straggler-minmax-count` 仅为 CLI/API
+兼容保留，不参与新分析。
+
+## Micro-batch 和本地调用点轮转
+
+外置 patch 只包装 `schedules.forward_step()` 来发布执行元数据，不对它计时，
+因此 PP 收发仍不会进入计算时间。嵌套的计算/D2H hook 能读到：
+
+```text
+iteration_id, microbatch_id, num_microbatches, vp_stage
+```
+
+第 k 个实际采样窗口选择：
+
+```text
+target_microbatch = k % num_microbatches
+target_site       = (k // num_microbatches) % observed_local_sites
+```
+
+`observed_local_sites` 是该 region 已看到的 `(vp_stage, call_index)` 集合。因此先
+轮转覆盖所有 micro-batch，再轮转到下一个 VP chunk/本地层调用点，同时仍保持
+每个 region 每个采样窗口只有一对 Event。`optimizer_d2h` 不属于某个 micro-batch，
+其这些字段为 `-1/0`。
+
+若入口由另一个 Python 模块控制，也可以在导入 Megatron 训练入口前执行：
+
+```python
+import megatron_straggler_patch.auto  # 安装 patch 和默认 hooks
+```
+
+## X1W MUSA 平台适配
+
+X1W 的 `musa_patch` 必须先于 Megatron/Transformer Engine 相关模块加载，不能使用
+通用 launcher。专用适配层按以下顺序启动：
+
+```text
+import musa_patch
+→ 安装通用 StragglerDetector 和 compute hooks
+→ 向 megatron.training.training 与 musa_patch.training 注入同一个 stimer
+→ 安装 X1W async-checkpoint D2H hook
+→ 执行原训练入口
+```
+
+源码目录布局：
+
+```text
+/mnt/zccl-bucket/000987/yangrudan/x10000/
+├── straggler-observer/
+└── megatron_async_save/
+    ├── Megatron-LM/
+    └── megatron-lm-musa-patch/
+```
+
+启动前设置：
+
+```bash
+export X1W_ROOT=/mnt/zccl-bucket/000987/yangrudan/x10000
+export PYTHONPATH=$X1W_ROOT/straggler-observer/python/src:\
+$X1W_ROOT/megatron_async_save/megatron-lm-musa-patch:\
+$X1W_ROOT/megatron_async_save/Megatron-LM:$PYTHONPATH
+export MCORE_STRAGGLER_AGENT_SOCKET=/tmp/straggler-${SLURM_JOB_ID}.sock
+export MCORE_STRAGGLER_MODEL_LAYOUT_SIGNATURE=tp1-pp31-ep8-cp1-x1w-v1
+```
+
+用专用 launcher 运行未修改入口：
+
+```bash
+python -m megatron_straggler_patch.x1w_launcher \
+  $X1W_ROOT/megatron_async_save/megatron-lm-musa-patch/examples/deepseek-v3/pretrain_deepseekv3.py \
+  --log-straggler \
+  <其余原训练参数>
+```
+
+该适配层新增 `checkpoint_d2h` region，目标是
+`FileSystemWriterAsync_patch.preload_tensors()`。它保留原 `staticmethod` 描述符，
+统计本 rank 本次 checkpoint staging 的总 tensor 字节数，并包围平台现有的
+`tensor.to("cpu", non_blocking=False)`。这个 region 不属于 micro-batch，执行元数据
+字段为 `-1/0`；Event 在下一个 log window 才 query。
+
+在训练前可运行单设备真机探测：
+
+```bash
+PYTHONPATH=$X1W_ROOT/straggler-observer/python/src:\
+$X1W_ROOT/megatron_async_save/megatron-lm-musa-patch:\
+$X1W_ROOT/megatron_async_save/Megatron-LM \
+python $X1W_ROOT/straggler-observer/python/tools/x1w_musa_probe.py
+```
+
+成功时输出一行 JSON，`provider` 应为 `musa`、`region` 应为
+`checkpoint_d2h`，并包含非零 `elapsed_ms` 和 `work_units`。
+
+额外 hook 可通过 JSON 配置，不需要修改本项目或 Megatron：
+
+```bash
+export MCORE_STRAGGLER_EXTRA_HOOKS='[
+  {"path":"my_package.layers:PureCompute.forward","region":"custom_compute","work_units":"numel","require_execution_context":true}
+]'
+```
+
+只应 hook 不包含 collective、send/recv、wait 或 barrier 的纯计算方法。`work_units`
+可为 `numel`、`nbytes` 或 `zero`。默认要求 hook 位于 pipeline forward 上下文中；
+仅对 optimizer 等确定不属于 micro-batch 的区域设置
+`"require_execution_context": false`。
+
+## Analyzer 输出
+
+每行是一条节点定位告警，例如：
+
+```json
+{"schema_version":1,"job_id":"123","hostname":"train-042","alert_type":"compute_slow_node","region":"mlp_compute","global_rank":337,"local_rank":1,"pp_rank":11,"ep_rank":2,"window_id":19,"iteration_id":1901,"microbatch_id":3,"num_microbatches":8,"vp_stage":0,"call_index":2,"elapsed_ms":12.8,"cohort_median_ms":10.1,"ratio":1.267,"robust_z":8.4,"bad_windows":3,"history_windows":5,"cohort_received":48,"cohort_expected":48}
+```
+
+判断需同时满足相对中位数倍率、MAD robust-z 和连续窗口次数，避免把一次抖动
+直接判为慢节点。D2H region 输出 `d2h_slow_node`，其余输出
+`compute_slow_node`。后续可由日志采集系统消费 stdout，再关联 MUSA 频率、温度、
+ECC、PCIe/NUMA 等硬件遥测。
+
+## 性能与失效边界
+
+- 每个 region 每个 log window 最多采一次；提高
+  `MCORE_STRAGGLER_SAMPLE_EVERY_WINDOWS` 可进一步降采样，轮转使用实际采样序号，
+  不会因为降采样步长和 micro-batch 数有公约数而永久漏掉某些 micro-batch。
+- 非目标调用仍会经过 Python wrapper 和一次采样资格判断，但只有目标调用才计算
+  `work_units`、创建 Event。后台线程只在窗口推进时被唤醒，不做 1ms 轮询。
+- rank 侧队列和 UDS 均有界、非阻塞；队列满、socket 不存在、Agent/Analyzer
+  宕机时直接丢指标。
+- 没有 `torch.distributed` 通信、world barrier、rank 0 聚合和 pynvml。
+- UDP 不保证送达。告警会携带 `cohort_received`，生产上应监控样本覆盖率。
+- Analyzer v1 是单进程内存状态且无鉴权；应只绑定受控管理网地址。超大规模长期
+  多作业部署时，下一步应增加持久队列、状态 TTL/上限和双实例容灾。
+- `local_expert_compute` 的 token 数可能因路由而变化；v1 按 `work_units` 精确分组。
+  若 cohort 因 token 分布过碎，先以 `mlp_compute` 做节点降频定位，再引入 token
+  分桶或归一化模型，不能把不同工作量直接比较。
+- 若启用整迭代 CUDA Graph，replay 期间可能不再执行 Python 层 forward hook；这种
+  模式需要在 graph 内预埋 Event 或使用 graph 外稳定边界，当前版本应先验证覆盖率。
+
+## MUSA 集群验收
+
+当前开发机没有 `torch_musa` 和 MUSA 设备，已验证 Python 假 Event、Patch 导入、
+Rust 单测和本机端到端传输；上线前仍需在 1 节点和小规模多节点依次确认：
+
+1. `torch.musa.Event(enable_timing=True)`、`record/query/elapsed_time` API 与语义兼容。
+2. `Event.query()` 不触发设备/stream 同步，且可由窗口触发的后台 Python 线程安全调用。
+3. D2H hook 执行时当前 stream 确实是对应 D2H stream。
+4. 注入单卡降频或可控计算延迟后，hostname 定位正确，正常卡不误报。
+5. 对比关闭/开启 patch 的 tokens/s、step p50/p99 与 CPU 利用率，再决定生产采样率。

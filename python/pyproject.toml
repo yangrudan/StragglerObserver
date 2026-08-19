@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "megatron-straggler-patch"
+version = "0.1.0"
+description = "Low-overhead, fail-open compute and D2H straggler instrumentation for Megatron-LM"
+requires-python = ">=3.10"
+
+[project.scripts]
+megatron-straggler-launch = "megatron_straggler_patch.launcher:main"
+megatron-straggler-x1w-launch = "megatron_straggler_patch.x1w_launcher:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.black]
+line-length = 119
+
+[tool.isort]
+profile = "black"
+line_length = 119

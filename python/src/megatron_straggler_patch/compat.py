@@ -1,0 +1,171 @@
+"""Drop-in StragglerDetector compatibility facade."""
+
+from __future__ import annotations
+
+import contextlib
+import logging
+import os
+import threading
+from typing import Any
+
+from .device import TorchEventProvider
+from .protocol import Topology
+from .sampler import AsyncEventSampler, SamplingTicket
+from .sink import UnixDatagramSink
+
+logger = logging.getLogger(__name__)
+
+
+class StragglerDetector:
+    """Singleton facade preserving Megatron's public StragglerDetector shape."""
+
+    _instance: "StragglerDetector | None" = None
+
+    def __new__(cls) -> "StragglerDetector":
+        if cls._instance is None:
+            cls._instance = super().__new__(cls)
+        return cls._instance
+
+    def __init__(self) -> None:
+        if getattr(self, "_initialized", False):
+            return
+        self._initialized = True
+        self._configured = False
+        self._enabled = False
+        self.world = 0
+        self.rank = 0
+        self.bdata = False
+        self._sampler: AsyncEventSampler | None = None
+        self._local = threading.local()
+        # Preserve attributes callers may invoke directly.
+        self.start = self.start_method
+        self.stop = self.stop_method
+
+    def configure(
+        self,
+        world: int,
+        rank: int,
+        mmcnt: int = 1,
+        amp: float = 3.0,
+        port: int = 65535,
+        prefill: int = 1024,
+        enabled: bool = False,
+        **_: Any,
+    ) -> None:
+        del mmcnt, amp, port, prefill
+        if self._configured:
+            return
+        self._configured = True
+        self.world = int(world)
+        self.rank = int(rank)
+        provider = TorchEventProvider.detect()
+        if provider is None:
+            if self.rank == 0:
+                logger.warning("Low-overhead StragglerDetector disabled: no MUSA/CUDA Event provider")
+            return
+        topology = Topology.resolve(self.rank)
+        sink = UnixDatagramSink.from_environment()
+        self._sampler = AsyncEventSampler(
+            provider,
+            sink,
+            topology,
+            queue_capacity=int(os.getenv("MCORE_STRAGGLER_QUEUE_CAPACITY", "32")),
+            sample_every_windows=int(os.getenv("MCORE_STRAGGLER_SAMPLE_EVERY_WINDOWS", "1")),
+            event_timeout_s=float(os.getenv("MCORE_STRAGGLER_EVENT_TIMEOUT_SECONDS", "30")),
+        )
+        self._enabled = bool(enabled)
+        self._sampler.enabled = self._enabled
+
+    @property
+    def enabled(self) -> bool:
+        return self._enabled
+
+    @property
+    def configured(self) -> bool:
+        return self._configured
+
+    @property
+    def my_rank(self) -> int:
+        return self.rank
+
+    @property
+    def world_size(self) -> int:
+        return self.world
+
+    def enable(self) -> None:
+        self._enabled = True
+        if self._sampler is not None:
+            self._sampler.enabled = True
+
+    def disable(self) -> None:
+        self._enabled = False
+        if self._sampler is not None:
+            self._sampler.enabled = False
+
+    def claim_region(self, region: str, *, require_execution_context: bool = False) -> SamplingTicket | None:
+        if not self._enabled or self._sampler is None:
+            return None
+        return self._sampler.claim(region, require_execution_context=require_execution_context)
+
+    def measure_claimed(self, ticket: SamplingTicket, work_units: int = 0):
+        if not self._enabled or self._sampler is None:
+            return contextlib.nullcontext()
+        return self._sampler.measure(ticket, work_units)
+
+    def measure_region(self, region: str, work_units: int = 0):
+        ticket = self.claim_region(region)
+        if ticket is None:
+            return contextlib.nullcontext()
+        return self.measure_claimed(ticket, work_units)
+
+    def report(self, total_flops: float = 0.0, log_interval: int = 0) -> bool:
+        del total_flops, log_interval
+        if self._sampler is not None:
+            self._sampler.advance_window()
+        # No collective and no rank-0 aggregation.
+        return False
+
+    def reset(self) -> None:
+        return None
+
+    def elapsed(self):
+        return 0.0, 0.0, 0, 0, 0, 0
+
+    def null_method(self) -> None:
+        return None
+
+    def start_method(self) -> None:
+        # Existing context covers model(...), including communication, so it is
+        # intentionally disabled unless explicitly opted in.
+        region = os.getenv("MCORE_STRAGGLER_COMPAT_CONTEXT_REGION")
+        if not region:
+            return
+        ctx = self.measure_region(region)
+        self._local.compat_context = ctx
+        ctx.__enter__()
+
+    def stop_method(self) -> None:
+        ctx = getattr(self._local, "compat_context", None)
+        if ctx is not None:
+            self._local.compat_context = None
+            ctx.__exit__(None, None, None)
+
+    def __call__(self, bdata: bool = False) -> "StragglerDetector":
+        self.bdata = bool(bdata)
+        return self
+
+    def __enter__(self) -> "StragglerDetector":
+        self.start()
+        return self
+
+    def __exit__(self, ex_type, ex_val, ex_tb) -> bool:
+        self.stop()
+        return False
+
+    def close(self) -> None:
+        if self._sampler is not None:
+            self._sampler.close()
+
+
+def get_detector() -> StragglerDetector:
+    return StragglerDetector()

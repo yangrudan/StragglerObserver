@@ -1,0 +1,136 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct MetricRecord {
+    pub schema_version: u16,
+    pub job_id: String,
+    pub window_id: u64,
+    pub timestamp_ns: u64,
+    pub hostname: String,
+    pub global_rank: i64,
+    pub local_rank: i32,
+    pub pp_rank: i32,
+    pub ep_rank: i32,
+    pub expert_dp_rank: i32,
+    pub model_layout_signature: String,
+    pub region: String,
+    pub elapsed_ms: f64,
+    pub work_units: u64,
+    pub provider: String,
+    #[serde(default = "default_negative_one")]
+    pub iteration_id: i64,
+    #[serde(default = "default_negative_one")]
+    pub microbatch_id: i32,
+    #[serde(default)]
+    pub num_microbatches: i32,
+    #[serde(default = "default_negative_one")]
+    pub vp_stage: i32,
+    #[serde(default)]
+    pub call_index: i32,
+}
+
+fn default_negative_one<T>() -> T
+where
+    T: From<i8>,
+{
+    T::from(-1)
+}
+
+impl MetricRecord {
+    pub fn is_valid(&self) -> bool {
+        self.schema_version == 1
+            && !self.job_id.is_empty()
+            && !self.hostname.is_empty()
+            && !self.region.is_empty()
+            && self.region.len() <= 128
+            && self.model_layout_signature.len() <= 256
+            && self.elapsed_ms.is_finite()
+            && self.elapsed_ms >= 0.0
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct MetricBatch {
+    pub agent_hostname: String,
+    pub sent_at_ns: u64,
+    pub records: Vec<MetricRecord>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct NodeAlert {
+    pub schema_version: u16,
+    pub job_id: String,
+    pub hostname: String,
+    pub alert_type: String,
+    pub region: String,
+    pub global_rank: i64,
+    pub local_rank: i32,
+    pub pp_rank: i32,
+    pub ep_rank: i32,
+    pub window_id: u64,
+    pub elapsed_ms: f64,
+    pub cohort_median_ms: f64,
+    pub ratio: f64,
+    pub robust_z: f64,
+    pub bad_windows: usize,
+    pub history_windows: usize,
+    pub cohort_received: usize,
+    pub cohort_expected: usize,
+    pub iteration_id: i64,
+    pub microbatch_id: i32,
+    pub num_microbatches: i32,
+    pub vp_stage: i32,
+    pub call_index: i32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metric_round_trip() {
+        let metric = MetricRecord {
+            schema_version: 1,
+            job_id: "job".into(),
+            window_id: 7,
+            timestamp_ns: 9,
+            hostname: "node".into(),
+            global_rank: 1,
+            local_rank: 1,
+            pp_rank: 2,
+            ep_rank: 3,
+            expert_dp_rank: 4,
+            model_layout_signature: "layout".into(),
+            region: "mlp_compute".into(),
+            elapsed_ms: 1.5,
+            work_units: 1024,
+            provider: "musa".into(),
+            iteration_id: 5,
+            microbatch_id: 2,
+            num_microbatches: 8,
+            vp_stage: 0,
+            call_index: 3,
+        };
+        let payload = serde_json::to_vec(&metric).unwrap();
+        let decoded: MetricRecord = serde_json::from_slice(&payload).unwrap();
+        assert!(decoded.is_valid());
+        assert_eq!(decoded.window_id, 7);
+    }
+
+    #[test]
+    fn legacy_metric_defaults_execution_metadata() {
+        let payload = br#"{
+            "schema_version":1,"job_id":"job","window_id":7,"timestamp_ns":9,
+            "hostname":"node","global_rank":1,"local_rank":1,"pp_rank":2,
+            "ep_rank":3,"expert_dp_rank":4,"model_layout_signature":"layout",
+            "region":"mlp_compute","elapsed_ms":1.5,"work_units":1024,
+            "provider":"musa"
+        }"#;
+        let decoded: MetricRecord = serde_json::from_slice(payload).unwrap();
+        assert_eq!(decoded.iteration_id, -1);
+        assert_eq!(decoded.microbatch_id, -1);
+        assert_eq!(decoded.num_microbatches, 0);
+        assert_eq!(decoded.vp_stage, -1);
+        assert_eq!(decoded.call_index, 0);
+    }
+}

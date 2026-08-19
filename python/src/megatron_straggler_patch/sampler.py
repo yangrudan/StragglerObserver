@@ -1,0 +1,237 @@
+"""Bounded rotating Event sampling without device-wide synchronization."""
+
+from __future__ import annotations
+
+import contextlib
+import queue
+import threading
+import time
+from collections import deque
+from dataclasses import dataclass
+from typing import Any, Iterator
+
+from .device import EventProvider
+from .execution import current_execution
+from .protocol import MetricRecord, Topology
+from .sink import MetricSink
+
+
+@dataclass(frozen=True)
+class SamplingTicket:
+    """A claimed sampling location in a training window."""
+
+    window_id: int
+    region: str
+    iteration_id: int = -1
+    microbatch_id: int = -1
+    num_microbatches: int = 0
+    vp_stage: int = -1
+    call_index: int = 0
+
+
+@dataclass
+class PendingSample:
+    """Events waiting for a later-window nonblocking query."""
+
+    ticket: SamplingTicket
+    work_units: int
+    start_event: Any
+    stop_event: Any
+    first_seen: float
+
+
+class AsyncEventSampler:
+    """Rotate one sample per region across micro-batches and local call sites."""
+
+    def __init__(
+        self,
+        provider: EventProvider,
+        sink: MetricSink,
+        topology: Topology,
+        *,
+        queue_capacity: int = 32,
+        sample_every_windows: int = 1,
+        event_timeout_s: float = 30.0,
+    ):
+        self.provider = provider
+        self.sink = sink
+        self.topology = topology
+        self.queue_capacity = max(1, queue_capacity)
+        self.sample_every_windows = max(1, sample_every_windows)
+        self.event_timeout_s = max(0.1, event_timeout_s)
+        self.enabled = True
+        self.window_id = 0
+        self.dropped_queue_full = 0
+        self.dropped_event_timeout = 0
+        self.query_failures = 0
+        self._captured_regions: set[str] = set()
+        self._observed_sites: dict[str, set[tuple[int, int]]] = {}
+        self._target_sites: dict[str, tuple[int, int]] = {}
+        self._pending: deque[PendingSample] = deque()
+        self._lock = threading.Lock()
+        self._wake: queue.Queue[None] = queue.Queue(maxsize=1)
+        self._stop = threading.Event()
+        self._worker = threading.Thread(target=self._run, name="straggler-event-exporter", daemon=True)
+        self._worker.start()
+
+    def claim(self, region: str, *, require_execution_context: bool = False) -> SamplingTicket | None:
+        """Claim the rotating target call for a region in the current window."""
+        execution = current_execution()
+        if require_execution_context and execution is None:
+            return None
+
+        if execution is None:
+            iteration_id = microbatch_id = vp_stage = -1
+            num_microbatches = 0
+            call_index = 0
+            site = (-1, 0)
+        else:
+            iteration_id = execution.iteration_id
+            microbatch_id = execution.microbatch_id
+            num_microbatches = execution.num_microbatches
+            vp_stage = execution.vp_stage
+            call_index = execution.next_call(region)
+            site = (vp_stage, call_index)
+
+        with self._lock:
+            if not self.enabled or self.window_id % self.sample_every_windows != 0:
+                return None
+            sample_index = self.window_id // self.sample_every_windows
+
+            sites = self._observed_sites.setdefault(region, set())
+            sites.add(site)
+
+            if execution is not None:
+                if num_microbatches <= 0 or microbatch_id < 0:
+                    return None
+                target_microbatch = sample_index % num_microbatches
+                if microbatch_id != target_microbatch:
+                    return None
+                target_site = self._target_sites.get(region)
+                if target_site is None:
+                    ordered_sites = sorted(sites)
+                    site_rotation = sample_index // num_microbatches
+                    target_site = ordered_sites[site_rotation % len(ordered_sites)]
+                    self._target_sites[region] = target_site
+                if site != target_site:
+                    return None
+
+            if region in self._captured_regions:
+                return None
+            self._captured_regions.add(region)
+            return SamplingTicket(
+                window_id=self.window_id,
+                region=region,
+                iteration_id=iteration_id,
+                microbatch_id=microbatch_id,
+                num_microbatches=num_microbatches,
+                vp_stage=vp_stage,
+                call_index=call_index,
+            )
+
+    def _release(self, ticket: SamplingTicket) -> None:
+        with self._lock:
+            if ticket.window_id == self.window_id:
+                self._captured_regions.discard(ticket.region)
+
+    @contextlib.contextmanager
+    def measure(self, ticket: SamplingTicket, work_units: int = 0) -> Iterator[None]:
+        """Record Events around a previously claimed call."""
+        try:
+            start_event = self.provider.create_event()
+            stop_event = self.provider.create_event()
+            self.provider.record(start_event)
+        except Exception:
+            self._release(ticket)
+            yield
+            return
+
+        try:
+            yield
+        finally:
+            try:
+                self.provider.record(stop_event)
+                pending = PendingSample(
+                    ticket=ticket,
+                    work_units=max(0, int(work_units)),
+                    start_event=start_event,
+                    stop_event=stop_event,
+                    first_seen=time.monotonic(),
+                )
+                with self._lock:
+                    if len(self._pending) >= self.queue_capacity:
+                        self.dropped_queue_full += 1
+                    else:
+                        self._pending.append(pending)
+            except Exception:
+                self.query_failures += 1
+
+    def advance_window(self) -> None:
+        """Advance the sampling window and request one delayed query pass."""
+        with self._lock:
+            self.window_id += 1
+            self._captured_regions.clear()
+            self._target_sites.clear()
+        self._signal_worker()
+
+    def _signal_worker(self) -> None:
+        try:
+            self._wake.put_nowait(None)
+        except queue.Full:
+            pass
+
+    def _query_previous_windows(self) -> None:
+        with self._lock:
+            current_window = self.window_id
+            eligible = [pending for pending in self._pending if pending.ticket.window_id < current_window]
+            self._pending = deque(pending for pending in self._pending if pending.ticket.window_id >= current_window)
+
+        retry: list[PendingSample] = []
+        for pending in eligible:
+            try:
+                if not self.provider.query(pending.stop_event):
+                    if time.monotonic() - pending.first_seen >= self.event_timeout_s:
+                        self.dropped_event_timeout += 1
+                    else:
+                        retry.append(pending)
+                    continue
+                elapsed_ms = self.provider.elapsed_time(pending.start_event, pending.stop_event)
+                ticket = pending.ticket
+                record = MetricRecord.create(
+                    self.topology,
+                    ticket.window_id,
+                    ticket.region,
+                    elapsed_ms,
+                    pending.work_units,
+                    self.provider.name,
+                    iteration_id=ticket.iteration_id,
+                    microbatch_id=ticket.microbatch_id,
+                    num_microbatches=ticket.num_microbatches,
+                    vp_stage=ticket.vp_stage,
+                    call_index=ticket.call_index,
+                )
+                self.sink.send(record.to_bytes())
+            except Exception:
+                self.query_failures += 1
+
+        if retry:
+            with self._lock:
+                available = self.queue_capacity - len(self._pending)
+                if available < len(retry):
+                    self.dropped_queue_full += len(retry) - max(0, available)
+                self._pending.extend(retry[: max(0, available)])
+
+    def _run(self) -> None:
+        while True:
+            self._wake.get()
+            if self._stop.is_set():
+                return
+            self._query_previous_windows()
+
+    def close(self, timeout_s: float = 0.2) -> None:
+        """Stop the exporter without synchronizing pending device work."""
+        self.enabled = False
+        self._stop.set()
+        self._signal_worker()
+        self._worker.join(timeout=max(0.0, timeout_s))
+        self.sink.close()
