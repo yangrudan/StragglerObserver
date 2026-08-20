@@ -1,8 +1,9 @@
 import sys
 import types
 import unittest
+from unittest.mock import patch
 
-from megatron_straggler_patch.hooks import HookSpec, install_hook
+from megatron_straggler_patch.hooks import HookSpec, install_default_hooks, install_hook
 
 
 class TestHooks(unittest.TestCase):
@@ -22,6 +23,12 @@ class TestHooks(unittest.TestCase):
             self.assertEqual(Target().forward(2), 3)
         finally:
             sys.modules.pop(module.__name__, None)
+
+    def test_invalid_extra_hooks_fail_open(self):
+        with patch.dict("os.environ", {"MCORE_STRAGGLER_EXTRA_HOOKS": "not-json"}):
+            results = install_default_hooks()
+
+        self.assertEqual(results["MCORE_STRAGGLER_EXTRA_HOOKS"], "skipped:JSONDecodeError")
 
 
 if __name__ == "__main__":

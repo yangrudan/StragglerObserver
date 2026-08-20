@@ -16,6 +16,9 @@ world collective、world barrier、设备同步或 rank 0 汇总，也不依赖 
 PP/EP 通信。只有显式设置 `MCORE_STRAGGLER_COMPAT_CONTEXT_REGION` 才会恢复
 对兼容上下文的采样。
 
+生产部署、状态机、告警算法、配置参考与扩展规范详见
+[设计与运维指南](docs/design-and-operations.md)。
+
 ## 架构
 
 每个训练 rank、每个 region、每个采样窗口最多记录两个 accelerator Event。

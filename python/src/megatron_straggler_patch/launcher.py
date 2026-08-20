@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import runpy
 import sys
+from pathlib import Path
 
 from .patch import install
 
@@ -11,8 +12,10 @@ from .patch import install
 def main() -> None:
     if len(sys.argv) < 2:
         raise SystemExit("usage: python -m megatron_straggler_patch.launcher SCRIPT [ARGS ...]")
-    script = sys.argv[1]
+    script = str(Path(sys.argv[1]).resolve())
     sys.argv = sys.argv[1:]
+    sys.argv[0] = script
+    sys.path.insert(0, str(Path(script).parent))
     install()
     runpy.run_path(script, run_name="__main__")
 

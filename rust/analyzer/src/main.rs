@@ -76,12 +76,57 @@ struct WindowState {
     records: HashMap<i64, MetricRecord>,
 }
 
+fn insert_record(
+    windows: &mut HashMap<CohortKey, WindowState>,
+    finalized: &HashMap<CohortKey, Instant>,
+    record: MetricRecord,
+) -> bool {
+    let key = CohortKey::from(&record);
+    if finalized.contains_key(&key) {
+        return false;
+    }
+    windows
+        .entry(key)
+        .or_insert_with(|| WindowState {
+            first_seen: Instant::now(),
+            records: HashMap::new(),
+        })
+        .records
+        .insert(record.global_rank, record);
+    true
+}
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct RankHistoryKey {
     job_id: String,
     hostname: String,
     global_rank: i64,
     region: String,
+}
+
+#[derive(Default)]
+struct RankHistory {
+    last_window_id: Option<u64>,
+    values: VecDeque<bool>,
+}
+
+impl RankHistory {
+    fn observe(&mut self, window_id: u64, bad: bool, history_windows: usize) -> (usize, usize) {
+        let is_forward = self
+            .last_window_id
+            .map(|last| window_id > last)
+            .unwrap_or(true);
+        if !is_forward {
+            self.values.clear();
+        }
+        self.last_window_id = Some(window_id);
+        self.values.push_back(bad);
+        while self.values.len() > history_windows.max(1) {
+            self.values.pop_front();
+        }
+        let consecutive_bad = self.values.iter().rev().take_while(|value| **value).count();
+        (consecutive_bad, self.values.len())
+    }
 }
 
 fn median(values: &mut [f64]) -> f64 {
@@ -120,7 +165,7 @@ fn analyze_window(
     key: &CohortKey,
     state: WindowState,
     args: &Args,
-    histories: &mut HashMap<RankHistoryKey, VecDeque<bool>>,
+    histories: &mut HashMap<RankHistoryKey, RankHistory>,
 ) {
     let records: Vec<MetricRecord> = state.records.into_values().collect();
     let cohort_received = records.len();
@@ -142,12 +187,9 @@ fn analyze_window(
             region: record.region.clone(),
         };
         let history = histories.entry(history_key).or_default();
-        history.push_back(bad);
-        while history.len() > args.history_windows.max(1) {
-            history.pop_front();
-        }
-        let bad_windows = history.iter().filter(|value| **value).count();
-        if bad && bad_windows >= args.required_bad_windows {
+        let (bad_windows, history_windows) =
+            history.observe(key.window_id, bad, args.history_windows);
+        if bad && bad_windows >= args.required_bad_windows.max(1) {
             let alert = NodeAlert {
                 schema_version: 1,
                 job_id: record.job_id.clone(),
@@ -164,7 +206,7 @@ fn analyze_window(
                 ratio,
                 robust_z,
                 bad_windows,
-                history_windows: history.len(),
+                history_windows,
                 cohort_received,
                 cohort_expected: args.expected_per_cohort,
                 iteration_id: record.iteration_id,
@@ -188,10 +230,12 @@ async fn main() -> Result<()> {
         .with_context(|| format!("bind analyzer UDP {}", args.bind))?;
     let mut buffer = vec![0_u8; 65_507];
     let mut windows: HashMap<CohortKey, WindowState> = HashMap::new();
-    let mut histories: HashMap<RankHistoryKey, VecDeque<bool>> = HashMap::new();
+    let mut finalized: HashMap<CohortKey, Instant> = HashMap::new();
+    let mut histories: HashMap<RankHistoryKey, RankHistory> = HashMap::new();
     let mut ticker = time::interval(Duration::from_millis(200));
     ticker.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let timeout = Duration::from_millis(args.window_timeout_ms.max(1));
+    let finalized_ttl = timeout.saturating_mul(4).max(Duration::from_secs(60));
 
     eprintln!("straggler-analyzer bind={}", args.bind);
 
@@ -199,7 +243,8 @@ async fn main() -> Result<()> {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break,
             _ = ticker.tick() => {
-                let ready: Vec<CohortKey> = windows
+                finalized.retain(|_, finalized_at| finalized_at.elapsed() < finalized_ttl);
+                let mut ready: Vec<CohortKey> = windows
                     .iter()
                     .filter(|(_, state)| {
                         state.records.len() >= args.expected_per_cohort
@@ -207,8 +252,10 @@ async fn main() -> Result<()> {
                     })
                     .map(|(key, _)| key.clone())
                     .collect();
+                ready.sort_by_key(|key| key.window_id);
                 for key in ready {
                     if let Some(state) = windows.remove(&key) {
+                        finalized.insert(key.clone(), Instant::now());
                         if state.records.len() >= args.min_samples {
                             analyze_window(&key, state, &args, &mut histories);
                         }
@@ -223,15 +270,7 @@ async fn main() -> Result<()> {
                     continue;
                 };
                 for record in batch.records.into_iter().filter(MetricRecord::is_valid) {
-                    let key = CohortKey::from(&record);
-                    windows
-                        .entry(key)
-                        .or_insert_with(|| WindowState {
-                            first_seen: Instant::now(),
-                            records: HashMap::new(),
-                        })
-                        .records
-                        .insert(record.global_rank, record);
+                    insert_record(&mut windows, &finalized, record);
                 }
             }
         }
@@ -285,5 +324,27 @@ mod tests {
         assert_eq!(alert_type("optimizer_d2h"), "d2h_slow_node");
         assert_eq!(alert_type("optimizer_h2d"), "h2d_slow_node");
         assert_eq!(alert_type("mlp_compute"), "compute_slow_node");
+    }
+
+    #[test]
+    fn history_requires_consecutive_observations_and_rejects_reordering() {
+        let mut history = RankHistory::default();
+        assert_eq!(history.observe(1, true, 5).0, 1);
+        assert_eq!(history.observe(2, false, 5).0, 0);
+        assert_eq!(history.observe(4, true, 5).0, 1);
+        assert_eq!(history.observe(6, true, 5).0, 2);
+        assert_eq!(history.observe(5, true, 5).0, 1);
+    }
+
+    #[test]
+    fn finalized_window_rejects_late_records() {
+        let record = metric(10.0);
+        let key = CohortKey::from(&record);
+        let mut finalized = HashMap::new();
+        finalized.insert(key, Instant::now());
+        let mut windows = HashMap::new();
+
+        assert!(!insert_record(&mut windows, &finalized, record));
+        assert!(windows.is_empty());
     }
 }

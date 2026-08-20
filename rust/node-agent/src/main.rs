@@ -1,8 +1,9 @@
 use std::net::SocketAddr;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use clap::Parser;
 use straggler_protocol::{MetricBatch, MetricRecord};
 use tokio::net::{UdpSocket, UnixDatagram};
@@ -46,11 +47,36 @@ fn prepare_socket_path(path: &Path) -> Result<()> {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("create socket directory {}", parent.display()))?;
     }
-    if path.exists() {
-        std::fs::remove_file(path)
-            .with_context(|| format!("remove stale socket {}", path.display()))?;
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_socket() => {
+            std::fs::remove_file(path)
+                .with_context(|| format!("remove stale socket {}", path.display()))?;
+        }
+        Ok(_) => bail!("refusing to remove non-socket path {}", path.display()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| format!("inspect socket path {}", path.display()));
+        }
     }
     Ok(())
+}
+
+fn socket_identity(path: &Path) -> Result<(u64, u64)> {
+    let metadata = std::fs::symlink_metadata(path)
+        .with_context(|| format!("inspect bound socket {}", path.display()))?;
+    if !metadata.file_type().is_socket() {
+        bail!("bound path is not a socket: {}", path.display());
+    }
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+fn remove_bound_socket(path: &Path, expected_identity: (u64, u64)) {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if metadata.file_type().is_socket() && (metadata.dev(), metadata.ino()) == expected_identity {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 async fn flush(
@@ -92,6 +118,7 @@ async fn main() -> Result<()> {
     prepare_socket_path(&args.socket_path)?;
     let uds = UnixDatagram::bind(&args.socket_path)
         .with_context(|| format!("bind {}", args.socket_path.display()))?;
+    let bound_socket_identity = socket_identity(&args.socket_path)?;
     let udp = UdpSocket::bind("0.0.0.0:0")
         .await
         .context("bind UDP sender")?;
@@ -155,6 +182,58 @@ async fn main() -> Result<()> {
         args.batch_size,
     )
     .await;
-    let _ = std::fs::remove_file(&args.socket_path);
+    remove_bound_socket(&args.socket_path, bound_socket_identity);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixDatagram as StdUnixDatagram;
+
+    fn test_path(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "straggler-node-agent-{}-{}-{label}",
+            std::process::id(),
+            now_ns()
+        ))
+    }
+
+    #[test]
+    fn refuses_to_remove_regular_file() {
+        let path = test_path("regular");
+        std::fs::write(&path, b"keep").unwrap();
+
+        let error = prepare_socket_path(&path).unwrap_err();
+
+        assert!(error.to_string().contains("refusing to remove non-socket"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"keep");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn removes_stale_unix_socket() {
+        let path = test_path("stale-socket");
+        let socket = StdUnixDatagram::bind(&path).unwrap();
+        drop(socket);
+
+        prepare_socket_path(&path).unwrap();
+
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn shutdown_cleanup_preserves_replacement_file() {
+        let path = test_path("replacement");
+        let socket = StdUnixDatagram::bind(&path).unwrap();
+        let identity = socket_identity(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, b"replacement").unwrap();
+
+        remove_bound_socket(&path, identity);
+
+        assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
+        std::fs::remove_file(path).unwrap();
+        drop(socket);
+    }
 }

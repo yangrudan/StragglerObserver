@@ -139,15 +139,27 @@ def _extra_hooks() -> list[HookSpec]:
     if not raw:
         return []
     values = json.loads(raw)
-    return [
-        HookSpec(
-            path=item["path"],
-            region=item["region"],
-            work_units=item.get("work_units", "numel"),
-            require_execution_context=item.get("require_execution_context", True),
-        )
-        for item in values
-    ]
+    if not isinstance(values, list):
+        raise TypeError("MCORE_STRAGGLER_EXTRA_HOOKS must be a JSON list")
+
+    hooks: list[HookSpec] = []
+    for item in values:
+        if not isinstance(item, dict):
+            raise TypeError("each extra hook must be a JSON object")
+        path = item["path"]
+        region = item["region"]
+        work_units = item.get("work_units", "numel")
+        require_execution_context = item.get("require_execution_context", True)
+        if not isinstance(path, str) or not path:
+            raise ValueError("extra hook path must be a non-empty string")
+        if not isinstance(region, str) or not region:
+            raise ValueError("extra hook region must be a non-empty string")
+        if work_units not in {"numel", "nbytes", "zero"}:
+            raise ValueError("extra hook work_units must be numel, nbytes, or zero")
+        if not isinstance(require_execution_context, bool):
+            raise TypeError("extra hook require_execution_context must be a boolean")
+        hooks.append(HookSpec(path, region, work_units, require_execution_context))
+    return hooks
 
 
 def install_default_hooks() -> dict[str, str]:
@@ -158,7 +170,13 @@ def install_default_hooks() -> dict[str, str]:
     except Exception as exc:
         results[EXECUTION_HOOK_PATH] = f"skipped:{type(exc).__name__}"
 
-    for spec in (*DEFAULT_HOOKS, *_extra_hooks()):
+    try:
+        extra_hooks = _extra_hooks()
+    except Exception as exc:
+        results["MCORE_STRAGGLER_EXTRA_HOOKS"] = f"skipped:{type(exc).__name__}"
+        extra_hooks = []
+
+    for spec in (*DEFAULT_HOOKS, *extra_hooks):
         try:
             results[spec.path] = "installed" if install_hook(spec) else "already-installed"
         except Exception as exc:

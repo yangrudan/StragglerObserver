@@ -1,0 +1,719 @@
+# Straggler Observer 设计与运维指南
+
+本文档描述 Straggler Observer 的设计目标、核心数据流、采样和分析状态机、X1W MUSA 适配、部署方式、配置参考、验收流程与扩展规范。README 用于快速开始；本文档用于生产部署、代码维护和问题定位。
+
+## 1. 目标与非目标
+
+### 1.1 目标
+
+Straggler Observer 用于在 Megatron-LM 大规模训练中定位节点级慢卡或慢节点，首阶段覆盖以下类型：
+
+- 纯计算变慢，例如 MLP 或本地 Expert 计算；
+- 激活或梯度从设备拷贝到主机变慢（D2H）；
+- CPU optimizer 参数从主机回拷设备变慢（H2D）；
+- X1W 异步 checkpoint staging 变慢。
+
+系统必须满足以下约束：
+
+1. 训练 rank 不执行额外的 world collective 或 barrier；
+2. 训练 rank 不调用设备级 `synchronize()`；
+3. 指标发送必须有界、非阻塞、fail-open；
+4. Agent 或 Analyzer 故障只能导致观测数据丢失，不能回压训练；
+5. 比较必须发生在同构且工作量一致的 cohort 内；
+6. 一次抖动不能直接触发慢节点告警。
+
+### 1.2 非目标
+
+当前版本不负责：
+
+- 对通信 collective、PP send/recv 或 barrier 本身计时；
+- 自动修复、隔离或重启慢节点；
+- 提供强一致、可靠送达的指标链路；
+- 持久化 Analyzer 状态；
+- 为公网或不可信网络提供鉴权与加密；
+- 在整迭代 CUDA Graph replay 内自动恢复 Python hook 覆盖率。
+
+## 2. 总体架构
+
+```text
+Megatron training rank
+  ├─ monkey patch / execution context
+  ├─ accelerator Event pair
+  ├─ delayed nonblocking query worker
+  └─ nonblocking Unix datagram
+              │
+              ▼
+       node-agent（每节点一个）
+  ├─ UDS 接收与协议校验
+  ├─ 有界批量聚合
+  └─ UDP 批量转发
+              │
+              ▼
+       analyzer（作业外管理节点）
+  ├─ cohort 聚合
+  ├─ median / MAD 统计
+  ├─ 连续坏观测状态
+  └─ JSON line 告警到 stdout
+```
+
+组件职责如下：
+
+| 组件 | 语言 | 部署位置 | 主要职责 |
+| --- | --- | --- | --- |
+| Rank patch | Python | 每个训练进程 | 注入 hook、记录 Event、延迟查询、发送单条指标 |
+| Node Agent | Rust | 每个训练节点一个 | 汇聚本机 rank 指标并批量转发 |
+| Analyzer | Rust | 独立管理节点 | 构建 cohort、计算异常、维护历史、输出告警 |
+| Protocol | Python/Rust | 两侧共享语义 | 定义 MetricRecord、MetricBatch 和 NodeAlert |
+
+## 3. 核心不变量
+
+实现和扩展必须保持以下不变量：
+
+- 同一 `region` 在一个采样窗口中最多成功 claim 一次；
+- 一次样本最多创建两个 accelerator Event；
+- Event 在训练线程上记录，在后续窗口由后台线程调用 `query()`；
+- Event 未完成时不轮询，只等待下一次窗口推进；
+- Python pending 队列和 Agent 批次均有容量上限；
+- 所有观测链路错误都不得向训练主路径抛出；
+- Analyzer 只比较 CohortKey 完全相同的样本；
+- 已 finalize 的 cohort 在墓碑有效期内不得重新建窗；
+- “连续坏”指连续的、严格递增的已观测窗口均为坏；正常观测会立即中断 streak。
+
+## 4. Python 注入与启动过程
+
+### 4.1 通用 launcher
+
+通用入口为：
+
+```bash
+python -m megatron_straggler_patch.launcher /path/to/Megatron-LM/pretrain_gpt.py [ARGS ...]
+```
+
+执行顺序：
+
+1. 将脚本路径解析为绝对路径；
+2. 把脚本父目录插入 `sys.path[0]`；
+3. 调整 `sys.argv`，使被执行脚本看到正确入口和参数；
+4. 调用 `patch.install()`；
+5. 使用 `runpy.run_path(..., run_name="__main__")` 执行原脚本。
+
+脚本目录必须在安装 patch 之前进入 `sys.path`，因为 `install()` 本身需要导入 `megatron.core`。这保证从任意工作目录启动未安装的 Megatron 源码时，行为接近直接执行 `python pretrain_gpt.py`。
+
+### 4.2 X1W launcher
+
+X1W 入口为：
+
+```bash
+python -m megatron_straggler_patch.x1w_launcher /path/to/pretrain_deepseekv3.py [ARGS ...]
+```
+
+执行顺序：
+
+1. 准备脚本目录和参数；
+2. 首先导入 `musa_patch`；
+3. 安装通用 patch 和默认 hook；
+4. 修复 Megatron 与 `musa_patch.training` 中保存的 `stimer`；
+5. 安装 checkpoint D2H 与 optimizer H2D hook；
+6. 执行原训练入口。
+
+`musa_patch` 必须最先加载，否则 torch、Megatron 或 Transformer Engine 可能在补丁生效前保存错误的设备实现。
+
+### 4.3 Monkey patch 范围
+
+`patch.install()` 完成：
+
+- 将 `megatron.core.utils.StragglerDetector` 替换为兼容实现；
+- 将 `megatron.core.utils.__straggler__` 替换为同一单例；
+- 尝试修复已导入训练模块的 `stimer`；
+- 安装 execution context hook；
+- 安装默认区域 hook；
+- 解析并安装可选的额外 hook。
+
+安装过程是幂等的。可选模块缺失、版本差异或非法额外 hook 配置只会记录 `skipped:<ExceptionType>`，不能中止训练启动。
+
+## 5. Execution Context
+
+计算 hook 本身不能包围 `schedules.forward_step()`，因为该函数包含 pipeline 通信。系统只包装该函数以发布元数据：
+
+```text
+iteration_id
+microbatch_id
+num_microbatches
+vp_stage
+```
+
+这些数据存储在 Python `ContextVar` 中，因此嵌套计算 hook 可以读取当前 forward 元数据，同时在 scope 退出时自动恢复旧值。
+
+每个 execution context 还为每个 region 维护 `_region_calls`，以产生从 0 开始的 `call_index`。`vp_stage + call_index` 用于区分同一个 rank 上的虚拟 pipeline chunk 和本地层调用位置。
+
+不属于 micro-batch 的 optimizer/checkpoint 区域使用：
+
+```text
+iteration_id     = -1
+microbatch_id    = -1
+num_microbatches = 0
+vp_stage         = -1
+call_index       = 0
+```
+
+## 6. 默认采样区域
+
+| Hook | Region | work_units | 要求 execution context | 说明 |
+| --- | --- | ---: | --- | --- |
+| `MLP.forward` | `mlp_compute` | 输入 tensor numel | 是 | 普通 MLP 计算 |
+| `TEGroupedMLP.forward` | `local_expert_compute` | 输入 token tensor numel | 是 | 本地 Expert 计算 |
+| `ChunkOffloadHandler.offload` | `activation_d2h` | 输入 tensor bytes | 是 | 激活 D2H |
+| `HybridDeviceOptimizer._set_sub_optimizer_grads` | `optimizer_d2h` | 0 | 否 | optimizer 梯度 D2H |
+| X1W checkpoint preload | `checkpoint_d2h` | staging tensor bytes | 否 | checkpoint staging |
+| X1W optimizer copy-back | `optimizer_h2d` | sub-optimizer 参数 bytes | 否 | CPU 参数 H2D |
+
+`local_expert_compute` 必须按精确 `work_units` 分组，因为不同 Expert-DP rank 的路由 token 数可能不同。
+
+## 7. AsyncEventSampler 状态机
+
+### 7.1 claim
+
+每次 wrapper 进入时调用 `claim(region)`：
+
+1. 读取 execution context；
+2. 若 hook 要求 context 但当前不存在，直接返回；
+3. 检查 detector 是否启用；
+4. 检查当前窗口是否满足采样步长；
+5. 记录已观察到的本地 site；
+6. 计算目标 micro-batch 和 site；
+7. 检查当前 region 是否已经被 claim；
+8. 返回不可变 `SamplingTicket`。
+
+采样窗口序号为：
+
+```text
+sample_index = window_id // sample_every_windows
+```
+
+目标 micro-batch 为：
+
+```text
+target_microbatch = sample_index % num_microbatches
+```
+
+目标 site 轮转为：
+
+```text
+site_rotation = sample_index // num_microbatches
+target_site   = ordered_observed_sites[site_rotation % site_count]
+```
+
+因此降采样不会因为窗口步长和 micro-batch 数存在公约数而永久跳过某些 micro-batch。
+
+### 7.2 start / finish
+
+claim 成功后：
+
+1. 创建 start Event 和 stop Event；
+2. 在调用方当前 stream 记录 start Event；
+3. 执行原函数；
+4. 在相同语义的 stream 上记录 stop Event；
+5. 将 `PendingSample` 放入有界 pending 队列。
+
+创建或记录 Event 失败时样本被放弃，原业务调用继续执行。
+
+### 7.3 advance_window
+
+Megatron 每次调用 `stimer.report()` 时推进窗口：
+
+1. `window_id += 1`；
+2. 清空本窗口 captured region；
+3. 清空本窗口 target site cache；
+4. 向后台线程发送最多一个 wake token。
+
+wake queue 容量为 1，多次快速推进会合并唤醒，但后台线程读取的是最新 `window_id`，不会造成同步等待。
+
+### 7.4 延迟 query
+
+后台线程只在收到 wake token 后执行一次扫描：
+
+- 只查询 `ticket.window_id < current_window` 的 Event；
+- `stop_event.query() == false` 时把样本放回队列；
+- 超过 `event_timeout_s` 时丢弃；
+- 完成后调用 `elapsed_time(start, stop)`；
+- 构造 MetricRecord 并通过非阻塞 UDS 发送；
+- 任何 query、序列化或发送错误只增加丢弃计数。
+
+线程不会定时轮询，也不会调用 `synchronize()`。
+
+## 8. X1W 数据传输计时
+
+### 8.1 Checkpoint D2H
+
+`FileSystemWriterAsync_patch.preload_tensors()` 保持原 `staticmethod` 描述符。wrapper 在执行原实现前统计 bucket 中 tensor 总字节数，并用通用 Event pair 包围原 preload。
+
+生产适配时必须确认传入的 `write_buckets` 是可重复遍历的容器；如果上游未来改为一次性 iterator，应先物化或调整字节统计，避免消费输入。
+
+### 8.2 Optimizer H2D
+
+系统包装 `_register_param_copy_back_gpu_hook()`，在平台原生 copy-back post-hook 前后注册两个 post-hook：
+
+```text
+start hook
+  ├─ H2D stream wait 当前默认 stream
+  └─ 在 H2D stream 记录 start Event
+
+platform copy hook
+  ├─ non_blocking CPU → device copies
+  └─ 保持平台原有依赖关系
+
+stop hook
+  └─ 在 H2D stream 记录 stop Event
+```
+
+start hook 先把依赖等待排入 H2D stream，再记录 start Event，因此 elapsed time 不包含上游默认 stream 在 start 前的计算。
+
+每个窗口只允许 `optimizer_h2d` claim 一次，所以当存在多个 CPU sub-optimizer 时，当前版本采样第一个成功命中的 sub-optimizer，而不是整个 optimizer step。
+
+## 9. 指标协议
+
+### 9.1 MetricRecord
+
+每个训练 rank 发送一条 JSON MetricRecord：
+
+| 字段 | 类型 | 含义 |
+| --- | --- | --- |
+| `schema_version` | integer | 当前固定为 1 |
+| `job_id` | string | Slurm job 或 JOB_ID |
+| `window_id` | integer | rank 本地报告窗口 |
+| `timestamp_ns` | integer | 指标生成 wall-clock 时间 |
+| `hostname` | string | 训练 rank 主机名 |
+| `global_rank` / `local_rank` | integer | Megatron rank 信息 |
+| `pp_rank` / `ep_rank` | integer | pipeline / expert rank |
+| `expert_dp_rank` | integer | Expert-DP rank |
+| `model_layout_signature` | string | 操作者提供的同构布局签名 |
+| `region` | string | 采样区域 |
+| `elapsed_ms` | float | accelerator Event elapsed time |
+| `work_units` | integer | numel、bytes 或 0 |
+| `provider` | string | `musa`、`cuda` 或测试 provider |
+| execution fields | integer | iteration、micro-batch、VP 和 call site |
+
+Rust 协议层拒绝非法 schema、空 job/host/region、超长 region/layout、非有限或负 elapsed time。
+
+### 9.2 MetricBatch
+
+Node Agent 将多条 MetricRecord 封装为：
+
+```json
+{
+  "agent_hostname": "train-042",
+  "sent_at_ns": 123456789,
+  "records": []
+}
+```
+
+单个 UDP payload 上限固定为 60000 bytes。序列化后过大的批次会二分缩小，无法序列化的记录批次直接丢弃。
+
+### 9.3 NodeAlert
+
+Analyzer 将告警输出为一行 JSON，包含原始 rank 信息、cohort 中位数、ratio、robust-z、连续坏次数和 cohort 覆盖率。stdout 应由日志采集系统接管。
+
+## 10. Node Agent 设计
+
+### 10.1 UDS 接收
+
+每台训练节点启动一个 Agent。所有本机 rank 向同一个 Unix datagram socket 非阻塞发送。Agent 对收到的数据执行 JSON 解析和 MetricRecord 校验，无效数据静默丢弃。
+
+### 10.2 批量转发
+
+满足以下任一条件时 flush：
+
+- 缓存记录数达到 `batch_size`；
+- `flush_ms` 定时器触发；
+- Agent 收到 Ctrl-C 准备退出。
+
+UDP 发送失败不会重试，以避免观测链路产生积压。
+
+### 10.3 Socket 路径安全
+
+启动时：
+
+1. 创建 socket 父目录；
+2. 使用 `symlink_metadata` 检查现有路径；
+3. 仅当目标是真正的 Unix socket 时删除陈旧路径；
+4. 普通文件、目录和符号链接会导致 Agent 明确报错，不会被删除。
+
+bind 成功后记录 socket 的 `(device, inode)`。退出时只有当前路径仍是 Unix socket 且身份与启动时一致才删除，避免旧 Agent 删除新 Agent 的 socket 或误删替代文件。
+
+## 11. Analyzer 设计
+
+### 11.1 CohortKey
+
+只有以下字段完全相同的样本才会比较：
+
+```text
+job_id
+window_id
+pp_rank
+ep_rank
+region
+model_layout_signature
+work_units
+iteration_id
+microbatch_id
+num_microbatches
+vp_stage
+call_index
+```
+
+`expert_dp_rank` 不进入 CohortKey，因为同一个 PP+EP 位置的不同 Expert-DP 副本正是要互相比较的对象。
+
+### 11.2 窗口完成条件
+
+每个 cohort 保存：
+
+- `first_seen`：第一条记录抵达时间；
+- `records`：按 global rank 去重的 MetricRecord。
+
+满足任一条件后 finalize：
+
+```text
+unique_record_count >= expected_per_cohort
+或
+now - first_seen >= window_timeout
+```
+
+只有样本数达到 `min_samples` 才进入统计分析。ready cohort 按 `window_id` 排序后处理，避免 HashMap 遍历顺序扰乱 rank 历史。
+
+### 11.3 已完成窗口墓碑
+
+finalize 后将完整 CohortKey 写入墓碑表。接收路径在创建 WindowState 前查询墓碑，命中时丢弃迟到或重复记录。
+
+墓碑保留时间为：
+
+```text
+max(4 * window_timeout, 60 seconds)
+```
+
+定时器周期性清理过期墓碑，以限制长期内存增长。超过墓碑 TTL 的极端迟到数据不属于正常 UDP 时延范围；生产环境仍应通过网络隔离和覆盖率监控发现异常链路。
+
+### 11.4 Median 与 MAD
+
+对一个 cohort 的 elapsed time 计算：
+
+```text
+median = median(elapsed_ms)
+MAD    = median(abs(elapsed_ms - median))
+ratio  = elapsed_ms / median
+robust_z = (elapsed_ms - median) / (1.4826 * MAD + epsilon)
+```
+
+其中：
+
+```text
+epsilon = max(abs(median) * 1e-9, 1e-9)
+```
+
+单窗口坏样本条件为：
+
+```text
+ratio >= ratio_threshold
+AND
+robust_z >= robust_z_threshold
+```
+
+median 小于等于 0 时不分析该 cohort。
+
+### 11.5 连续坏观测
+
+历史按以下键维护：
+
+```text
+job_id + hostname + global_rank + region
+```
+
+每次观测：
+
+1. 要求 `window_id` 严格大于该 rank/region 上一次已处理窗口；
+2. 重复或乱序窗口会清空旧历史；
+3. 将当前 `bad` 放入长度不超过 `history_windows` 的队列；
+4. 从队尾向前统计连续 `true` 数量；
+5. 只有当前为坏且连续数量达到 `required_bad_windows` 才告警。
+
+例如 `坏、好、坏、好、坏` 不会告警；`好、好、坏、坏、坏` 在阈值为 3 时告警。
+
+这里使用“连续已观测窗口”而不是要求 `window_id + 1`，因为 rank 侧允许 `sample_every_windows > 1`。UDP 丢包和主动降采样在协议层无法完全区分，因此告警必须同时关注 `cohort_received / cohort_expected`。
+
+## 12. 11904 卡拓扑计算
+
+对 `tp1-pp31-ep8-cp1`：
+
+```text
+training DP = world / (TP * PP * CP)
+            = 11904 / 31
+            = 384
+
+Expert DP   = training DP / EP
+            = 384 / 8
+            = 48
+```
+
+因此固定 `pp_rank + ep_rank` 后的同构 cohort 期望大小是 48，而不是节点数或 248。
+
+固定 batch 时 micro-batch 数为：
+
+```text
+global_batch_size / (micro_batch_size * training_DP)
+```
+
+实现实际读取每次 `forward_step()` 的 `num_microbatches`，因此支持 ramp-up batch size。
+
+## 13. 构建与安装
+
+```bash
+cd /path/to/straggler-observer/rust
+cargo build --release --workspace
+
+cd ../python
+python -m pip install --no-deps -e .
+```
+
+不安装 Python 包时：
+
+```bash
+export PYTHONPATH=/path/to/straggler-observer/python/src:$PYTHONPATH
+```
+
+建议将 Rust 二进制部署到所有训练节点和管理节点的固定只读目录，例如 `/opt/straggler/bin`。
+
+## 14. 推荐部署顺序
+
+### 14.1 启动 Analyzer
+
+```bash
+/opt/straggler/bin/straggler-analyzer \
+  --bind 10.0.0.10:39091 \
+  --expected-per-cohort 48 \
+  --min-samples 36 \
+  --window-timeout-ms 5000 \
+  --ratio-threshold 1.10 \
+  --robust-z-threshold 5.0 \
+  --history-windows 5 \
+  --required-bad-windows 3
+```
+
+Analyzer 应运行在训练作业之外的管理节点。若必须共节点部署，应绑定专用 CPU 和内存，并避免与训练 rank 争用核心。
+
+### 14.2 每节点启动一个 Agent
+
+```bash
+export MCORE_STRAGGLER_SOCKET=/tmp/straggler-${SLURM_JOB_ID}.sock
+
+/opt/straggler/bin/straggler-node-agent \
+  --socket-path "$MCORE_STRAGGLER_SOCKET" \
+  --analyzer-addr 10.0.0.10:39091 \
+  --batch-size 64 \
+  --flush-ms 250 \
+  --max-datagram-bytes 4096 &
+```
+
+不要让每个 GPU rank 启动一个 Agent。推荐使用 Slurm 每节点一个 task 的独立 step、prolog 或受监督的 systemd scope。
+
+### 14.3 启动训练
+
+```bash
+export MCORE_STRAGGLER_SOCKET=/tmp/straggler-${SLURM_JOB_ID}.sock
+export MCORE_STRAGGLER_MODEL_LAYOUT_SIGNATURE=tp1-pp31-ep8-cp1-v1
+export MCORE_STRAGGLER_SAMPLE_EVERY_WINDOWS=1
+export MCORE_STRAGGLER_QUEUE_CAPACITY=32
+export MCORE_STRAGGLER_EVENT_TIMEOUT_SECONDS=30
+
+python -m megatron_straggler_patch.launcher \
+  /path/to/Megatron-LM/pretrain_gpt.py \
+  --log-straggler \
+  [MEGATRON ARGS ...]
+```
+
+`--disable-straggler-on-startup` 在当前无控制端口实现中表示全程关闭。
+
+## 15. 配置参考
+
+### 15.1 Rank 环境变量
+
+| 变量 | 默认值 | 建议 | 说明 |
+| --- | --- | --- | --- |
+| `MCORE_STRAGGLER_AGENT_SOCKET` | 无 | X1W 使用 | 优先级高于 legacy 名称 |
+| `MCORE_STRAGGLER_SOCKET` | `/dev/shm/...` | 显式设置 | Agent UDS 路径 |
+| `MCORE_STRAGGLER_MODEL_LAYOUT_SIGNATURE` | `unknown` | 必须设置 | 隔离不同模型布局 |
+| `MCORE_STRAGGLER_QUEUE_CAPACITY` | `32` | 32–128 | rank pending Event 上限 |
+| `MCORE_STRAGGLER_SAMPLE_EVERY_WINDOWS` | `1` | 先 1 后调高 | 采样窗口步长 |
+| `MCORE_STRAGGLER_EVENT_TIMEOUT_SECONDS` | `30` | 大于最长正常 step | Event 等待超时 |
+| `MCORE_STRAGGLER_COMPAT_CONTEXT_REGION` | 空 | 通常不要设置 | 恢复包含通信的旧 context 计时 |
+| `MCORE_STRAGGLER_EXTRA_HOOKS` | 空 | 谨慎使用 | JSON 额外 hook 配置 |
+
+无效额外 hook JSON 会被标记为 skipped，不会终止训练。环境变量中的整数和浮点值仍应由部署系统做格式校验。
+
+### 15.2 Agent 参数
+
+| 参数 | 默认值 | 说明 |
+| --- | ---: | --- |
+| `--socket-path` | 必填 | 本机 UDS 路径 |
+| `--analyzer-addr` | 必填 | Analyzer UDP 地址 |
+| `--batch-size` | 64 | 最大逻辑批次记录数 |
+| `--flush-ms` | 250 | 定时 flush 周期 |
+| `--max-datagram-bytes` | 4096 | 单条 rank UDS 接收缓冲区 |
+
+### 15.3 Analyzer 参数
+
+| 参数 | 默认值 | 说明 |
+| --- | ---: | --- |
+| `--bind` | `0.0.0.0:39091` | UDP 监听地址 |
+| `--expected-per-cohort` | 48 | 完整 cohort 样本数 |
+| `--min-samples` | 8 | 超时后允许分析的最少样本 |
+| `--window-timeout-ms` | 5000 | cohort 等待时间 |
+| `--ratio-threshold` | 1.10 | 相对中位数阈值 |
+| `--robust-z-threshold` | 5.0 | MAD robust-z 阈值 |
+| `--history-windows` | 5 | 每 rank/region 历史容量 |
+| `--required-bad-windows` | 3 | 连续坏观测阈值 |
+
+应保证 `required_bad_windows <= history_windows`，否则告警条件永远无法满足。
+
+## 16. 额外 Hook 扩展
+
+示例：
+
+```bash
+export MCORE_STRAGGLER_EXTRA_HOOKS='[
+  {
+    "path": "my_package.layers:PureCompute.forward",
+    "region": "custom_compute",
+    "work_units": "numel",
+    "require_execution_context": true
+  }
+]'
+```
+
+约束：
+
+- `path` 和 `region` 必须是非空字符串；
+- `work_units` 只能为 `numel`、`nbytes` 或 `zero`；
+- `require_execution_context` 必须是 JSON boolean；
+- hook 方法必须是纯本地计算或明确的本地数据传输；
+- 不要包围 collective、send/recv、wait、barrier 或包含它们的高层函数；
+- region 名称应稳定，长度不超过 128；
+- 新 region 上线前应验证不同 rank 的 `work_units` 是否可比。
+
+新增协议字段时必须同步修改 Python dataclass、Rust protocol、兼容默认值和两侧测试。破坏性字段变更必须提升 `schema_version`。
+
+## 17. 告警消费与监控
+
+建议日志系统解析 Analyzer stdout，并至少建立以下监控：
+
+- 每 region 的 `cohort_received / cohort_expected`；
+- 每节点 UDS 发送丢弃率；
+- rank pending queue full 次数；
+- Event timeout 和 query failure 次数；
+- Agent 进程存活和 UDP 出站错误；
+- Analyzer 窗口数量、历史键数量和进程 RSS；
+- 告警关联的 MUSA/GPU 频率、温度、功耗、ECC、PCIe 与 NUMA 数据。
+
+告警解释顺序：
+
+1. 先检查 cohort 覆盖率；
+2. 确认 layout、work_units 和 execution fields 一致；
+3. 检查同一 hostname 上是否多个 rank 同时变慢；
+4. 对照硬件频率、温度和链路遥测；
+5. 必要时注入可控延迟复现，而不是仅依赖单次线上告警。
+
+## 18. 故障模式与处理
+
+| 现象 | 可能原因 | 处理 |
+| --- | --- | --- |
+| 没有任何指标 | detector 未启用、provider 不可用、hook skipped | 检查 `--log-straggler`、安装结果和设备 Event API |
+| rank 有指标但 Analyzer 无数据 | Agent 未启动、UDS 路径不一致、UDP 被阻断 | 对照 socket 环境变量和 Agent 参数 |
+| cohort_received 很低 | UDP 丢包、rank hook 覆盖不完整、work_units 过度分裂 | 检查 Agent、网络和 cohort key |
+| `local_expert_compute` cohort 过碎 | token 路由工作量不同 | 先使用 `mlp_compute`，再考虑分桶或归一化 |
+| Agent 拒绝 socket 路径 | 路径已被普通文件/符号链接占用 | 检查配置，不要手工强删未知文件 |
+| 不产生连续告警 | `required_bad_windows` 太高或历史容量太小 | 检查两个参数及正常窗口是否中断 streak |
+| CUDA Graph 下无 compute 指标 | replay 不再执行 Python wrapper | 改用 graph 内 Event 或 graph 外稳定边界 |
+| Event timeout 增长 | step 太长、设备异常或 report 推进不足 | 调大超时并检查设备与训练进度 |
+
+## 19. 验收流程
+
+### 19.1 开发机测试
+
+```bash
+PYTHONPATH=python/src python -m unittest discover -s python/tests -v
+
+cd rust
+cargo test --workspace --all-targets
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all -- --check
+```
+
+覆盖重点包括：
+
+- Event 延迟 query 和重试；
+- micro-batch/site 轮转；
+- launcher 脚本目录导入；
+- 非法额外 hook fail-open；
+- Analyzer 连续坏 streak；
+- finalized window 拒绝迟到数据；
+- Agent 不删除普通文件；
+- Agent 只清理自己绑定的 socket。
+
+### 19.2 单设备 MUSA 探测
+
+```bash
+python python/tools/x1w_musa_probe.py
+```
+
+期望输出：
+
+- `provider` 为 `musa`；
+- `region` 为 `checkpoint_d2h`；
+- `elapsed_ms > 0`；
+- `work_units` 等于 staging tensor bytes。
+
+### 19.3 小规模集群
+
+1. 启动一个 Analyzer；
+2. 每节点启动一个 Agent；
+3. 运行固定 batch 的短训练；
+4. 确认每个核心 region 的 cohort 覆盖率；
+5. 对单卡注入可控计算延迟或降频；
+6. 确认连续阈值前不告警、达到阈值后只定位目标 hostname/rank；
+7. 停止 Agent 或 Analyzer，确认训练不中断；
+8. 对比 patch 开关前后的 tokens/s、step p50/p99 和 CPU 利用率。
+
+### 19.4 扩容到生产
+
+扩容前必须确认：
+
+- `expected_per_cohort` 按实际 TP/PP/EP/CP 计算；
+- `model_layout_signature` 在所有 rank 一致且版本化；
+- 管理网允许 Agent 到 Analyzer 的 UDP；
+- Analyzer stdout 已接入日志系统；
+- 对低覆盖率和进程退出配置告警；
+- 完成至少一次真实慢节点注入演练。
+
+## 20. 安全与资源边界
+
+- Analyzer 应绑定受控管理网地址，不要暴露到公网；
+- UDS 路径应位于作业专属目录或包含 job ID；
+- Agent 会拒绝删除非 socket 路径；
+- UDP 无鉴权，网络侧必须限制发送源；
+- Analyzer 历史仍是单进程内存状态，应监控 RSS；
+- 墓碑有 TTL，但 rank history 当前没有作业级自动过期；
+- 训练 rank 队列满时丢指标，不得通过扩大到无界队列解决；
+- Analyzer/Agent 应限制 CPU 与内存，避免争用训练资源。
+
+## 21. 已知限制与后续方向
+
+建议按优先级推进：
+
+1. 为 rank history 增加作业结束清理、TTL 和总量上限；
+2. 增加 Agent/Analyzer 自监控指标，而不只依赖 stderr；
+3. 为 UDP 链路增加可选的序号、丢包统计或可靠传输层；
+4. 为 `local_expert_compute` 增加工作量分桶或归一化模型；
+5. 增加 Analyzer 双实例、状态持久化和故障切换；
+6. 支持 graph 内 Event 或更稳定的 CUDA Graph 外采样点；
+7. 在可信边界不足的部署中增加消息认证；
+8. 增加真实 MUSA optimizer H2D 集成测试，而不只使用 fake stream。
+
+任何优化都必须优先保持“训练路径无 collective、无 synchronize、无阻塞回压”这一核心边界。
