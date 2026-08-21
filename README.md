@@ -111,6 +111,24 @@ python -m megatron_straggler_patch.launcher \
   <其余原训练参数>
 ```
 
+### 单机 4 卡 A100 快速验收
+
+仓库提供了一键脚本，默认使用相邻目录的 `../Megatron-LM`，构建两个 Rust
+二进制，启动本机 Analyzer 和 Node Agent，再以 `TP=1, PP=1, DP=4` 运行 mock
+训练：
+
+```bash
+MEGATRON_ROOT=/path/to/Megatron-LM \
+bash scripts/run_a100_4gpu.sh
+```
+
+该拓扑的四个 rank 属于同一个 Analyzer cohort，因此
+`expected-per-cohort=min-samples=4`。训练日志、Agent 日志和 Analyzer 告警写入
+`logs/<job-id>/`。重复运行且不需要重新编译时可设置 `SKIP_BUILD=1`；其余训练参数
+可以追加在脚本命令末尾，环境变量 `TRAIN_ITERS`、`MASTER_PORT`、
+`RATIO_THRESHOLD` 和 `REQUIRED_BAD_WINDOWS` 也可覆盖默认值。Analyzer 只输出告警，
+健康运行且没有慢卡时 `analyzer.log` 只有启动行是正常现象。
+
 `--disable-straggler-on-startup` 在当前无控制端口实现中表示全程关闭，不要同时
 使用。现有 `--straggler-ctrlr-port` 和 `--straggler-minmax-count` 仅为 CLI/API
 兼容保留，不参与新分析。
