@@ -53,6 +53,32 @@ class TestHooks(unittest.TestCase):
         state = ("cuda:0", Tensor(), True)
         self.assertEqual(_work_units("state_nbytes", (object(), state), {}), 32)
 
+    def test_execution_context_uses_parameter_names_across_signatures(self):
+        import megatron_straggler_patch.hooks as hooks
+
+        module = types.ModuleType("_straggler_schedule_fixture")
+
+        def forward_step(model, vp_stage, current_microbatch, num_microbatches):
+            return model
+
+        module.forward_step = forward_step
+        sys.modules[module.__name__] = module
+        try:
+            with patch.object(hooks, "EXECUTION_HOOK_PATH", f"{module.__name__}:forward_step"), patch.object(
+                hooks, "execution_scope"
+            ) as scope:
+                self.assertTrue(hooks.install_execution_context_hook())
+                module.forward_step("model", 7, 3, 12)
+
+            scope.assert_called_once_with(
+                iteration_id=-1,
+                microbatch_id=3,
+                num_microbatches=12,
+                vp_stage=7,
+            )
+        finally:
+            sys.modules.pop(module.__name__, None)
+
 
 if __name__ == "__main__":
     unittest.main()

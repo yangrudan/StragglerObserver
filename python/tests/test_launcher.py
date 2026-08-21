@@ -27,9 +27,9 @@ class TestLaunchers(unittest.TestCase):
                         __import__("sibling_module")
                         return {"sibling_module:VALUE": "installed"}
 
-                    with patch.object(
-                        module, "install", side_effect=assert_importable_during_install
-                    ), patch.object(module, "emit_capability_report") as emit:
+                    with patch.object(module, "install", side_effect=assert_importable_during_install), patch.object(
+                        module, "emit_capability_report"
+                    ) as emit:
                         module.main()
 
                     self.assertEqual(sys.argv, [str(script.resolve()), "--flag"])
@@ -43,9 +43,10 @@ class TestLaunchers(unittest.TestCase):
         from megatron_straggler_patch.diagnostics import emit_capability_report
 
         stderr = StringIO()
-        with patch(
-            "megatron_straggler_patch.diagnostics.TorchEventProvider.detect"
-        ) as detect, patch("sys.stderr", stderr):
+        with patch("megatron_straggler_patch.diagnostics.TorchEventProvider.detect") as detect, patch(
+            "megatron_straggler_patch.diagnostics.megatron_revision",
+            return_value={"root": "/checkout", "revision": "abc123"},
+        ), patch("sys.stderr", stderr):
             detect.return_value = type("Provider", (), {"name": "cuda"})()
             report = emit_capability_report(
                 {"megatron_straggler_patch.diagnostics:capability_report": "installed"},
@@ -56,6 +57,7 @@ class TestLaunchers(unittest.TestCase):
         self.assertEqual(emitted, report)
         self.assertEqual(report["provider"], "cuda")
         self.assertEqual(report["adapter"], "generic")
+        self.assertEqual(report["megatron"]["revision"], "abc123")
         self.assertEqual(report["hooks"][0]["status"], "installed")
         self.assertIn("hook_results", report["hooks"][0]["signature"])
 

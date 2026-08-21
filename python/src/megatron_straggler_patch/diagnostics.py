@@ -5,10 +5,37 @@ from __future__ import annotations
 import inspect
 import json
 import socket
+import subprocess
 import sys
+from pathlib import Path
 from typing import Any, Mapping
 
 from .device import TorchEventProvider
+
+
+def megatron_revision() -> dict[str, str | None]:
+    """Resolve the imported Megatron checkout and exact Git revision when available."""
+    try:
+        import megatron
+
+        location = Path(megatron.__file__).resolve()
+    except Exception:
+        return {"root": None, "revision": None}
+    root = next((parent for parent in location.parents if (parent / ".git").exists()), None)
+    if root is None:
+        return {"root": str(location.parent), "revision": None}
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        revision = result.stdout.strip() or None
+    except Exception:
+        revision = None
+    return {"root": str(root), "revision": revision}
 
 
 def _resolve_target(path: str) -> Any:
@@ -43,6 +70,7 @@ def capability_report(
         "event": "straggler_capabilities",
         "adapter": adapter,
         "provider": provider.name if provider is not None else None,
+        "megatron": megatron_revision(),
         "hooks": hooks,
     }
 

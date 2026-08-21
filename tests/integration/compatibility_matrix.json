@@ -1,0 +1,101 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "id": "cuda-dense-tp1-pp1-dp4",
+      "accelerator": "cuda",
+      "adapter": "generic",
+      "model": "dense",
+      "tp": 1,
+      "pp": 1,
+      "ep": 1,
+      "dp": 4,
+      "required_regions": ["mlp_compute"],
+      "timing_contract": "local_compute"
+    },
+    {
+      "id": "cuda-dense-tp1-pp2-dp4",
+      "accelerator": "cuda",
+      "adapter": "generic",
+      "model": "dense",
+      "tp": 1,
+      "pp": 2,
+      "ep": 1,
+      "dp": 4,
+      "required_regions": ["mlp_compute"],
+      "timing_contract": "local_compute"
+    },
+    {
+      "id": "cuda-dense-tp2-pp1-dp4",
+      "accelerator": "cuda",
+      "adapter": "generic",
+      "model": "dense",
+      "tp": 2,
+      "pp": 1,
+      "ep": 1,
+      "dp": 4,
+      "required_regions": ["mlp_compute"],
+      "timing_contract": "mlp_forward_includes_tp_collective"
+    },
+    {
+      "id": "cuda-moe-tp1-pp1-ep2-dp8",
+      "accelerator": "cuda",
+      "adapter": "generic",
+      "model": "moe",
+      "tp": 1,
+      "pp": 1,
+      "ep": 2,
+      "dp": 8,
+      "required_regions": ["local_expert_compute"],
+      "timing_contract": "local_expert_forward"
+    },
+    {
+      "id": "cuda-offload-tp1-pp1-dp4",
+      "accelerator": "cuda",
+      "adapter": "generic",
+      "model": "dense",
+      "tp": 1,
+      "pp": 1,
+      "ep": 1,
+      "dp": 4,
+      "required_regions": ["activation_d2h", "activation_h2d", "optimizer_d2h", "optimizer_h2d"],
+      "timing_contract": "dedicated_transfer_streams"
+    },
+    {
+      "id": "musa-dense-tp1-pp1-dp4",
+      "accelerator": "musa",
+      "adapter": "x1w_musa",
+      "model": "dense",
+      "tp": 1,
+      "pp": 1,
+      "ep": 1,
+      "dp": 4,
+      "required_regions": ["mlp_compute"],
+      "timing_contract": "local_compute"
+    },
+    {
+      "id": "musa-moe-tp1-pp1-ep2-dp8",
+      "accelerator": "musa",
+      "adapter": "x1w_musa",
+      "model": "moe",
+      "tp": 1,
+      "pp": 1,
+      "ep": 2,
+      "dp": 8,
+      "required_regions": ["local_expert_compute"],
+      "timing_contract": "local_expert_forward"
+    },
+    {
+      "id": "musa-x1w-offload-tp1-pp1-dp4",
+      "accelerator": "musa",
+      "adapter": "x1w_musa",
+      "model": "dense",
+      "tp": 1,
+      "pp": 1,
+      "ep": 1,
+      "dp": 4,
+      "required_regions": ["activation_d2h", "activation_h2d", "optimizer_d2h", "optimizer_h2d", "checkpoint_d2h"],
+      "timing_contract": "dedicated_transfer_streams"
+    }
+  ]
+}

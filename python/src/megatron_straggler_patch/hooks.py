@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import importlib
+import inspect
 import json
 import os
 from dataclasses import dataclass
@@ -98,11 +99,30 @@ def install_execution_context_hook() -> bool:
     if getattr(original, "__low_overhead_straggler_execution_hook__", False):
         return False
 
+    try:
+        signature = inspect.signature(original)
+    except (TypeError, ValueError):
+        signature = None
+
     @functools.wraps(original)
     def wrapped(*args: Any, **kwargs: Any):
-        num_microbatches = int(kwargs.get("num_microbatches", args[3] if len(args) > 3 else 0))
-        microbatch_id = kwargs.get("current_microbatch", args[11] if len(args) > 11 else -1)
-        vp_stage = kwargs.get("vp_stage", args[12] if len(args) > 12 else -1)
+        values: dict[str, Any] = {}
+        if signature is not None:
+            try:
+                values = dict(signature.bind_partial(*args, **kwargs).arguments)
+            except TypeError:
+                pass
+
+        def value(name: str, fallback_index: int, default: Any) -> Any:
+            if name in values:
+                return values[name]
+            if name in kwargs:
+                return kwargs[name]
+            return args[fallback_index] if len(args) > fallback_index else default
+
+        num_microbatches = int(value("num_microbatches", 3, 0))
+        microbatch_id = value("current_microbatch", 11, -1)
+        vp_stage = value("vp_stage", 12, -1)
         with execution_scope(
             iteration_id=_current_iteration(),
             microbatch_id=int(microbatch_id if microbatch_id is not None else -1),
