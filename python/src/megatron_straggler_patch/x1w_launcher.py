@@ -6,6 +6,7 @@ import runpy
 import sys
 from pathlib import Path
 
+from .diagnostics import emit_capability_report
 from .platforms.x1w_musa import install
 
 
@@ -17,7 +18,8 @@ def main() -> None:
     sys.argv = sys.argv[1:]
     sys.argv[0] = script
     sys.path.insert(0, str(Path(script).parent))
-    install()
+    hook_results = install()
+    emit_capability_report(hook_results, adapter="x1w_musa")
     runpy.run_path(script, run_name="__main__")
 
 
