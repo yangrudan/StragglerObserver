@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import socket
 import sys
 from typing import Any, Mapping
 
@@ -53,5 +54,19 @@ def emit_capability_report(
 ) -> dict[str, Any]:
     """Emit one compact JSON line to stderr and return it for callers/tests."""
     report = capability_report(hook_results, adapter=adapter)
+    print(json.dumps(report, separators=(",", ":"), sort_keys=True), file=sys.stderr, flush=True)
+    return report
+
+
+def emit_rank_stats(*, rank: int, window_id: int, regions: Mapping[str, Any]) -> dict[str, Any]:
+    """Emit a periodic rank-side sampling summary."""
+    report = {
+        "schema_version": 1,
+        "event": "straggler_rank_stats",
+        "hostname": socket.gethostname(),
+        "global_rank": rank,
+        "window_id": window_id,
+        "regions": regions,
+    }
     print(json.dumps(report, separators=(",", ":"), sort_keys=True), file=sys.stderr, flush=True)
     return report

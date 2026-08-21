@@ -6,7 +6,7 @@ import contextlib
 import queue
 import threading
 import time
-from collections import deque
+from collections import defaultdict, deque
 from dataclasses import dataclass
 from typing import Any, Iterator
 
@@ -73,6 +73,7 @@ class AsyncEventSampler:
         self.dropped_queue_full = 0
         self.dropped_event_timeout = 0
         self.query_failures = 0
+        self._region_stats: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
         self._captured_regions: set[str] = set()
         self._observed_sites: dict[str, set[tuple[int, int]]] = {}
         self._target_sites: dict[str, tuple[int, int]] = {}
@@ -103,6 +104,8 @@ class AsyncEventSampler:
             site = (vp_stage, call_index)
 
         with self._lock:
+            stats = self._region_stats[region]
+            stats["hook_calls"] += 1
             if not self.enabled or self.window_id % self.sample_every_windows != 0:
                 return None
             sample_index = self.window_id // self.sample_every_windows
@@ -128,6 +131,7 @@ class AsyncEventSampler:
             if region in self._captured_regions:
                 return None
             self._captured_regions.add(region)
+            stats["tickets_claimed"] += 1
             return SamplingTicket(
                 window_id=self.window_id,
                 region=region,
@@ -152,8 +156,12 @@ class AsyncEventSampler:
                 stop_event=self.provider.create_event(),
             )
             self.provider.record(active.start_event)
+            with self._lock:
+                self._region_stats[ticket.region]["events_started"] += 1
             return active
         except Exception:
+            with self._lock:
+                self._region_stats[ticket.region]["event_start_failures"] += 1
             self._release(ticket)
             return None
 
@@ -171,10 +179,14 @@ class AsyncEventSampler:
             with self._lock:
                 if len(self._pending) >= self.queue_capacity:
                     self.dropped_queue_full += 1
+                    self._region_stats[active.ticket.region]["dropped_queue_full"] += 1
                 else:
                     self._pending.append(pending)
+                    self._region_stats[active.ticket.region]["samples_enqueued"] += 1
         except Exception:
-            self.query_failures += 1
+            with self._lock:
+                self.query_failures += 1
+                self._region_stats[active.ticket.region]["event_finish_failures"] += 1
 
     @contextlib.contextmanager
     def measure(self, ticket: SamplingTicket, work_units: int = 0) -> Iterator[None]:
@@ -214,7 +226,9 @@ class AsyncEventSampler:
             try:
                 if not self.provider.query(pending.stop_event):
                     if time.monotonic() - pending.first_seen >= self.event_timeout_s:
-                        self.dropped_event_timeout += 1
+                        with self._lock:
+                            self.dropped_event_timeout += 1
+                            self._region_stats[pending.ticket.region]["dropped_event_timeout"] += 1
                     else:
                         retry.append(pending)
                     continue
@@ -233,16 +247,28 @@ class AsyncEventSampler:
                     vp_stage=ticket.vp_stage,
                     call_index=ticket.call_index,
                 )
-                self.sink.send(record.to_bytes())
+                sent = self.sink.send(record.to_bytes())
+                with self._lock:
+                    counter = "samples_exported" if sent else "dropped_sink"
+                    self._region_stats[ticket.region][counter] += 1
             except Exception:
-                self.query_failures += 1
+                with self._lock:
+                    self.query_failures += 1
+                    self._region_stats[pending.ticket.region]["query_failures"] += 1
 
         if retry:
             with self._lock:
                 available = self.queue_capacity - len(self._pending)
                 if available < len(retry):
                     self.dropped_queue_full += len(retry) - max(0, available)
+                    for pending in retry[max(0, available) :]:
+                        self._region_stats[pending.ticket.region]["dropped_queue_full"] += 1
                 self._pending.extend(retry[: max(0, available)])
+
+    def stats_snapshot(self) -> dict[str, dict[str, int]]:
+        """Return a consistent copy of per-region sampling counters."""
+        with self._lock:
+            return {region: dict(sorted(counters.items())) for region, counters in sorted(self._region_stats.items())}
 
     def _run(self) -> None:
         while True:

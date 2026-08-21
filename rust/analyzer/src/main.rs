@@ -1,9 +1,10 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use clap::Parser;
+use serde::Serialize;
 use straggler_protocol::{MetricBatch, MetricRecord, NodeAlert};
 use tokio::net::UdpSocket;
 use tokio::time;
@@ -34,6 +35,57 @@ struct Args {
 
     #[arg(long, default_value_t = 3)]
     required_bad_windows: usize,
+
+    #[arg(long, default_value_t = 5_000)]
+    stats_interval_ms: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+struct RegionStats {
+    records_received: u64,
+    cohorts_complete: u64,
+    cohorts_partial: u64,
+    cohorts_insufficient: u64,
+    decisions_median_nonpositive: u64,
+    decisions_ratio_below_threshold: u64,
+    decisions_robust_z_below_threshold: u64,
+    decisions_streak_below_required: u64,
+    alerts_emitted: u64,
+}
+
+#[derive(Serialize)]
+struct AnalyzerStatsReport<'a> {
+    schema_version: u16,
+    event: &'static str,
+    regions: &'a BTreeMap<String, RegionStats>,
+}
+
+fn emit_analyzer_stats(stats: &BTreeMap<String, RegionStats>) {
+    let report = AnalyzerStatsReport {
+        schema_version: 1,
+        event: "straggler_analyzer_stats",
+        regions: stats,
+    };
+    if let Ok(line) = serde_json::to_string(&report) {
+        eprintln!("{line}");
+    }
+}
+
+fn observe_cohort(
+    stats: &mut BTreeMap<String, RegionStats>,
+    region: &str,
+    received: usize,
+    args: &Args,
+) -> bool {
+    let region_stats = stats.entry(region.to_string()).or_default();
+    if received >= args.expected_per_cohort {
+        region_stats.cohorts_complete += 1;
+    } else if received >= args.min_samples {
+        region_stats.cohorts_partial += 1;
+    } else {
+        region_stats.cohorts_insufficient += 1;
+    }
+    received >= args.min_samples
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -166,6 +218,7 @@ fn analyze_window(
     state: WindowState,
     args: &Args,
     histories: &mut HashMap<RankHistoryKey, RankHistory>,
+    observability: &mut BTreeMap<String, RegionStats>,
 ) {
     let records: Vec<MetricRecord> = state.records.into_values().collect();
     let cohort_received = records.len();
@@ -173,13 +226,25 @@ fn analyze_window(
         return;
     };
     if med <= 0.0 {
+        observability
+            .entry(key.region.clone())
+            .or_default()
+            .decisions_median_nonpositive += records.len() as u64;
         return;
     }
     let epsilon = (med.abs() * 1e-9).max(1e-9);
     for record in records {
         let ratio = record.elapsed_ms / med;
         let robust_z = (record.elapsed_ms - med) / (1.4826 * mad + epsilon);
-        let bad = ratio >= args.ratio_threshold && robust_z >= args.robust_z_threshold;
+        let ratio_bad = ratio >= args.ratio_threshold;
+        let z_bad = robust_z >= args.robust_z_threshold;
+        let bad = ratio_bad && z_bad;
+        let region_stats = observability.entry(record.region.clone()).or_default();
+        if !ratio_bad {
+            region_stats.decisions_ratio_below_threshold += 1;
+        } else if !z_bad {
+            region_stats.decisions_robust_z_below_threshold += 1;
+        }
         let history_key = RankHistoryKey {
             job_id: record.job_id.clone(),
             hostname: record.hostname.clone(),
@@ -190,6 +255,7 @@ fn analyze_window(
         let (bad_windows, history_windows) =
             history.observe(key.window_id, bad, args.history_windows);
         if bad && bad_windows >= args.required_bad_windows.max(1) {
+            region_stats.alerts_emitted += 1;
             let alert = NodeAlert {
                 schema_version: 1,
                 job_id: record.job_id.clone(),
@@ -218,6 +284,8 @@ fn analyze_window(
             if let Ok(line) = serde_json::to_string(&alert) {
                 println!("{line}");
             }
+        } else if bad {
+            region_stats.decisions_streak_below_required += 1;
         }
     }
 }
@@ -232,8 +300,11 @@ async fn main() -> Result<()> {
     let mut windows: HashMap<CohortKey, WindowState> = HashMap::new();
     let mut finalized: HashMap<CohortKey, Instant> = HashMap::new();
     let mut histories: HashMap<RankHistoryKey, RankHistory> = HashMap::new();
+    let mut observability: BTreeMap<String, RegionStats> = BTreeMap::new();
     let mut ticker = time::interval(Duration::from_millis(200));
     ticker.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+    let mut stats_ticker = time::interval(Duration::from_millis(args.stats_interval_ms.max(1)));
+    stats_ticker.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let timeout = Duration::from_millis(args.window_timeout_ms.max(1));
     let finalized_ttl = timeout.saturating_mul(4).max(Duration::from_secs(60));
 
@@ -242,6 +313,7 @@ async fn main() -> Result<()> {
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break,
+            _ = stats_ticker.tick() => emit_analyzer_stats(&observability),
             _ = ticker.tick() => {
                 finalized.retain(|_, finalized_at| finalized_at.elapsed() < finalized_ttl);
                 let mut ready: Vec<CohortKey> = windows
@@ -256,8 +328,19 @@ async fn main() -> Result<()> {
                 for key in ready {
                     if let Some(state) = windows.remove(&key) {
                         finalized.insert(key.clone(), Instant::now());
-                        if state.records.len() >= args.min_samples {
-                            analyze_window(&key, state, &args, &mut histories);
+                        if observe_cohort(
+                            &mut observability,
+                            &key.region,
+                            state.records.len(),
+                            &args,
+                        ) {
+                            analyze_window(
+                                &key,
+                                state,
+                                &args,
+                                &mut histories,
+                                &mut observability,
+                            );
                         }
                     }
                 }
@@ -270,11 +353,14 @@ async fn main() -> Result<()> {
                     continue;
                 };
                 for record in batch.records.into_iter().filter(MetricRecord::is_valid) {
+                    let region = record.region.clone();
+                    observability.entry(region).or_default().records_received += 1;
                     insert_record(&mut windows, &finalized, record);
                 }
             }
         }
     }
+    emit_analyzer_stats(&observability);
     Ok(())
 }
 
@@ -304,6 +390,20 @@ mod tests {
             num_microbatches: 8,
             vp_stage: 0,
             call_index: 3,
+        }
+    }
+
+    fn args() -> Args {
+        Args {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            expected_per_cohort: 4,
+            min_samples: 4,
+            window_timeout_ms: 5_000,
+            ratio_threshold: 1.10,
+            robust_z_threshold: 5.0,
+            history_windows: 5,
+            required_bad_windows: 1,
+            stats_interval_ms: 5_000,
         }
     }
 
@@ -346,5 +446,39 @@ mod tests {
 
         assert!(!insert_record(&mut windows, &finalized, record));
         assert!(windows.is_empty());
+    }
+
+    #[test]
+    fn observability_counts_cohort_and_decision_reasons() {
+        let args = args();
+        let mut records = HashMap::new();
+        for (rank, value) in [10.0, 10.1, 9.9, 20.0].into_iter().enumerate() {
+            let mut record = metric(value);
+            record.global_rank = rank as i64;
+            records.insert(record.global_rank, record);
+        }
+        let key = CohortKey::from(records.values().next().unwrap());
+        let mut observability = BTreeMap::new();
+        assert!(observe_cohort(
+            &mut observability,
+            &key.region,
+            records.len(),
+            &args,
+        ));
+        analyze_window(
+            &key,
+            WindowState {
+                first_seen: Instant::now(),
+                records,
+            },
+            &args,
+            &mut HashMap::new(),
+            &mut observability,
+        );
+
+        let stats = &observability["mlp_compute"];
+        assert_eq!(stats.cohorts_complete, 1);
+        assert_eq!(stats.decisions_ratio_below_threshold, 3);
+        assert_eq!(stats.alerts_emitted, 1);
     }
 }

@@ -9,6 +9,7 @@ import threading
 from typing import Any
 
 from .device import TorchEventProvider
+from .diagnostics import emit_rank_stats
 from .protocol import Topology
 from .sampler import ActiveSample, AsyncEventSampler, SamplingTicket
 from .sink import UnixDatagramSink
@@ -37,6 +38,7 @@ class StragglerDetector:
         self.bdata = False
         self._sampler: AsyncEventSampler | None = None
         self._local = threading.local()
+        self._stats_every_windows = 100
         # Preserve attributes callers may invoke directly.
         self.start = self.start_method
         self.stop = self.stop_method
@@ -75,6 +77,7 @@ class StragglerDetector:
         )
         self._enabled = bool(enabled)
         self._sampler.enabled = self._enabled
+        self._stats_every_windows = max(0, int(os.getenv("MCORE_STRAGGLER_STATS_EVERY_WINDOWS", "100")))
 
     @property
     def enabled(self) -> bool:
@@ -134,6 +137,12 @@ class StragglerDetector:
         del total_flops, log_interval
         if self._sampler is not None:
             self._sampler.advance_window()
+            if self._stats_every_windows > 0 and self._sampler.window_id % self._stats_every_windows == 0:
+                emit_rank_stats(
+                    rank=self.rank,
+                    window_id=self._sampler.window_id,
+                    regions=self._sampler.stats_snapshot(),
+                )
         # No collective and no rank-0 aggregation.
         return False
 

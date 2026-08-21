@@ -94,6 +94,12 @@ class TestAsyncEventSampler(unittest.TestCase):
             wait_for_payloads(sink, 1)
             self.assertEqual(provider.query_count, 1)
             self.assertEqual(json.loads(sink.payloads[0])["window_id"], 0)
+            stats = sampler.stats_snapshot()["optimizer_d2h"]
+            self.assertEqual(stats["hook_calls"], 1)
+            self.assertEqual(stats["tickets_claimed"], 1)
+            self.assertEqual(stats["events_started"], 1)
+            self.assertEqual(stats["samples_enqueued"], 1)
+            self.assertEqual(stats["samples_exported"], 1)
         finally:
             sampler.close()
 
