@@ -38,6 +38,11 @@ DEFAULT_HOOKS = (
         "nbytes",
     ),
     HookSpec(
+        "megatron.core.pipeline_parallel.fine_grained_activation_offload:" "ChunkOffloadHandler.reload",
+        "activation_h2d",
+        "state_nbytes",
+    ),
+    HookSpec(
         "megatron.core.optimizer.cpu_offloading.hybrid_optimizer:" "HybridDeviceOptimizer._set_sub_optimizer_grads",
         "optimizer_d2h",
         "zero",
@@ -55,11 +60,15 @@ def _first_tensor(args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any | None:
 
 def _work_units(kind: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> int:
     tensor = _first_tensor(args, kwargs)
+    if kind == "state_nbytes" and len(args) > 1:
+        state = args[1]
+        if isinstance(state, tuple) and len(state) > 1:
+            tensor = state[1]
     if tensor is None or kind == "zero":
         return 0
     try:
         units = int(tensor.numel())
-        return units * int(tensor.element_size()) if kind == "nbytes" else units
+        return units * int(tensor.element_size()) if kind.endswith("nbytes") else units
     except Exception:
         return 0
 
@@ -183,4 +192,11 @@ def install_default_hooks() -> dict[str, str]:
             # Optional implementations differ by Megatron version. One missing
             # hook must not disable training or other hooks.
             results[spec.path] = f"skipped:{type(exc).__name__}"
+
+    from .transfer_hooks import HYBRID_OPTIMIZER_H2D_HOOK, install_optimizer_h2d_hook
+
+    try:
+        results[HYBRID_OPTIMIZER_H2D_HOOK] = "installed" if install_optimizer_h2d_hook() else "already-installed"
+    except Exception as exc:
+        results[HYBRID_OPTIMIZER_H2D_HOOK] = f"skipped:{type(exc).__name__}"
     return results

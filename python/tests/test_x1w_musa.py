@@ -93,9 +93,7 @@ class TestX1WMusaAdapter(unittest.TestCase):
         class HybridOptimizer:
             def _register_param_copy_back_gpu_hook(self):
                 for sub_optimizer in self.cpu_optimizers:
-                    sub_optimizer.register_step_post_hook(
-                        lambda _optimizer, _args, _kwargs: calls.append(("copy",))
-                    )
+                    sub_optimizer.register_step_post_hook(lambda _optimizer, _args, _kwargs: calls.append(("copy",)))
 
         owner = HybridOptimizer()
         owner.cpu_optimizers = [optimizer]
@@ -104,7 +102,7 @@ class TestX1WMusaAdapter(unittest.TestCase):
         fake_torch = types.SimpleNamespace(cuda=FakeCuda(calls))
 
         with patch(
-            "megatron_straggler_patch.platforms.x1w_musa.get_detector",
+            "megatron_straggler_patch.transfer_hooks.get_detector",
             return_value=detector,
         ), patch.dict(sys.modules, {"torch": fake_torch}):
             self.assertTrue(_wrap_optimizer_h2d_registration(HybridOptimizer))
