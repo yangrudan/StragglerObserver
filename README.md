@@ -129,6 +129,23 @@ bash scripts/run_a100_4gpu.sh
 `RATIO_THRESHOLD` 和 `REQUIRED_BAD_WINDOWS` 也可覆盖默认值。Analyzer 只输出告警，
 健康运行且没有慢卡时 `analyzer.log` 只有启动行是正常现象。
 
+### TP1-PP2 的 DP2/DP4 验收
+
+同一份脚本通过 `DP_SIZE` 切换两种拓扑：
+
+```bash
+# 4 卡：TP1-PP2-DP2
+DP_SIZE=2 MEGATRON_ROOT=/path/to/Megatron-LM bash scripts/run_a100_tp1_pp2.sh
+
+# 8 卡：TP1-PP2-DP4
+DP_SIZE=4 MEGATRON_ROOT=/path/to/Megatron-LM bash scripts/run_a100_tp1_pp2.sh
+```
+
+脚本会把 `expected-per-cohort` 和 `min-samples` 设置为 DP size。DP2 只有两个
+同构样本，默认把 robust-z 阈值降为 `0.60`，仅用于验证 PP2 下的采样、传输和
+告警链路；DP4 保持 `5.0`，适合验证稳健统计。默认 global batch 为 16，因此
+DP2 每个 iteration 有 4 个 micro-batch，DP4 有 2 个。
+
 `--disable-straggler-on-startup` 在当前无控制端口实现中表示全程关闭，不要同时
 使用。现有 `--straggler-ctrlr-port` 和 `--straggler-minmax-count` 仅为 CLI/API
 兼容保留，不参与新分析。
