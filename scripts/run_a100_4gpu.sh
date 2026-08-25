@@ -106,6 +106,7 @@ SEQ_LEN=${SEQ_LEN:-1024}
 MICRO_BATCH_SIZE=${MICRO_BATCH_SIZE:-2}
 GLOBAL_BATCH_SIZE=${GLOBAL_BATCH_SIZE:-16}
 TRAIN_ITERS=${TRAIN_ITERS:-100}
+LAUNCHER_MODULE=${MCORE_STRAGGLER_LAUNCHER_MODULE:-megatron_straggler_patch.launcher}
 
 echo "[straggler] launching 4-GPU Megatron job $RUN_ID"
 echo "[straggler] alerts will be written to $LOG_DIR/analyzer.log"
@@ -116,7 +117,7 @@ cd "$MEGATRON_ROOT"
     --node_rank 0 \
     --master_addr "$MASTER_ADDR" \
     --master_port "$MASTER_PORT" \
-    --module megatron_straggler_patch.launcher \
+    --module "$LAUNCHER_MODULE" \
     "$MEGATRON_ROOT/pretrain_gpt.py" \
     --tensor-model-parallel-size "$TP" \
     --pipeline-model-parallel-size "$PP" \

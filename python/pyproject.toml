@@ -10,6 +10,7 @@ requires-python = ">=3.10"
 
 [project.scripts]
 megatron-straggler-launch = "megatron_straggler_patch.launcher:main"
+megatron-straggler-metax-launch = "megatron_straggler_patch.metax_launcher:main"
 megatron-straggler-x1w-launch = "megatron_straggler_patch.x1w_launcher:main"
 
 [tool.setuptools.packages.find]

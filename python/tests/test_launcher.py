@@ -1,17 +1,40 @@
 import json
 import sys
 import tempfile
+import types
 import unittest
 from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
-from megatron_straggler_patch import launcher, x1w_launcher
+from megatron_straggler_patch import launcher, metax_launcher, x1w_launcher
 
 
 class TestLaunchers(unittest.TestCase):
+    def test_metax_launcher_disables_legacy_fused_kernel_loader(self):
+        megatron = types.ModuleType("megatron")
+        megatron.__path__ = []
+        legacy = types.ModuleType("megatron.legacy")
+        legacy.__path__ = []
+        fused_kernels = types.ModuleType("megatron.legacy.fused_kernels")
+        original_load = object()
+        fused_kernels.load = original_load
+        legacy.fused_kernels = fused_kernels
+        modules = {
+            "megatron": megatron,
+            "megatron.legacy": legacy,
+            "megatron.legacy.fused_kernels": fused_kernels,
+        }
+        with patch.dict(sys.modules, modules):
+            result = metax_launcher._install_metax_megatron_compatibility()
+        self.assertIsNot(fused_kernels.load, original_load)
+        self.assertEqual(
+            result["megatron.legacy.fused_kernels:load"],
+            "disabled:metax-compatibility",
+        )
+
     def test_script_directory_is_importable_before_install(self):
-        for module in (launcher, x1w_launcher):
+        for module in (launcher, metax_launcher, x1w_launcher):
             with self.subTest(module=module.__name__), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 script = root / "entry.py"
@@ -27,7 +50,9 @@ class TestLaunchers(unittest.TestCase):
                         __import__("sibling_module")
                         return {"sibling_module:VALUE": "installed"}
 
-                    with patch.object(module, "install", side_effect=assert_importable_during_install), patch.object(
+                    with patch.object(
+                        module, "_install_metax_megatron_compatibility", return_value={}, create=True
+                    ), patch.object(module, "install", side_effect=assert_importable_during_install), patch.object(
                         module, "emit_capability_report"
                     ) as emit:
                         module.main()
