@@ -499,6 +499,8 @@ export PYTHONPATH=/path/to/straggler-observer/python/src:$PYTHONPATH
 
 Analyzer 应运行在训练作业之外的管理节点。若必须共节点部署，应绑定专用 CPU 和内存，并避免与训练 rank 争用核心。
 
+以上阈值是部署示例和保守起点，不是对所有模型、并行布局和集群规模都成立的生产推荐值。小规模降频或延迟注入实验中使用的宽松阈值只用于验证采集、传输和告警链路，不得直接外推到生产。
+
 ### 14.2 每节点启动一个 Agent
 
 ```bash
@@ -572,6 +574,38 @@ python -m megatron_straggler_patch.launcher \
 | `--required-bad-windows` | 3 | 连续坏观测阈值 |
 
 应保证 `required_bad_windows <= history_windows`，否则告警条件永远无法满足。
+
+### 15.4 生产阈值与自动校准
+
+生产环境不应要求使用者在作业启动前人工找到一组通用的 `ratio_threshold`、`robust_z_threshold` 和 `required_bad_windows`。这些低层统计参数会随 cohort 大小、模型结构、micro-batch 数、采样区域、调用点轮转周期和硬件代际变化。四卡验收中有效的参数不能直接用于数千卡训练；反过来，为大 cohort 设置的严格 robust-z 阈值也可能让小 cohort 完全失去灵敏度。
+
+当前实现仍使用固定阈值和严格连续坏观测，因此必须注意以下耦合：
+
+- site 每经过 `num_microbatches` 个采样窗口轮换一次；
+- 不同层和调用点对降频、访存或通信异常的敏感度不同；
+- history 当前按 `job_id + hostname + global_rank + region` 聚合，不区分 `call_index` 和 `work_units`；
+- 一个正常观测会立即中断 streak；
+- 大规模作业同时执行大量比较，即使单次误报概率很低，也会产生不可接受的告警量。
+
+因此，类似 `ratio=1.05、robust-z=1、required=1` 的配置只适合故障注入和端到端通路验收。生产上线前，当前版本至少应经过以下阶段：
+
+1. **Warm-up**：训练初期只采集不告警，覆盖稳定训练阶段的主要 micro-batch 和本地调用点；
+2. **Shadow**：使用候选阈值记录判定分布，但不触发外部故障处置；
+3. **分 region 校准**：分别评估 compute、D2H 和 H2D，不强制共享阈值；
+4. **规模化回放**：按生产 cohort 大小评估每小时误报数、漏报率和首次发现延迟；
+5. **注入验收**：注入已知 rank 的计算降速、降频和传输延迟，确认告警主要定位目标 rank；
+6. **渐进启用**：先只告警，再接入自动化处置，并保留快速回退开关。
+
+长期目标是将用户配置从低层统计阈值提升为业务目标，例如“最小可关注性能下降比例”“每作业每小时误报预算”和“最大允许发现延迟”。Analyzer 应据此自动完成：
+
+- 按 `region + layout + parallel ranks + call site + work_units bucket` 建立可比基线；
+- 同时使用相对差异、robust score 和绝对耗时影响，忽略统计显著但业务影响极小的变化；
+- 使用 K-of-N、EWMA 或 CUSUM 等时间证据，避免严格连续窗口与 site 轮转相互冲突；
+- 按作业规模控制多重比较带来的误报，例如使用告警预算、异常排名或 FDR；
+- 使用 `suspected -> confirmed -> recovering -> recovered` 状态机，并对同一异常执行去重和冷却；
+- 输出候选 rank、ratio、robust-z、绝对差值和被哪个门槛过滤，支持事后回放和自动校准。
+
+这些能力尚未由当前 Analyzer 实现。在完成自动校准和告警状态机之前，文档中的固定阈值只能视为显式、可审计的过渡配置，而不是免调参的生产策略。
 
 ## 16. 额外 Hook 扩展
 
@@ -691,6 +725,9 @@ python python/tools/x1w_musa_probe.py
 - Analyzer stdout 已接入日志系统；
 - 对低覆盖率和进程退出配置告警；
 - 完成至少一次真实慢节点注入演练。
+- 已完成 warm-up 和 shadow 观测，并按实际规模评估误报预算；
+- 验收参数与生产参数分离，自动化处置未复用宽松的通路验证阈值；
+- 已检查 `required_bad_windows` 与 micro-batch/site 轮转周期的关系。
 
 ## 20. 安全与资源边界
 
@@ -707,13 +744,16 @@ python python/tools/x1w_musa_probe.py
 
 建议按优先级推进：
 
-1. 为 rank history 增加作业结束清理、TTL 和总量上限；
-2. 增加 Agent/Analyzer 自监控指标，而不只依赖 stderr；
-3. 为 UDP 链路增加可选的序号、丢包统计或可靠传输层；
-4. 为 `local_expert_compute` 增加工作量分桶或归一化模型；
-5. 增加 Analyzer 双实例、状态持久化和故障切换；
-6. 支持 graph 内 Event 或更稳定的 CUDA Graph 外采样点；
-7. 在可信边界不足的部署中增加消息认证；
-8. 增加真实 MUSA optimizer H2D 集成测试，而不只使用 fake stream。
+1. 增加 warm-up/shadow、候选判定日志和自动阈值校准；
+2. 用 K-of-N、EWMA 或 CUSUM 替代与 site 轮转耦合的严格连续 streak；
+3. 增加告警状态机、去重、冷却、恢复事件和作业级误报预算；
+4. 为 rank history 增加作业结束清理、TTL 和总量上限；
+5. 增加 Agent/Analyzer 自监控指标，而不只依赖 stderr；
+6. 为 UDP 链路增加可选的序号、丢包统计或可靠传输层；
+7. 为 `local_expert_compute` 增加工作量分桶或归一化模型；
+8. 增加 Analyzer 双实例、状态持久化和故障切换；
+9. 支持 graph 内 Event 或更稳定的 CUDA Graph 外采样点；
+10. 在可信边界不足的部署中增加消息认证；
+11. 增加真实 MUSA optimizer H2D 集成测试，而不只使用 fake stream。
 
 任何优化都必须优先保持“训练路径无 collective、无 synchronize、无阻塞回压”这一核心边界。
