@@ -40,10 +40,13 @@ impl MetricRecord {
     pub fn is_valid(&self) -> bool {
         self.schema_version == 1
             && !self.job_id.is_empty()
+            && self.job_id.len() <= 128
             && !self.hostname.is_empty()
+            && self.hostname.len() <= 255
             && !self.region.is_empty()
             && self.region.len() <= 128
             && self.model_layout_signature.len() <= 256
+            && self.provider.len() <= 64
             && self.elapsed_ms.is_finite()
             && self.elapsed_ms >= 0.0
     }
@@ -115,6 +118,40 @@ mod tests {
         let decoded: MetricRecord = serde_json::from_slice(&payload).unwrap();
         assert!(decoded.is_valid());
         assert_eq!(decoded.window_id, 7);
+    }
+
+    #[test]
+    fn rejects_oversized_identity_fields() {
+        let mut metric = MetricRecord {
+            schema_version: 1,
+            job_id: "job".into(),
+            window_id: 0,
+            timestamp_ns: 0,
+            hostname: "node".into(),
+            global_rank: 0,
+            local_rank: 0,
+            pp_rank: 0,
+            ep_rank: 0,
+            expert_dp_rank: 0,
+            model_layout_signature: "layout".into(),
+            region: "region".into(),
+            elapsed_ms: 1.0,
+            work_units: 1,
+            provider: "provider".into(),
+            iteration_id: -1,
+            microbatch_id: -1,
+            num_microbatches: 0,
+            vp_stage: -1,
+            call_index: 0,
+        };
+        metric.job_id = "x".repeat(129);
+        assert!(!metric.is_valid());
+        metric.job_id = "job".into();
+        metric.hostname = "x".repeat(256);
+        assert!(!metric.is_valid());
+        metric.hostname = "node".into();
+        metric.provider = "x".repeat(65);
+        assert!(!metric.is_valid());
     }
 
     #[test]
