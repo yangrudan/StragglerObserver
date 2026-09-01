@@ -290,8 +290,9 @@ ECC、PCIe/NUMA 等硬件遥测。
   宕机时直接丢指标。
 - 没有 `torch.distributed` 通信、world barrier、rank 0 聚合和 pynvml。
 - UDP 不保证送达。告警会携带 `cohort_received`，生产上应监控样本覆盖率。
-- Analyzer v1 是单进程内存状态且无鉴权；应只绑定受控管理网地址。超大规模长期
-  多作业部署时，下一步应增加持久队列、状态 TTL/上限和双实例容灾。
+- Analyzer v1 是单进程内存状态且无鉴权；应只绑定受控管理网地址。pending、墓碑、
+  rank history 和活跃 job 已有默认 TTL/硬上限并输出 RSS/淘汰计数；超大规模长期
+  多作业部署仍应增加持久队列和双实例容灾。
 - `local_expert_compute` 的 token 数可能因路由而变化；v1 按 `work_units` 精确分组。
   若 cohort 因 token 分布过碎，先以 `mlp_compute` 做节点降频定位，再引入 token
   分桶或归一化模型，不能把不同工作量直接比较。

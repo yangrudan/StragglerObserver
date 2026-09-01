@@ -1,8 +1,8 @@
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use clap::Parser;
 use serde::Serialize;
 use straggler_protocol::{MetricBatch, MetricRecord, NodeAlert};
@@ -38,6 +38,66 @@ struct Args {
 
     #[arg(long, default_value_t = 5_000)]
     stats_interval_ms: u64,
+
+    #[arg(long, default_value_t = 50_000)]
+    max_pending_cohorts: usize,
+    #[arg(long, default_value_t = 250_000)]
+    max_finalized_tombstones: usize,
+    #[arg(long, default_value_t = 50_000)]
+    max_rank_histories: usize,
+    #[arg(long, default_value_t = 10_000)]
+    max_active_jobs: usize,
+    #[arg(long, default_value_t = 60_000)]
+    finalized_ttl_ms: u64,
+    #[arg(long, default_value_t = 1_800_000)]
+    rank_history_ttl_ms: u64,
+    #[arg(long, default_value_t = 3_600_000)]
+    job_idle_ttl_ms: u64,
+    #[arg(long, default_value_t = 1_000)]
+    state_gc_interval_ms: u64,
+}
+
+impl Args {
+    fn validate(&self) -> Result<()> {
+        for (name, value) in [
+            ("expected-per-cohort", self.expected_per_cohort),
+            ("min-samples", self.min_samples),
+            ("history-windows", self.history_windows),
+            ("required-bad-windows", self.required_bad_windows),
+            ("max-pending-cohorts", self.max_pending_cohorts),
+            ("max-finalized-tombstones", self.max_finalized_tombstones),
+            ("max-rank-histories", self.max_rank_histories),
+            ("max-active-jobs", self.max_active_jobs),
+        ] {
+            if value == 0 {
+                bail!("--{name} must be greater than zero");
+            }
+        }
+        for (name, value) in [
+            ("window-timeout-ms", self.window_timeout_ms),
+            ("stats-interval-ms", self.stats_interval_ms),
+            ("finalized-ttl-ms", self.finalized_ttl_ms),
+            ("rank-history-ttl-ms", self.rank_history_ttl_ms),
+            ("job-idle-ttl-ms", self.job_idle_ttl_ms),
+            ("state-gc-interval-ms", self.state_gc_interval_ms),
+        ] {
+            if value == 0 {
+                bail!("--{name} must be greater than zero");
+            }
+        }
+        if self.min_samples > self.expected_per_cohort {
+            bail!("--min-samples must not exceed --expected-per-cohort");
+        }
+        if self.required_bad_windows > self.history_windows {
+            bail!("--required-bad-windows must not exceed --history-windows");
+        }
+        Ok(())
+    }
+
+    fn finalized_ttl(&self) -> Duration {
+        Duration::from_millis(self.finalized_ttl_ms)
+            .max(Duration::from_millis(self.window_timeout_ms).saturating_mul(4))
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -53,18 +113,80 @@ struct RegionStats {
     alerts_emitted: u64,
 }
 
+#[derive(Clone, Debug, Default, Serialize)]
+struct ResourceCounters {
+    pending_evicted_capacity: u64,
+    finalized_evicted_capacity: u64,
+    finalized_expired: u64,
+    rank_histories_evicted_capacity: u64,
+    rank_histories_expired: u64,
+    jobs_evicted_capacity: u64,
+    jobs_expired: u64,
+    late_records_rejected: u64,
+    records_ignored_cohort_full: u64,
+}
+
+#[derive(Serialize)]
+struct AnalyzerStateReport {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rss_kib: Option<u64>,
+    pending_cohorts: usize,
+    max_pending_cohorts: usize,
+    finalized_tombstones: usize,
+    max_finalized_tombstones: usize,
+    rank_histories: usize,
+    max_rank_histories: usize,
+    active_jobs: usize,
+    max_active_jobs: usize,
+}
+
 #[derive(Serialize)]
 struct AnalyzerStatsReport<'a> {
     schema_version: u16,
     event: &'static str,
     regions: &'a BTreeMap<String, RegionStats>,
+    state: AnalyzerStateReport,
+    resource_counters: &'a ResourceCounters,
 }
 
-fn emit_analyzer_stats(stats: &BTreeMap<String, RegionStats>) {
+fn parse_rss_kib(status: &str) -> Option<u64> {
+    status.lines().find_map(|line| {
+        let value = line.strip_prefix("VmRSS:")?;
+        value.split_whitespace().next()?.parse().ok()
+    })
+}
+
+fn read_rss_kib() -> Option<u64> {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| parse_rss_kib(&status))
+}
+
+fn emit_analyzer_stats(
+    stats: &BTreeMap<String, RegionStats>,
+    windows: &HashMap<CohortKey, WindowState>,
+    finalized: &HashMap<CohortKey, Instant>,
+    histories: &HashMap<RankHistoryKey, RankHistory>,
+    jobs: &HashMap<String, Instant>,
+    resources: &ResourceCounters,
+    args: &Args,
+) {
     let report = AnalyzerStatsReport {
         schema_version: 1,
         event: "straggler_analyzer_stats",
         regions: stats,
+        state: AnalyzerStateReport {
+            rss_kib: read_rss_kib(),
+            pending_cohorts: windows.len(),
+            max_pending_cohorts: args.max_pending_cohorts,
+            finalized_tombstones: finalized.len(),
+            max_finalized_tombstones: args.max_finalized_tombstones,
+            rank_histories: histories.len(),
+            max_rank_histories: args.max_rank_histories,
+            active_jobs: jobs.len(),
+            max_active_jobs: args.max_active_jobs,
+        },
+        resource_counters: resources,
     };
     if let Ok(line) = serde_json::to_string(&report) {
         eprintln!("{line}");
@@ -128,23 +250,50 @@ struct WindowState {
     records: HashMap<i64, MetricRecord>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn insert_record(
     windows: &mut HashMap<CohortKey, WindowState>,
-    finalized: &HashMap<CohortKey, Instant>,
+    finalized: &mut HashMap<CohortKey, Instant>,
+    histories: &mut HashMap<RankHistoryKey, RankHistory>,
+    jobs: &mut HashMap<String, Instant>,
+    resources: &mut ResourceCounters,
     record: MetricRecord,
+    now: Instant,
+    args: &Args,
 ) -> bool {
+    touch_job(
+        jobs,
+        windows,
+        finalized,
+        histories,
+        resources,
+        &record.job_id,
+        now,
+        args,
+    );
     let key = CohortKey::from(&record);
     if finalized.contains_key(&key) {
+        resources.late_records_rejected += 1;
         return false;
     }
-    windows
-        .entry(key)
-        .or_insert_with(|| WindowState {
-            first_seen: Instant::now(),
-            records: HashMap::new(),
-        })
-        .records
-        .insert(record.global_rank, record);
+    if !windows.contains_key(&key) {
+        ensure_pending_capacity(windows, finalized, resources, now, args);
+        windows.insert(
+            key.clone(),
+            WindowState {
+                first_seen: now,
+                records: HashMap::new(),
+            },
+        );
+    }
+    let state = windows.get_mut(&key).expect("window exists");
+    if !state.records.contains_key(&record.global_rank)
+        && state.records.len() >= args.expected_per_cohort
+    {
+        resources.records_ignored_cohort_full += 1;
+        return false;
+    }
+    state.records.insert(record.global_rank, record);
     true
 }
 
@@ -156,14 +305,28 @@ struct RankHistoryKey {
     region: String,
 }
 
-#[derive(Default)]
 struct RankHistory {
     last_window_id: Option<u64>,
+    last_seen: Instant,
     values: VecDeque<bool>,
 }
 
 impl RankHistory {
-    fn observe(&mut self, window_id: u64, bad: bool, history_windows: usize) -> (usize, usize) {
+    fn new(now: Instant) -> Self {
+        Self {
+            last_window_id: None,
+            last_seen: now,
+            values: VecDeque::new(),
+        }
+    }
+
+    fn observe(
+        &mut self,
+        window_id: u64,
+        bad: bool,
+        history_windows: usize,
+        now: Instant,
+    ) -> (usize, usize) {
         let is_forward = self
             .last_window_id
             .map(|last| window_id > last)
@@ -172,6 +335,7 @@ impl RankHistory {
             self.values.clear();
         }
         self.last_window_id = Some(window_id);
+        self.last_seen = now;
         self.values.push_back(bad);
         while self.values.len() > history_windows.max(1) {
             self.values.pop_front();
@@ -179,6 +343,126 @@ impl RankHistory {
         let consecutive_bad = self.values.iter().rev().take_while(|value| **value).count();
         (consecutive_bad, self.values.len())
     }
+}
+
+fn low_watermark(limit: usize) -> usize {
+    limit.saturating_mul(90) / 100
+}
+
+fn add_finalized(
+    finalized: &mut HashMap<CohortKey, Instant>,
+    resources: &mut ResourceCounters,
+    key: CohortKey,
+    now: Instant,
+    args: &Args,
+) {
+    if !finalized.contains_key(&key) && finalized.len() >= args.max_finalized_tombstones {
+        let remove_count = finalized
+            .len()
+            .saturating_sub(low_watermark(args.max_finalized_tombstones))
+            .max(1);
+        let mut ordered: Vec<_> = finalized
+            .iter()
+            .map(|(key, at)| (key.clone(), *at))
+            .collect();
+        ordered.sort_unstable_by_key(|(_, at)| *at);
+        for (victim, _) in ordered.into_iter().take(remove_count) {
+            if finalized.remove(&victim).is_some() {
+                resources.finalized_evicted_capacity += 1;
+            }
+        }
+    }
+    finalized.insert(key, now);
+}
+
+fn ensure_pending_capacity(
+    windows: &mut HashMap<CohortKey, WindowState>,
+    finalized: &mut HashMap<CohortKey, Instant>,
+    resources: &mut ResourceCounters,
+    now: Instant,
+    args: &Args,
+) {
+    if windows.len() < args.max_pending_cohorts {
+        return;
+    }
+    let remove_count = windows
+        .len()
+        .saturating_sub(low_watermark(args.max_pending_cohorts))
+        .max(1);
+    let mut ordered: Vec<_> = windows
+        .iter()
+        .map(|(key, state)| (key.clone(), state.first_seen))
+        .collect();
+    ordered.sort_unstable_by_key(|(_, at)| *at);
+    for (victim, _) in ordered.into_iter().take(remove_count) {
+        if windows.remove(&victim).is_some() {
+            resources.pending_evicted_capacity += 1;
+            add_finalized(finalized, resources, victim, now, args);
+        }
+    }
+}
+
+fn ensure_history_capacity(
+    histories: &mut HashMap<RankHistoryKey, RankHistory>,
+    resources: &mut ResourceCounters,
+    args: &Args,
+) {
+    if histories.len() < args.max_rank_histories {
+        return;
+    }
+    let remove_count = histories
+        .len()
+        .saturating_sub(low_watermark(args.max_rank_histories))
+        .max(1);
+    let mut ordered: Vec<_> = histories
+        .iter()
+        .map(|(key, history)| (key.clone(), history.last_seen))
+        .collect();
+    ordered.sort_unstable_by_key(|(_, at)| *at);
+    for (victim, _) in ordered.into_iter().take(remove_count) {
+        if histories.remove(&victim).is_some() {
+            resources.rank_histories_evicted_capacity += 1;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn touch_job(
+    jobs: &mut HashMap<String, Instant>,
+    windows: &mut HashMap<CohortKey, WindowState>,
+    finalized: &mut HashMap<CohortKey, Instant>,
+    histories: &mut HashMap<RankHistoryKey, RankHistory>,
+    resources: &mut ResourceCounters,
+    job_id: &str,
+    now: Instant,
+    args: &Args,
+) {
+    if let Some(last_seen) = jobs.get_mut(job_id) {
+        *last_seen = now;
+        return;
+    }
+    if jobs.len() >= args.max_active_jobs {
+        let remove_count = jobs
+            .len()
+            .saturating_sub(low_watermark(args.max_active_jobs))
+            .max(1);
+        let mut ordered: Vec<_> = jobs.iter().map(|(job, at)| (job.clone(), *at)).collect();
+        ordered.sort_unstable_by_key(|(_, at)| *at);
+        let victims: HashSet<_> = ordered
+            .into_iter()
+            .take(remove_count)
+            .map(|(job, _)| job)
+            .collect();
+        for victim in &victims {
+            if jobs.remove(victim).is_some() {
+                resources.jobs_evicted_capacity += 1;
+            }
+        }
+        windows.retain(|key, _| !victims.contains(&key.job_id));
+        finalized.retain(|key, _| !victims.contains(&key.job_id));
+        histories.retain(|key, _| !victims.contains(&key.job_id));
+    }
+    jobs.insert(job_id.to_string(), now);
 }
 
 fn median(values: &mut [f64]) -> f64 {
@@ -219,6 +503,8 @@ fn analyze_window(
     args: &Args,
     histories: &mut HashMap<RankHistoryKey, RankHistory>,
     observability: &mut BTreeMap<String, RegionStats>,
+    resources: &mut ResourceCounters,
+    now: Instant,
 ) {
     let records: Vec<MetricRecord> = state.records.into_values().collect();
     let cohort_received = records.len();
@@ -251,9 +537,13 @@ fn analyze_window(
             global_rank: record.global_rank,
             region: record.region.clone(),
         };
-        let history = histories.entry(history_key).or_default();
+        if !histories.contains_key(&history_key) {
+            ensure_history_capacity(histories, resources, args);
+            histories.insert(history_key.clone(), RankHistory::new(now));
+        }
+        let history = histories.get_mut(&history_key).expect("history exists");
         let (bad_windows, history_windows) =
-            history.observe(key.window_id, bad, args.history_windows);
+            history.observe(key.window_id, bad, args.history_windows, now);
         if bad && bad_windows >= args.required_bad_windows.max(1) {
             region_stats.alerts_emitted += 1;
             let alert = NodeAlert {
@@ -293,6 +583,7 @@ fn analyze_window(
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
+    args.validate()?;
     let socket = UdpSocket::bind(args.bind)
         .await
         .with_context(|| format!("bind analyzer UDP {}", args.bind))?;
@@ -300,67 +591,98 @@ async fn main() -> Result<()> {
     let mut windows: HashMap<CohortKey, WindowState> = HashMap::new();
     let mut finalized: HashMap<CohortKey, Instant> = HashMap::new();
     let mut histories: HashMap<RankHistoryKey, RankHistory> = HashMap::new();
+    let mut jobs: HashMap<String, Instant> = HashMap::new();
     let mut observability: BTreeMap<String, RegionStats> = BTreeMap::new();
+    let mut resources = ResourceCounters::default();
     let mut ticker = time::interval(Duration::from_millis(200));
     ticker.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
-    let mut stats_ticker = time::interval(Duration::from_millis(args.stats_interval_ms.max(1)));
+    let mut stats_ticker = time::interval(Duration::from_millis(args.stats_interval_ms));
     stats_ticker.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
-    let timeout = Duration::from_millis(args.window_timeout_ms.max(1));
-    let finalized_ttl = timeout.saturating_mul(4).max(Duration::from_secs(60));
+    let mut gc_ticker = time::interval(Duration::from_millis(args.state_gc_interval_ms));
+    gc_ticker.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+    let timeout = Duration::from_millis(args.window_timeout_ms);
 
-    eprintln!("straggler-analyzer bind={}", args.bind);
+    eprintln!(
+        "straggler-analyzer bind={} pending_limit={} finalized_limit={} history_limit={} job_limit={} window_timeout_ms={} finalized_ttl_ms={} history_ttl_ms={} job_idle_ttl_ms={}",
+        args.bind, args.max_pending_cohorts, args.max_finalized_tombstones,
+        args.max_rank_histories, args.max_active_jobs, args.window_timeout_ms,
+        args.finalized_ttl().as_millis(), args.rank_history_ttl_ms, args.job_idle_ttl_ms,
+    );
 
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break,
-            _ = stats_ticker.tick() => emit_analyzer_stats(&observability),
+            _ = stats_ticker.tick() => emit_analyzer_stats(
+                &observability, &windows, &finalized, &histories, &jobs, &resources, &args
+            ),
+            _ = gc_ticker.tick() => {
+                let now = Instant::now();
+                let expired_jobs: HashSet<_> = jobs.iter()
+                    .filter(|(_, at)| now.saturating_duration_since(**at) >= Duration::from_millis(args.job_idle_ttl_ms))
+                    .map(|(job, _)| job.clone()).collect();
+                for job in &expired_jobs {
+                    if jobs.remove(job).is_some() { resources.jobs_expired += 1; }
+                }
+                windows.retain(|key, _| !expired_jobs.contains(&key.job_id));
+                finalized.retain(|key, _| !expired_jobs.contains(&key.job_id));
+                histories.retain(|key, _| !expired_jobs.contains(&key.job_id));
+
+                let before = finalized.len();
+                finalized.retain(|_, at| now.saturating_duration_since(*at) < args.finalized_ttl());
+                resources.finalized_expired += before.saturating_sub(finalized.len()) as u64;
+                let before = histories.len();
+                histories.retain(|_, history| {
+                    now.saturating_duration_since(history.last_seen) < Duration::from_millis(args.rank_history_ttl_ms)
+                });
+                resources.rank_histories_expired += before.saturating_sub(histories.len()) as u64;
+                windows.shrink_to(windows.len().saturating_mul(2).max(16));
+                finalized.shrink_to(finalized.len().saturating_mul(2).max(16));
+                histories.shrink_to(histories.len().saturating_mul(2).max(16));
+                jobs.shrink_to(jobs.len().saturating_mul(2).max(16));
+            }
             _ = ticker.tick() => {
-                finalized.retain(|_, finalized_at| finalized_at.elapsed() < finalized_ttl);
-                let mut ready: Vec<CohortKey> = windows
-                    .iter()
+                let now = Instant::now();
+                let mut ready: Vec<CohortKey> = windows.iter()
                     .filter(|(_, state)| {
                         state.records.len() >= args.expected_per_cohort
-                            || state.first_seen.elapsed() >= timeout
+                            || now.saturating_duration_since(state.first_seen) >= timeout
                     })
-                    .map(|(key, _)| key.clone())
-                    .collect();
+                    .map(|(key, _)| key.clone()).collect();
                 ready.sort_by_key(|key| key.window_id);
                 for key in ready {
                     if let Some(state) = windows.remove(&key) {
-                        finalized.insert(key.clone(), Instant::now());
-                        if observe_cohort(
-                            &mut observability,
-                            &key.region,
-                            state.records.len(),
-                            &args,
-                        ) {
+                        add_finalized(&mut finalized, &mut resources, key.clone(), now, &args);
+                        if observe_cohort(&mut observability, &key.region, state.records.len(), &args) {
                             analyze_window(
-                                &key,
-                                state,
-                                &args,
-                                &mut histories,
-                                &mut observability,
+                                &key, state, &args, &mut histories, &mut observability,
+                                &mut resources, now,
                             );
                         }
                     }
                 }
             }
             received = socket.recv_from(&mut buffer) => {
-                let Ok((size, _peer)) = received else {
-                    continue;
-                };
-                let Ok(batch) = serde_json::from_slice::<MetricBatch>(&buffer[..size]) else {
-                    continue;
-                };
+                let Ok((size, _peer)) = received else { continue; };
+                let Ok(batch) = serde_json::from_slice::<MetricBatch>(&buffer[..size]) else { continue; };
                 for record in batch.records.into_iter().filter(MetricRecord::is_valid) {
-                    let region = record.region.clone();
-                    observability.entry(region).or_default().records_received += 1;
-                    insert_record(&mut windows, &finalized, record);
+                    observability.entry(record.region.clone()).or_default().records_received += 1;
+                    insert_record(
+                        &mut windows, &mut finalized, &mut histories, &mut jobs,
+                        &mut resources, record, Instant::now(), &args,
+                    );
                 }
             }
         }
     }
-    emit_analyzer_stats(&observability);
+    emit_analyzer_stats(
+        &observability,
+        &windows,
+        &finalized,
+        &histories,
+        &jobs,
+        &resources,
+        &args,
+    );
     Ok(())
 }
 
@@ -404,6 +726,14 @@ mod tests {
             history_windows: 5,
             required_bad_windows: 1,
             stats_interval_ms: 5_000,
+            max_pending_cohorts: 50_000,
+            max_finalized_tombstones: 250_000,
+            max_rank_histories: 50_000,
+            max_active_jobs: 10_000,
+            finalized_ttl_ms: 60_000,
+            rank_history_ttl_ms: 1_800_000,
+            job_idle_ttl_ms: 3_600_000,
+            state_gc_interval_ms: 1_000,
         }
     }
 
@@ -428,24 +758,39 @@ mod tests {
 
     #[test]
     fn history_requires_consecutive_observations_and_rejects_reordering() {
-        let mut history = RankHistory::default();
-        assert_eq!(history.observe(1, true, 5).0, 1);
-        assert_eq!(history.observe(2, false, 5).0, 0);
-        assert_eq!(history.observe(4, true, 5).0, 1);
-        assert_eq!(history.observe(6, true, 5).0, 2);
-        assert_eq!(history.observe(5, true, 5).0, 1);
+        let now = Instant::now();
+        let mut history = RankHistory::new(now);
+        assert_eq!(history.observe(1, true, 5, now).0, 1);
+        assert_eq!(history.observe(2, false, 5, now).0, 0);
+        assert_eq!(history.observe(4, true, 5, now).0, 1);
+        assert_eq!(history.observe(6, true, 5, now).0, 2);
+        assert_eq!(history.observe(5, true, 5, now).0, 1);
     }
 
     #[test]
     fn finalized_window_rejects_late_records() {
+        let args = args();
+        let now = Instant::now();
         let record = metric(10.0);
         let key = CohortKey::from(&record);
         let mut finalized = HashMap::new();
-        finalized.insert(key, Instant::now());
+        finalized.insert(key, now);
         let mut windows = HashMap::new();
-
-        assert!(!insert_record(&mut windows, &finalized, record));
+        let mut histories = HashMap::new();
+        let mut jobs = HashMap::new();
+        let mut resources = ResourceCounters::default();
+        assert!(!insert_record(
+            &mut windows,
+            &mut finalized,
+            &mut histories,
+            &mut jobs,
+            &mut resources,
+            record,
+            now,
+            &args
+        ));
         assert!(windows.is_empty());
+        assert_eq!(resources.late_records_rejected, 1);
     }
 
     #[test]
@@ -465,20 +810,103 @@ mod tests {
             records.len(),
             &args,
         ));
+        let now = Instant::now();
+        let mut histories = HashMap::new();
+        let mut resources = ResourceCounters::default();
         analyze_window(
             &key,
             WindowState {
-                first_seen: Instant::now(),
+                first_seen: now,
                 records,
             },
             &args,
-            &mut HashMap::new(),
+            &mut histories,
             &mut observability,
+            &mut resources,
+            now,
         );
 
         let stats = &observability["mlp_compute"];
         assert_eq!(stats.cohorts_complete, 1);
         assert_eq!(stats.decisions_ratio_below_threshold, 3);
         assert_eq!(stats.alerts_emitted, 1);
+    }
+    #[test]
+    fn pending_capacity_evicts_oldest_and_tombstones_it() {
+        let mut args = args();
+        args.max_pending_cohorts = 2;
+        let base = Instant::now();
+        let mut windows = HashMap::new();
+        let mut finalized = HashMap::new();
+        let mut histories = HashMap::new();
+        let mut jobs = HashMap::new();
+        let mut resources = ResourceCounters::default();
+        for window_id in 1..=3 {
+            let mut record = metric(10.0);
+            record.window_id = window_id;
+            insert_record(
+                &mut windows,
+                &mut finalized,
+                &mut histories,
+                &mut jobs,
+                &mut resources,
+                record,
+                base + Duration::from_millis(window_id),
+                &args,
+            );
+        }
+        let mut oldest = metric(10.0);
+        oldest.window_id = 1;
+        let oldest_key = CohortKey::from(&oldest);
+        assert_eq!(windows.len(), 2);
+        assert!(!windows.contains_key(&oldest_key));
+        assert!(finalized.contains_key(&oldest_key));
+        assert_eq!(resources.pending_evicted_capacity, 1);
+    }
+
+    #[test]
+    fn finalized_and_history_capacities_evict_oldest() {
+        let mut args = args();
+        args.max_finalized_tombstones = 2;
+        args.max_rank_histories = 2;
+        let base = Instant::now();
+        let mut finalized = HashMap::new();
+        let mut histories = HashMap::new();
+        let mut resources = ResourceCounters::default();
+        for window_id in 1..=3 {
+            let mut record = metric(10.0);
+            record.window_id = window_id;
+            add_finalized(
+                &mut finalized,
+                &mut resources,
+                CohortKey::from(&record),
+                base + Duration::from_millis(window_id),
+                &args,
+            );
+            let key = RankHistoryKey {
+                job_id: "job".into(),
+                hostname: "node".into(),
+                global_rank: window_id as i64,
+                region: "mlp_compute".into(),
+            };
+            ensure_history_capacity(&mut histories, &mut resources, &args);
+            histories.insert(
+                key,
+                RankHistory::new(base + Duration::from_millis(window_id)),
+            );
+        }
+        assert_eq!(finalized.len(), 2);
+        assert_eq!(histories.len(), 2);
+        assert_eq!(resources.finalized_evicted_capacity, 1);
+        assert_eq!(resources.rank_histories_evicted_capacity, 1);
+    }
+
+    #[test]
+    fn parses_linux_rss_and_rejects_zero_limits() {
+        assert_eq!(parse_rss_kib("Name:\ta\nVmRSS:\t 9876 kB\n"), Some(9876));
+        assert_eq!(parse_rss_kib("Name:\ta\n"), None);
+        let mut args = args();
+        args.max_pending_cohorts = 0;
+        assert!(args.validate().is_err());
     }
 }

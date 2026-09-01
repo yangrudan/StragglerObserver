@@ -13,3 +13,4 @@ bin/
 *.sock
 .idea/
 .vscode/
+dist/

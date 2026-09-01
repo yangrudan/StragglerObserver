@@ -572,6 +572,14 @@ python -m megatron_straggler_patch.launcher \
 | `--robust-z-threshold` | 5.0 | MAD robust-z 阈值 |
 | `--history-windows` | 5 | 每 rank/region 历史容量 |
 | `--required-bad-windows` | 3 | 连续坏观测阈值 |
+| `--max-pending-cohorts` | 50000 | 未完成 cohort 硬上限 |
+| `--max-finalized-tombstones` | 250000 | finalized 墓碑硬上限 |
+| `--max-rank-histories` | 50000 | rank history 键硬上限 |
+| `--max-active-jobs` | 10000 | 活跃 job 跟踪上限 |
+| `--finalized-ttl-ms` | 60000 | 墓碑 TTL 下限，实际不小于 4 倍窗口超时 |
+| `--rank-history-ttl-ms` | 1800000 | history 无更新后的 TTL |
+| `--job-idle-ttl-ms` | 3600000 | job 无数据后的整体清理 TTL |
+| `--state-gc-interval-ms` | 1000 | 状态 GC 周期 |
 
 应保证 `required_bad_windows <= history_windows`，否则告警条件永远无法满足。
 
@@ -644,6 +652,9 @@ export MCORE_STRAGGLER_EXTRA_HOOKS='[
 - Event timeout 和 query failure 次数；
 - Agent 进程存活和 UDP 出站错误；
 - Analyzer 窗口数量、历史键数量和进程 RSS；
+- state 中四类状态的当前量/上限，以及 resource_counters 是否增长；
+
+Analyzer 每次输出 straggler_analyzer_stats 时会 best-effort 读取 Linux /proc/self/status 的 VmRSS，以 KiB 写入 state.rss_kib。也可用 ps -o pid,rss,%mem,cmd -C straggler-analyzer 独立核对。建议状态使用率达到 80% 或任一容量淘汰计数增长时告警。
 - 告警关联的 MUSA/GPU 频率、温度、功耗、ECC、PCIe 与 NUMA 数据。
 
 告警解释顺序：
@@ -735,8 +746,8 @@ python python/tools/x1w_musa_probe.py
 - UDS 路径应位于作业专属目录或包含 job ID；
 - Agent 会拒绝删除非 socket 路径；
 - UDP 无鉴权，网络侧必须限制发送源；
-- Analyzer 历史仍是单进程内存状态，应监控 RSS；
-- 墓碑有 TTL，但 rank history 当前没有作业级自动过期；
+- Analyzer 仍是单进程内存状态，应监控周期统计中的 state.rss_kib 和各状态使用率；
+- pending、墓碑、rank history 和活跃 job 均有默认硬上限及 TTL；达到容量时淘汰最旧观测状态并累计 resource_counters；
 - 训练 rank 队列满时丢指标，不得通过扩大到无界队列解决；
 - Analyzer/Agent 应限制 CPU 与内存，避免争用训练资源。
 
@@ -747,8 +758,8 @@ python python/tools/x1w_musa_probe.py
 1. 增加 warm-up/shadow、候选判定日志和自动阈值校准；
 2. 用 K-of-N、EWMA 或 CUSUM 替代与 site 轮转耦合的严格连续 streak；
 3. 增加告警状态机、去重、冷却、恢复事件和作业级误报预算；
-4. 为 rank history 增加作业结束清理、TTL 和总量上限；
-5. 增加 Agent/Analyzer 自监控指标，而不只依赖 stderr；
+4. 增加显式 job-end 协议，使作业结束后无需等待空闲 TTL；
+5. 将现有 Analyzer JSON 自监控接入统一指标系统；
 6. 为 UDP 链路增加可选的序号、丢包统计或可靠传输层；
 7. 为 `local_expert_compute` 增加工作量分桶或归一化模型；
 8. 增加 Analyzer 双实例、状态持久化和故障切换；

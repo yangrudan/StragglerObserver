@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+# K8S runs on every training node:
+# source /shared/straggler-observer/scripts/install-straggler-observer.sh
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  echo "[straggler] ERROR: this script must be sourced" >&2
+  exit 1
+fi
+
+_straggler_fail() { echo "[straggler] ERROR: $*" >&2; return 1; }
+_straggler_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+export JOB_ID=${SLURM_JOB_ID:-${JOB_ID:-${VC_MASTER_HOSTS:-${MASTER_ADDR:-kimi-k2}-${MASTER_PORT:-6000}}}}
+source "$_straggler_dir/source_kimi_k2_straggler.sh" || return 1
+
+_straggler_rank=${RANK:-${SLURM_PROCID:-${OMPI_COMM_WORLD_RANK:-0}}}
+_straggler_nodes=${WORLD_SIZE:-${NNODES:-4}}
+_straggler_gpus=${TQ_GPU_NUM:-${GPUS_PER_NODE:-8}}
+_straggler_pp=${PP:-2}
+_straggler_ep=${EP:-8}
+_straggler_total=$((_straggler_nodes * _straggler_gpus))
+_straggler_group=$((_straggler_pp * _straggler_ep))
+if (( _straggler_group <= 0 || _straggler_total % _straggler_group != 0 )); then
+  _straggler_fail "invalid topology: nodes=$_straggler_nodes gpus/node=$_straggler_gpus PP=$_straggler_pp EP=$_straggler_ep"
+  return 1
+fi
+
+export MCORE_STRAGGLER_AGENT_SOCKET=${MCORE_STRAGGLER_AGENT_SOCKET:-/tmp/straggler-${JOB_ID}.sock}
+_straggler_analyzer_host=${STRAGGLER_ANALYZER_HOST:-${MASTER_ADDR:-}}
+[[ -n "$_straggler_analyzer_host" ]] || {
+  _straggler_fail "MASTER_ADDR or STRAGGLER_ANALYZER_HOST is required"
+  return 1
+}
+export STRAGGLER_ANALYZER_PORT=${STRAGGLER_ANALYZER_PORT:-39091}
+_straggler_python=${PYTHON_BIN:-}
+if [[ -z "$_straggler_python" ]]; then
+  _straggler_python=$(command -v python3 || command -v python || true)
+fi
+if [[ -z "$_straggler_python" ]] || ! _straggler_analyzer_ip=$("$_straggler_python" -c 'import socket, sys; print(socket.gethostbyname(sys.argv[1]))' "$_straggler_analyzer_host" 2>/dev/null); then
+  _straggler_fail "cannot resolve analyzer host to IPv4: $_straggler_analyzer_host"
+  return 1
+fi
+if [[ ! "$_straggler_analyzer_ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  _straggler_fail "cannot resolve analyzer host to IPv4: $_straggler_analyzer_host"
+  return 1
+fi
+export STRAGGLER_ANALYZER_HOST="$_straggler_analyzer_ip"
+export STRAGGLER_ANALYZER_ADDR="$_straggler_analyzer_ip:$STRAGGLER_ANALYZER_PORT"
+
+_straggler_analyzer_src="$STRAGGLER_OBSERVER_ROOT/rust/straggler-analyzer"
+_straggler_agent_src="$STRAGGLER_OBSERVER_ROOT/rust/straggler-node-agent"
+_straggler_torchrun_src="$_straggler_dir/bin/torchrun"
+[[ -f "$_straggler_analyzer_src" ]] || { _straggler_fail "missing file: $_straggler_analyzer_src"; return 1; }
+[[ -f "$_straggler_agent_src" ]] || { _straggler_fail "missing file: $_straggler_agent_src"; return 1; }
+[[ -f "$_straggler_torchrun_src" ]] || { _straggler_fail "missing file: $_straggler_torchrun_src"; return 1; }
+
+# Shared object stores are commonly mounted noexec. Stage everything that must
+# be executed into node-local storage; Python modules remain readable in place.
+_straggler_safe_job=${JOB_ID//[^a-zA-Z0-9_.-]/_}
+_straggler_local_root=${STRAGGLER_LOCAL_ROOT:-/tmp/straggler-observer-$_straggler_safe_job}
+_straggler_local_bin="$_straggler_local_root/bin"
+mkdir -p "$_straggler_local_bin" || return 1
+cp -f "$_straggler_analyzer_src" "$_straggler_local_bin/straggler-analyzer" || return 1
+cp -f "$_straggler_agent_src" "$_straggler_local_bin/straggler-node-agent" || return 1
+cp -f "$_straggler_torchrun_src" "$_straggler_local_bin/torchrun" || return 1
+chmod 0755 "$_straggler_local_bin/straggler-analyzer" || return 1
+chmod 0755 "$_straggler_local_bin/straggler-node-agent" || return 1
+chmod 0755 "$_straggler_local_bin/torchrun" || return 1
+_straggler_analyzer="$_straggler_local_bin/straggler-analyzer"
+_straggler_agent="$_straggler_local_bin/straggler-node-agent"
+export PATH="$_straggler_local_bin:$PATH"
+
+_straggler_log_base=${STRAGGLER_LOG_DIR:-${OUTPUT_DIR:-/tmp}/straggler-logs/$JOB_ID}
+mkdir -p "$_straggler_log_base" || return 1
+_straggler_host=${HOSTNAME:-$(hostname)}
+_straggler_expected=${STRAGGLER_EXPECTED_PER_COHORT:-$((_straggler_total / _straggler_group))}
+_straggler_min=${STRAGGLER_MIN_SAMPLES:-$_straggler_expected}
+
+if (( _straggler_rank == 0 )); then
+  _straggler_analyzer_pid="/tmp/straggler-analyzer-${JOB_ID}.pid"
+  if [[ ! -s "$_straggler_analyzer_pid" ]] || ! kill -0 "$(<"$_straggler_analyzer_pid")" 2>/dev/null; then
+    _straggler_analyzer_args=(
+      --bind "0.0.0.0:$STRAGGLER_ANALYZER_PORT"
+      --expected-per-cohort "$_straggler_expected"
+      --min-samples "$_straggler_min"
+      --window-timeout-ms "${STRAGGLER_WINDOW_TIMEOUT_MS:-5000}"
+      --ratio-threshold "${STRAGGLER_RATIO_THRESHOLD:-1.10}"
+      --robust-z-threshold "${STRAGGLER_ROBUST_Z_THRESHOLD:-5.0}"
+      --history-windows "${STRAGGLER_HISTORY_WINDOWS:-5}"
+      --required-bad-windows "${STRAGGLER_REQUIRED_BAD_WINDOWS:-3}"
+    )
+    nohup "$_straggler_analyzer" "${_straggler_analyzer_args[@]}" >"$_straggler_log_base/analyzer.log" 2>&1 &
+    echo $! >"$_straggler_analyzer_pid"
+  fi
+  sleep 0.2
+  kill -0 "$(<"$_straggler_analyzer_pid")" 2>/dev/null || {
+    _straggler_fail "analyzer failed; see $_straggler_log_base/analyzer.log"
+    return 1
+  }
+fi
+
+_straggler_agent_pid="/tmp/straggler-agent-${JOB_ID}.pid"
+if [[ ! -s "$_straggler_agent_pid" ]] || ! kill -0 "$(<"$_straggler_agent_pid")" 2>/dev/null; then
+  _straggler_agent_args=(
+    --socket-path "$MCORE_STRAGGLER_AGENT_SOCKET"
+    --analyzer-addr "$STRAGGLER_ANALYZER_ADDR"
+    --batch-size "${STRAGGLER_BATCH_SIZE:-64}"
+    --flush-ms "${STRAGGLER_FLUSH_MS:-250}"
+  )
+  nohup "$_straggler_agent" "${_straggler_agent_args[@]}" >"$_straggler_log_base/node-agent-${_straggler_host}.log" 2>&1 &
+  echo $! >"$_straggler_agent_pid"
+fi
+
+_straggler_wait=50
+while [[ ! -S "$MCORE_STRAGGLER_AGENT_SOCKET" ]] && (( _straggler_wait > 0 )); do
+  sleep 0.1
+  ((_straggler_wait--)) || true
+done
+if [[ ! -S "$MCORE_STRAGGLER_AGENT_SOCKET" ]]; then
+  _straggler_fail "node agent failed; see $_straggler_log_base/node-agent-${_straggler_host}.log"
+  return 1
+fi
+
+echo "[straggler] ready rank=$_straggler_rank analyzer=$STRAGGLER_ANALYZER_ADDR expected/cohort=$_straggler_expected logs=$_straggler_log_base" >&2
+unset _straggler_rank _straggler_nodes _straggler_gpus _straggler_pp _straggler_ep
+unset _straggler_total _straggler_group _straggler_analyzer _straggler_agent
+unset _straggler_analyzer_src _straggler_agent_src _straggler_torchrun_src
+unset _straggler_safe_job _straggler_local_root _straggler_local_bin
+unset _straggler_analyzer_host _straggler_analyzer_ip _straggler_python
+unset _straggler_log_base _straggler_host _straggler_expected _straggler_min _straggler_wait
+unset _straggler_analyzer_args _straggler_agent_args
