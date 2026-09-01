@@ -11,9 +11,13 @@ cp -r "$ROOT/python/src" "$stage/straggler-observer/python/"
 find "$stage/straggler-observer/python" -type d -name __pycache__ -prune -exec rm -rf {} +
 cp "$ROOT/python/pyproject.toml" "$stage/straggler-observer/python/"
 cp "$ROOT/rust/target/release/straggler-analyzer" "$ROOT/rust/target/release/straggler-node-agent" "$stage/straggler-observer/rust/"
-cp "$ROOT/scripts/release/kimi_k2/source_kimi_k2_straggler.sh" "$ROOT/scripts/release/kimi_k2/run_kimi_k2_with_straggler.sh" "$stage/straggler-observer/scripts/"
+cp "$ROOT/scripts/release/kimi_k2/source_kimi_k2_straggler.sh" \
+  "$ROOT/scripts/release/kimi_k2/install-straggler-observer.sh" \
+  "$ROOT/scripts/release/kimi_k2/run_kimi_k2_with_straggler.sh" \
+  "$stage/straggler-observer/scripts/"
+cp "$ROOT/scripts/release/kimi_k2/README.md" "$stage/straggler-observer/README-K8S.md"
 cp "$ROOT/scripts/release/kimi_k2/bin/torchrun" "$stage/straggler-observer/scripts/bin/"
 chmod +x "$stage/straggler-observer/scripts/"*.sh "$stage/straggler-observer/scripts/bin/torchrun"
 (cd "$stage" && tar -czf "$OUT/straggler-observer-$VERSION.tar.gz" straggler-observer)
-sha256sum "$OUT/straggler-observer-$VERSION.tar.gz" > "$OUT/straggler-observer-$VERSION.tar.gz.sha256"
+(cd "$OUT" && sha256sum "straggler-observer-$VERSION.tar.gz" > "straggler-observer-$VERSION.tar.gz.sha256")
 echo "created $OUT/straggler-observer-$VERSION.tar.gz"
