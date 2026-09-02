@@ -9,6 +9,10 @@ use straggler_protocol::{MetricBatch, MetricRecord, NodeAlert};
 use tokio::net::UdpSocket;
 use tokio::time;
 
+mod dingtalk;
+
+use dingtalk::{DingTalkCountersSnapshot, DingTalkNotifier};
+
 #[derive(Debug, Parser)]
 #[command(about = "Node-level analyzer for Megatron compute and D2H stragglers")]
 struct Args {
@@ -155,6 +159,7 @@ struct AnalyzerStatsReport<'a> {
     regions: &'a BTreeMap<String, RegionStats>,
     state: AnalyzerStateReport,
     resource_counters: &'a ResourceCounters,
+    dingtalk: DingTalkCountersSnapshot,
 }
 
 fn parse_rss_kib(status: &str) -> Option<u64> {
@@ -170,6 +175,7 @@ fn read_rss_kib() -> Option<u64> {
         .and_then(|status| parse_rss_kib(&status))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_analyzer_stats(
     stats: &BTreeMap<String, RegionStats>,
     windows: &HashMap<CohortKey, WindowState>,
@@ -177,6 +183,7 @@ fn emit_analyzer_stats(
     histories: &HashMap<RankHistoryKey, RankHistory>,
     jobs: &HashMap<String, Instant>,
     resources: &ResourceCounters,
+    dingtalk: &DingTalkNotifier,
     args: &Args,
 ) {
     let report = AnalyzerStatsReport {
@@ -195,6 +202,7 @@ fn emit_analyzer_stats(
             max_active_jobs: args.max_active_jobs,
         },
         resource_counters: resources,
+        dingtalk: dingtalk.snapshot(),
     };
     if let Ok(line) = serde_json::to_string(&report) {
         eprintln!("{line}");
@@ -566,6 +574,7 @@ fn alert_type(region: &str) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn analyze_window(
     key: &CohortKey,
     state: WindowState,
@@ -573,6 +582,7 @@ fn analyze_window(
     histories: &mut HashMap<RankHistoryKey, RankHistory>,
     observability: &mut BTreeMap<String, RegionStats>,
     resources: &mut ResourceCounters,
+    dingtalk: Option<&DingTalkNotifier>,
     now: Instant,
 ) {
     let records: Vec<MetricRecord> = state.records.into_values().collect();
@@ -681,6 +691,9 @@ fn analyze_window(
             if let Ok(line) = serde_json::to_string(&alert) {
                 println!("{line}");
             }
+            if let Some(dingtalk) = dingtalk {
+                dingtalk.enqueue(&alert);
+            }
         } else if bad {
             region_stats.decisions_streak_below_required += 1;
         }
@@ -691,6 +704,7 @@ fn analyze_window(
 async fn main() -> Result<()> {
     let args = Args::parse();
     args.validate()?;
+    let dingtalk = DingTalkNotifier::from_env()?;
     let socket = UdpSocket::bind(args.bind)
         .await
         .with_context(|| format!("bind analyzer UDP {}", args.bind))?;
@@ -710,17 +724,18 @@ async fn main() -> Result<()> {
     let timeout = Duration::from_millis(args.window_timeout_ms);
 
     eprintln!(
-        "straggler-analyzer bind={} pending_limit={} finalized_limit={} history_limit={} job_limit={} window_timeout_ms={} finalized_ttl_ms={} history_ttl_ms={} job_idle_ttl_ms={}",
+        "straggler-analyzer bind={} pending_limit={} finalized_limit={} history_limit={} job_limit={} window_timeout_ms={} finalized_ttl_ms={} history_ttl_ms={} job_idle_ttl_ms={} dingtalk_enabled={}",
         args.bind, args.max_pending_cohorts, args.max_finalized_tombstones,
         args.max_rank_histories, args.max_active_jobs, args.window_timeout_ms,
         args.finalized_ttl().as_millis(), args.rank_history_ttl_ms, args.job_idle_ttl_ms,
+        dingtalk.enabled(),
     );
 
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break,
             _ = stats_ticker.tick() => emit_analyzer_stats(
-                &observability, &windows, &finalized, &histories, &jobs, &resources, &args
+                &observability, &windows, &finalized, &histories, &jobs, &resources, &dingtalk, &args
             ),
             _ = gc_ticker.tick() => {
                 let now = Instant::now();
@@ -762,7 +777,7 @@ async fn main() -> Result<()> {
                         if observe_cohort(&mut observability, &key.region, state.records.len(), &args) {
                             analyze_window(
                                 &key, state, &args, &mut histories, &mut observability,
-                                &mut resources, now,
+                                &mut resources, Some(&dingtalk), now,
                             );
                         }
                     }
@@ -788,6 +803,7 @@ async fn main() -> Result<()> {
         &histories,
         &jobs,
         &resources,
+        &dingtalk,
         &args,
     );
     Ok(())
@@ -901,6 +917,7 @@ mod tests {
             &mut histories,
             &mut observability,
             &mut resources,
+            None,
             now,
         );
 
@@ -930,6 +947,7 @@ mod tests {
             &mut histories,
             &mut observability,
             &mut resources,
+            None,
             now,
         );
 
@@ -959,6 +977,7 @@ mod tests {
             &mut histories,
             &mut observability,
             &mut resources,
+            None,
             now,
         );
 
@@ -1059,6 +1078,7 @@ mod tests {
             &mut histories,
             &mut observability,
             &mut resources,
+            None,
             now,
         );
 

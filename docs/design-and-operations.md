@@ -714,6 +714,34 @@ export MCORE_STRAGGLER_EXTRA_HOOKS='[
 Analyzer 每次输出 straggler_analyzer_stats 时会 best-effort 读取 Linux /proc/self/status 的 VmRSS，以 KiB 写入 state.rss_kib。也可用 ps -o pid,rss,%mem,cmd -C straggler-analyzer 独立核对。建议状态使用率达到 80% 或任一容量淘汰计数增长时告警。
 - 告警关联的 MUSA/GPU 频率、温度、功耗、ECC、PCIe 与 NUMA 数据。
 
+### 17.1 钉钉通知
+
+在 Analyzer 进程环境中设置 `STRAGGLER_DINGTALK_WEBHOOK` 即可启用钉钉自定义机器人
+通知；未设置或为空时保持关闭。Webhook 是密钥，应通过 Kubernetes Secret、Slurm
+受保护环境文件或等价凭据系统注入，不要写进 Git、命令行参数和日志。Analyzer 使用
+HTTPS，并且不会在启动或错误日志中打印 URL。
+
+通知是 Analyzer 已输出 `NodeAlert` 后的附加动作，正文使用 `NodeAlert.job_id` 作为
+`JOB_ID`，同时带上节点/rank、region、分析模式、检测方法、原始及归一化耗时、ratio、
+robust-z、连续异常窗口、cohort 覆盖率和 execution fields。消息标题及正文都含“发现”，
+满足机器人的关键词安全设置。
+
+发送路径与检测路径隔离：检测线程只向 256 条有界 Tokio channel 执行非阻塞
+`try_send`，HTTP 由单独 worker 处理；队列满或 worker 关闭时只丢通知，不丢 JSON
+告警，也不回压 Agent/训练。HTTP 请求超时 10 秒，失败最多再重试两次，退避为
+500 ms 和 1500 ms。相同 `(JOB_ID, hostname, global_rank, region, alert_type)` 默认
+300 秒最多入队发送一次，可用以下变量调整，设为 0 可关闭冷却：
+
+```bash
+export STRAGGLER_DINGTALK_WEBHOOK='https://oapi.dingtalk.com/robot/send?access_token=<secret>'
+export STRAGGLER_DINGTALK_COOLDOWN_SECONDS=300
+```
+
+`straggler_analyzer_stats.dingtalk` 提供 `enabled`、`enqueued`、`sent`、`failed`、
+`suppressed_cooldown`、`dropped_queue_full`、`dropped_queue_closed`。应重点监控
+`failed` 和两个 `dropped_*` 是否增长；`enqueued - sent - failed` 可近似观察队列中及
+正在发送的数量，`suppressed_cooldown` 是入队前单独统计的抑制量。
+
 告警解释顺序：
 
 1. 先检查 cohort 覆盖率；

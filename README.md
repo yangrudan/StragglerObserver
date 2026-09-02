@@ -288,6 +288,30 @@ export MCORE_STRAGGLER_EXTRA_HOOKS='[
 `h2d_slow_node`，其余输出 `compute_slow_node`。后续可由日志采集系统消费 stdout，再关联 MUSA 频率、温度、
 ECC、PCIe/NUMA 等硬件遥测。
 
+### 钉钉机器人通知
+
+Analyzer 可将同一条 `NodeAlert` 异步发送给钉钉自定义机器人。Webhook 只从环境变量
+读取，不应写入仓库、启动参数或日志：
+
+```bash
+# 应由 Secret/凭据管理系统注入真实值
+export STRAGGLER_DINGTALK_WEBHOOK='https://oapi.dingtalk.com/robot/send?access_token=<secret>'
+# 同一 JOB_ID/节点/rank/region/告警类型的发送冷却时间；默认 300 秒，0 表示关闭冷却
+export STRAGGLER_DINGTALK_COOLDOWN_SECONDS=300
+
+/opt/straggler/bin/straggler-analyzer [ANALYZER ARGS ...]
+```
+
+未设置或设置为空时不启用钉钉通知。消息标题和正文都含机器人关键词“发现”，正文包含
+`JOB_ID`、hostname/rank、region、分析模式和方法、耗时/单位工作量耗时、ratio、
+robust-z、连续坏窗口、cohort 覆盖率及 execution fields。
+
+HTTP 发送运行在独立 worker 中，Analyzer 检测主循环只做非阻塞 `try_send`。队列固定
+为 256 条；满时只丢弃通知，不影响 JSON 告警、指标接收或训练。单次请求超时 10 秒，
+失败后按 500 ms、1500 ms 退避重试。stats 的 `dingtalk` 对象会输出 `enabled`、
+`enqueued`、`sent`、`failed`、`suppressed_cooldown`、`dropped_queue_full` 和
+`dropped_queue_closed`。
+
 ## 性能与失效边界
 
 - 每个 region 每个 log window 最多采一次；提高
