@@ -535,7 +535,7 @@ export PYTHONPATH=/path/to/straggler-observer/python/src:$PYTHONPATH
   --expected-per-cohort 48 \
   --min-samples 36 \
   --window-timeout-ms 5000 \
-  --ratio-threshold 1.10 \
+  --ratio-threshold 1.30 \
   --robust-z-threshold 5.0 \
   --history-windows 5 \
   --required-bad-windows 3
@@ -612,7 +612,7 @@ python -m megatron_straggler_patch.launcher \
 | `--expected-per-cohort` | 48 | 完整 cohort 样本数 |
 | `--min-samples` | 8 | 超时后允许分析的最少样本 |
 | `--window-timeout-ms` | 5000 | cohort 等待时间 |
-| `--ratio-threshold` | 1.10 | 相对中位数阈值 |
+| `--ratio-threshold` | 1.30 | 相对基线倍率阈值；1.30 表示至少慢 30% |
 | `--robust-z-threshold` | 5.0 | Median+MAD 模式的 robust-z 阈值；DP2 pairwise 不应用 |
 | `--history-windows` | 5 | 每 rank/region 历史容量 |
 | `--required-bad-windows` | 3 | 连续坏观测阈值 |

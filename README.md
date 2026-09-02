@@ -69,7 +69,7 @@ Analyzer cohort 不是 248，而是 48 个 Expert-DP 副本。
   --bind 10.0.0.10:39091 \
   --expected-per-cohort 48 \
   --min-samples 36 \
-  --ratio-threshold 1.10 \
+  --ratio-threshold 1.30 \
   --robust-z-threshold 5.0 \
   --history-windows 5 \
   --required-bad-windows 3

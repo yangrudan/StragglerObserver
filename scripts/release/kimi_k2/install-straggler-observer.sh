@@ -83,7 +83,7 @@ if (( _straggler_rank == 0 )); then
       --expected-per-cohort "$_straggler_expected"
       --min-samples "$_straggler_min"
       --window-timeout-ms "${STRAGGLER_WINDOW_TIMEOUT_MS:-5000}"
-      --ratio-threshold "${STRAGGLER_RATIO_THRESHOLD:-1.10}"
+      --ratio-threshold "${STRAGGLER_RATIO_THRESHOLD:-1.30}"
       --robust-z-threshold "${STRAGGLER_ROBUST_Z_THRESHOLD:-5.0}"
       --history-windows "${STRAGGLER_HISTORY_WINDOWS:-5}"
       --required-bad-windows "${STRAGGLER_REQUIRED_BAD_WINDOWS:-3}"

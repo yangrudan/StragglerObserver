@@ -28,7 +28,7 @@ struct Args {
     #[arg(long, default_value_t = 5_000)]
     window_timeout_ms: u64,
 
-    #[arg(long, default_value_t = 1.10)]
+    #[arg(long, default_value_t = 1.30)]
     ratio_threshold: f64,
 
     #[arg(long, default_value_t = 5.0)]

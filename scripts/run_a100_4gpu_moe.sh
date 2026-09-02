@@ -129,7 +129,7 @@ echo "[straggler] starting analyzer at $ANALYZER_BIND"
     --expected-per-cohort "$DP_SIZE" \
     --min-samples "$DP_SIZE" \
     --window-timeout-ms 5000 \
-    --ratio-threshold "${RATIO_THRESHOLD:-1.10}" \
+    --ratio-threshold "${RATIO_THRESHOLD:-1.30}" \
     --robust-z-threshold "${ROBUST_Z_THRESHOLD:-5.0}" \
     --history-windows "${HISTORY_WINDOWS:-5}" \
     --required-bad-windows "${REQUIRED_BAD_WINDOWS:-3}" \
