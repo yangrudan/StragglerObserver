@@ -61,14 +61,15 @@ Analyzer cohort 不是 248，而是 48 个 Expert-DP 副本。
 `global_batch_size / (micro_batch_size * 384)`；实际实现从每次
 `schedules.forward_step()` 的 `num_microbatches` 和 `current_microbatch` 读取，
 因此也支持 ramp-up batch size。cohort 进一步固定
-`region + layout + work_units + iteration + microbatch + vp_stage + call_index`：
+`region + layout + iteration + microbatch + vp_stage + call_index`；`work_units`
+不再参与严格分组，而是在分析阶段用于工作量归一化：
 
 ```bash
 /opt/straggler/bin/straggler-analyzer \
   --bind 10.0.0.10:39091 \
   --expected-per-cohort 48 \
   --min-samples 36 \
-  --ratio-threshold 1.10 \
+  --ratio-threshold 1.30 \
   --robust-z-threshold 5.0 \
   --history-windows 5 \
   --required-bad-windows 3
@@ -141,10 +142,11 @@ DP_SIZE=2 MEGATRON_ROOT=/path/to/Megatron-LM bash scripts/run_a100_tp1_pp2.sh
 DP_SIZE=4 MEGATRON_ROOT=/path/to/Megatron-LM bash scripts/run_a100_tp1_pp2.sh
 ```
 
-脚本会把 `expected-per-cohort` 和 `min-samples` 设置为 DP size。DP2 只有两个
-同构样本，默认把 robust-z 阈值降为 `0.60`，仅用于验证 PP2 下的采样、传输和
-告警链路；DP4 保持 `5.0`，适合验证稳健统计。默认 global batch 为 16，因此
-DP2 每个 iteration 有 4 个 micro-batch，DP4 有 2 个。
+脚本会把 `expected-per-cohort` 和 `min-samples` 设置为 DP size。DP2 自动使用
+`pairwise_ratio`，按慢值/快值比较且不把 robust-z 作为门槛；DP4 使用
+`median_mad`。两种方法都继续要求 `required-bad-windows` 个连续坏观测。
+默认 global batch 为 16，因此 DP2 每个 iteration 有 4 个 micro-batch，DP4 有
+2 个。
 
 `--disable-straggler-on-startup` 在当前无控制端口实现中表示全程关闭，不要同时
 使用。现有 `--straggler-ctrlr-port` 和 `--straggler-minmax-count` 仅为 CLI/API
@@ -271,13 +273,44 @@ export MCORE_STRAGGLER_EXTRA_HOOKS='[
 每行是一条节点定位告警，例如：
 
 ```json
-{"schema_version":1,"job_id":"123","hostname":"train-042","alert_type":"compute_slow_node","region":"mlp_compute","global_rank":337,"local_rank":1,"pp_rank":11,"ep_rank":2,"window_id":19,"iteration_id":1901,"microbatch_id":3,"num_microbatches":8,"vp_stage":0,"call_index":2,"elapsed_ms":12.8,"cohort_median_ms":10.1,"ratio":1.267,"robust_z":8.4,"bad_windows":3,"history_windows":5,"cohort_received":48,"cohort_expected":48}
+{"schema_version":1,"job_id":"123","hostname":"train-042","alert_type":"compute_slow_node","region":"mlp_compute","global_rank":337,"local_rank":1,"pp_rank":11,"ep_rank":2,"window_id":19,"iteration_id":1901,"microbatch_id":3,"num_microbatches":8,"vp_stage":0,"call_index":2,"elapsed_ms":12.8,"work_units":4194304,"analysis_mode":"elapsed_ms","detection_method":"median_mad","robust_z_applied":true,"comparison_baseline":10.1,"cohort_median_ms":10.1,"ratio":1.267,"robust_z":8.4,"bad_windows":3,"history_windows":5,"cohort_received":48,"cohort_expected":48}
 ```
 
-判断需同时满足相对中位数倍率、MAD robust-z 和连续窗口次数，避免把一次抖动
-直接判为慢节点。D2H region 输出 `d2h_slow_node`，H2D region 输出
+大于两个样本的 cohort 需同时满足相对中位数倍率、MAD robust-z 和连续窗口
+次数；DP2 则满足 peer ratio 和连续窗口次数，避免把一次抖动直接判为慢节点。
+`local_expert_compute` 和 D2H/H2D region 在 cohort 内所有
+`work_units > 0` 时输出 `analysis_mode=elapsed_ms_per_work_unit`，并附带
+`normalized_ms_per_work_unit` 与 cohort 对应中位数；`ratio`、`robust_z`
+基于该归一化值。当 `expected-per-cohort=2` 时，Analyzer 自动输出
+`detection_method=pairwise_ratio`，`ratio` 使用慢值/快值，且
+`robust_z_applied=false`；更大的 cohort 使用 `median_mad`。D2H region 输出
+`d2h_slow_node`，H2D region 输出
 `h2d_slow_node`，其余输出 `compute_slow_node`。后续可由日志采集系统消费 stdout，再关联 MUSA 频率、温度、
 ECC、PCIe/NUMA 等硬件遥测。
+
+### 钉钉机器人通知
+
+Analyzer 可将同一条 `NodeAlert` 异步发送给钉钉自定义机器人。Webhook 只从环境变量
+读取，不应写入仓库、启动参数或日志：
+
+```bash
+# 应由 Secret/凭据管理系统注入真实值
+export STRAGGLER_DINGTALK_WEBHOOK='https://oapi.dingtalk.com/robot/send?access_token=<secret>'
+# 同一 JOB_ID/节点/rank/region/告警类型的发送冷却时间；默认 300 秒，0 表示关闭冷却
+export STRAGGLER_DINGTALK_COOLDOWN_SECONDS=300
+
+/opt/straggler/bin/straggler-analyzer [ANALYZER ARGS ...]
+```
+
+未设置或设置为空时不启用钉钉通知。消息标题和正文都含机器人关键词“发现”，正文包含
+`JOB_ID`、hostname/rank、region、分析模式和方法、耗时/单位工作量耗时、ratio、
+robust-z、连续坏窗口、cohort 覆盖率及 execution fields。
+
+HTTP 发送运行在独立 worker 中，Analyzer 检测主循环只做非阻塞 `try_send`。队列固定
+为 256 条；满时只丢弃通知，不影响 JSON 告警、指标接收或训练。单次请求超时 10 秒，
+失败后按 500 ms、1500 ms 退避重试。stats 的 `dingtalk` 对象会输出 `enabled`、
+`enqueued`、`sent`、`failed`、`suppressed_cooldown`、`dropped_queue_full` 和
+`dropped_queue_closed`。
 
 ## 性能与失效边界
 
@@ -293,9 +326,10 @@ ECC、PCIe/NUMA 等硬件遥测。
 - Analyzer v1 是单进程内存状态且无鉴权；应只绑定受控管理网地址。pending、墓碑、
   rank history 和活跃 job 已有默认 TTL/硬上限并输出 RSS/淘汰计数；超大规模长期
   多作业部署仍应增加持久队列和双实例容灾。
-- `local_expert_compute` 的 token 数可能因路由而变化；v1 按 `work_units` 精确分组。
-  若 cohort 因 token 分布过碎，先以 `mlp_compute` 做节点降频定位，再引入 token
-  分桶或归一化模型，不能把不同工作量直接比较。
+- `work_units` 不进入 CohortKey，因此 MoE token 路由差异不会切碎
+  `local_expert_compute` cohort。Expert 和 D2H/H2D 默认按
+  `elapsed_ms / work_units` 比较；任一记录为 0 时整组回退到原始耗时，并在
+  Analyzer stats 中增加 `cohorts_zero_work_units_fallback`。
 - 若启用整迭代 CUDA Graph，replay 期间可能不再执行 Python 层 forward hook；这种
   模式需要在 graph 内预埋 Event 或使用 graph 外稳定边界，当前版本应先验证覆盖率。
 

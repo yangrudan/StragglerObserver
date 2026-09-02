@@ -33,5 +33,11 @@ Logs default to `$OUTPUT_DIR/straggler-logs/$JOB_ID`, or to
 - `STRAGGLER_ANALYZER_PORT` (default 39091/UDP)
 - `STRAGGLER_EXPECTED_PER_COHORT`
 - `STRAGGLER_MIN_SAMPLES`
-- `STRAGGLER_RATIO_THRESHOLD`
+- `STRAGGLER_RATIO_THRESHOLD` (default 1.30)
 - `STRAGGLER_ROBUST_Z_THRESHOLD`
+- `STRAGGLER_DINGTALK_WEBHOOK` (optional; inject the robot URL through a Secret)
+- `STRAGGLER_DINGTALK_COOLDOWN_SECONDS` (default 300; 0 disables cooldown)
+
+Only the rank-0 process starts Analyzer, and it inherits these variables from the
+sourced installer. Do not put the webhook value in the release archive or training
+script. DingTalk delivery is asynchronous and does not block Analyzer's UDP loop.

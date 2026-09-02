@@ -167,7 +167,9 @@ call_index       = 0
 | X1W checkpoint preload | `checkpoint_d2h` | staging tensor bytes | 否 | checkpoint staging |
 | X1W optimizer copy-back | `optimizer_h2d` | sub-optimizer 参数 bytes | 否 | CPU 参数 H2D |
 
-`local_expert_compute` 必须按精确 `work_units` 分组，因为不同 Expert-DP rank 的路由 token 数可能不同。
+`work_units` 不进入 CohortKey。不同 Expert-DP rank 的路由 token 数可以不同；
+Analyzer 在 `local_expert_compute` 分析阶段使用单位 token/元素耗时进行归一化，
+避免精确 token 数将同一执行位置拆成大量不足样本的 cohort。
 
 ## 7. AsyncEventSampler 状态机
 
@@ -289,7 +291,7 @@ start hook 先把依赖等待排入 H2D stream，再记录 start Event，因此 
 | `model_layout_signature` | string | 操作者提供的同构布局签名 |
 | `region` | string | 采样区域 |
 | `elapsed_ms` | float | accelerator Event elapsed time |
-| `work_units` | integer | numel、bytes 或 0 |
+| `work_units` | integer | numel、bytes 或 0；用于分析阶段归一化，不参与 CohortKey |
 | `provider` | string | `musa`、`cuda` 或测试 provider |
 | execution fields | integer | iteration、micro-batch、VP 和 call site |
 
@@ -311,7 +313,11 @@ Node Agent 将多条 MetricRecord 封装为：
 
 ### 9.3 NodeAlert
 
-Analyzer 将告警输出为一行 JSON，包含原始 rank 信息、cohort 中位数、ratio、robust-z、连续坏次数和 cohort 覆盖率。stdout 应由日志采集系统接管。
+Analyzer 将告警输出为一行 JSON，包含原始 rank 信息、原始耗时、work_units、
+`analysis_mode`、`detection_method`、`comparison_baseline`、ratio、robust-z、
+连续坏次数和 cohort 覆盖率。`robust_z_applied` 表示 robust-z 是否参与本次
+判定；单位工作量模式还会输出 `normalized_ms_per_work_unit` 与
+`cohort_median_normalized_ms_per_work_unit`。stdout 应由日志采集系统接管。
 
 ## 10. Node Agent 设计
 
@@ -353,7 +359,6 @@ pp_rank
 ep_rank
 region
 model_layout_signature
-work_units
 iteration_id
 microbatch_id
 num_microbatches
@@ -361,7 +366,9 @@ vp_stage
 call_index
 ```
 
-`expert_dp_rank` 不进入 CohortKey，因为同一个 PP+EP 位置的不同 Expert-DP 副本正是要互相比较的对象。
+`expert_dp_rank` 不进入 CohortKey，因为同一个 PP+EP 位置的不同 Expert-DP
+副本正是要互相比较的对象。`work_units` 也不进入 CohortKey；它是分析权重，
+不能再作为要求精确相等的分组维度。
 
 ### 11.2 窗口完成条件
 
@@ -392,32 +399,69 @@ max(4 * window_timeout, 60 seconds)
 
 定时器周期性清理过期墓碑，以限制长期内存增长。超过墓碑 TTL 的极端迟到数据不属于正常 UDP 时延范围；生产环境仍应通过网络隔离和覆盖率监控发现异常链路。
 
-### 11.4 Median 与 MAD
+### 11.4 工作量归一化、Median 与 MAD
 
-对一个 cohort 的 elapsed time 计算：
-
-```text
-median = median(elapsed_ms)
-MAD    = median(abs(elapsed_ms - median))
-ratio  = elapsed_ms / median
-robust_z = (elapsed_ms - median) / (1.4826 * MAD + epsilon)
-```
-
-其中：
+Cohort 建立后再选择分析值，不要求各 rank 的 `work_units` 精确相同：
 
 ```text
-epsilon = max(abs(median) * 1e-9, 1e-9)
+local_expert_compute 或 region 名包含 d2h/h2d
+且 cohort 内所有 work_units > 0：
+    analysis_value = elapsed_ms / work_units
+    analysis_mode  = elapsed_ms_per_work_unit
+
+其他 region，或上述 cohort 任一 work_units == 0：
+    analysis_value = elapsed_ms
+    analysis_mode  = elapsed_ms
 ```
 
-单窗口坏样本条件为：
+因此 Expert 计算比较的是单位 token/元素耗时，传输区域比较的是单位 byte 耗时。
+如果需要归一化的 cohort 中出现零工作量，整组统一回退到原始耗时，避免在同一
+cohort 中混合不同量纲；该情况累计到
+`cohorts_zero_work_units_fallback`。
+
+对一个 cohort 始终计算 `analysis_value` 的 median、MAD 和 robust-z，随后根据
+配置的期望 cohort 大小自动选择判定方法：
 
 ```text
-ratio >= ratio_threshold
-AND
-robust_z >= robust_z_threshold
+expected_per_cohort == 2 且收到 2 条记录：
+    detection_method   = pairwise_ratio
+    comparison_baseline = min(analysis_value)
+    ratio               = analysis_value / comparison_baseline
+    bad                 = ratio >= ratio_threshold
+    robust_z_applied    = false
+
+其他 cohort：
+    detection_method   = median_mad
+    comparison_baseline = median(analysis_value)
+    ratio               = analysis_value / comparison_baseline
+    bad                 = ratio >= ratio_threshold
+                          AND robust_z >= robust_z_threshold
+    robust_z_applied    = true
 ```
 
-median 小于等于 0 时不分析该 cohort。
+其中 robust-z 始终按以下公式计算并输出，便于诊断：
+
+```text
+median   = median(analysis_value)
+MAD      = median(abs(analysis_value - median))
+robust_z = (analysis_value - median) / (1.4826 * MAD + epsilon)
+epsilon  = max(abs(median) * 1e-9, f64::EPSILON)
+```
+
+两样本场景中 MAD robust-z 的慢样本上限约为 `0.6745`，因此不能作为有效门槛；
+pairwise 分支直接比较慢值/快值，并继续依靠 `required_bad_windows` 提供时间确认。
+只有明确配置 `expected_per_cohort=2` 才会启用该分支；大 cohort 因丢包只收到
+两个样本时不会误切换为 DP2 策略。
+
+`comparison_baseline` 小于等于 0 时不分析该 cohort。告警里的
+`cohort_median_ms` 始终是原始 `elapsed_ms` 中位数；单位工作量模式额外输出
+`normalized_ms_per_work_unit` 和
+`cohort_median_normalized_ms_per_work_unit`。`ratio` 使用告警中的
+`comparison_baseline`，是否应用 robust-z 由 `robust_z_applied` 明确表示。
+Analyzer stats 使用 `cohorts_analyzed_raw`、
+`cohorts_analyzed_per_work_unit`、`cohorts_zero_work_units_fallback`、
+`cohorts_analyzed_median_mad` 和 `cohorts_analyzed_pairwise_ratio` 说明实际
+采用的归一化与检测路径。
 
 ### 11.5 连续坏观测
 
@@ -491,7 +535,7 @@ export PYTHONPATH=/path/to/straggler-observer/python/src:$PYTHONPATH
   --expected-per-cohort 48 \
   --min-samples 36 \
   --window-timeout-ms 5000 \
-  --ratio-threshold 1.10 \
+  --ratio-threshold 1.30 \
   --robust-z-threshold 5.0 \
   --history-windows 5 \
   --required-bad-windows 3
@@ -568,8 +612,8 @@ python -m megatron_straggler_patch.launcher \
 | `--expected-per-cohort` | 48 | 完整 cohort 样本数 |
 | `--min-samples` | 8 | 超时后允许分析的最少样本 |
 | `--window-timeout-ms` | 5000 | cohort 等待时间 |
-| `--ratio-threshold` | 1.10 | 相对中位数阈值 |
-| `--robust-z-threshold` | 5.0 | MAD robust-z 阈值 |
+| `--ratio-threshold` | 1.30 | 相对基线倍率阈值；1.30 表示至少慢 30% |
+| `--robust-z-threshold` | 5.0 | Median+MAD 模式的 robust-z 阈值；DP2 pairwise 不应用 |
 | `--history-windows` | 5 | 每 rank/region 历史容量 |
 | `--required-bad-windows` | 3 | 连续坏观测阈值 |
 | `--max-pending-cohorts` | 50000 | 未完成 cohort 硬上限 |
@@ -582,16 +626,23 @@ python -m megatron_straggler_patch.launcher \
 | `--state-gc-interval-ms` | 1000 | 状态 GC 周期 |
 
 应保证 `required_bad_windows <= history_windows`，否则告警条件永远无法满足。
+当 `expected-per-cohort=2` 时，`min-samples` 必须为 2，防止单条残缺
+cohort 被分析并重置 rank 的连续坏历史。
 
 ### 15.4 生产阈值与自动校准
 
-生产环境不应要求使用者在作业启动前人工找到一组通用的 `ratio_threshold`、`robust_z_threshold` 和 `required_bad_windows`。这些低层统计参数会随 cohort 大小、模型结构、micro-batch 数、采样区域、调用点轮转周期和硬件代际变化。四卡验收中有效的参数不能直接用于数千卡训练；反过来，为大 cohort 设置的严格 robust-z 阈值也可能让小 cohort 完全失去灵敏度。
+生产环境不应要求使用者在作业启动前人工找到一组通用的 `ratio_threshold`、
+`robust_z_threshold` 和 `required_bad_windows`。这些低层统计参数会随 cohort
+大小、模型结构、micro-batch 数、采样区域、调用点轮转周期和硬件代际变化。
+期望大小为 2 的 cohort 已自动使用 pairwise ratio，不应用 robust-z；更大的 cohort
+使用 Median+MAD。两样本方法的统计证据仍弱于 DP30 等大 cohort，必须依靠连续
+窗口、注入演练和误报预算验证，不能把小规模验收参数直接外推到数千卡训练。
 
 当前实现仍使用固定阈值和严格连续坏观测，因此必须注意以下耦合：
 
 - site 每经过 `num_microbatches` 个采样窗口轮换一次；
 - 不同层和调用点对降频、访存或通信异常的敏感度不同；
-- history 当前按 `job_id + hostname + global_rank + region` 聚合，不区分 `call_index` 和 `work_units`；
+- history 当前按 `job_id + hostname + global_rank + region` 聚合，不区分 `call_index` 和 `analysis_mode`；
 - 一个正常观测会立即中断 streak；
 - 大规模作业同时执行大量比较，即使单次误报概率很低，也会产生不可接受的告警量。
 
@@ -606,7 +657,7 @@ python -m megatron_straggler_patch.launcher \
 
 长期目标是将用户配置从低层统计阈值提升为业务目标，例如“最小可关注性能下降比例”“每作业每小时误报预算”和“最大允许发现延迟”。Analyzer 应据此自动完成：
 
-- 按 `region + layout + parallel ranks + call site + work_units bucket` 建立可比基线；
+- 按 `region + layout + parallel ranks + call site + analysis_mode` 建立可比基线；
 - 同时使用相对差异、robust score 和绝对耗时影响，忽略统计显著但业务影响极小的变化；
 - 使用 K-of-N、EWMA 或 CUSUM 等时间证据，避免严格连续窗口与 site 轮转相互冲突；
 - 按作业规模控制多重比较带来的误报，例如使用告警预算、异常排名或 FDR；
@@ -638,7 +689,10 @@ export MCORE_STRAGGLER_EXTRA_HOOKS='[
 - hook 方法必须是纯本地计算或明确的本地数据传输；
 - 不要包围 collective、send/recv、wait、barrier 或包含它们的高层函数；
 - region 名称应稳定，长度不超过 128；
-- 新 region 上线前应验证不同 rank 的 `work_units` 是否可比。
+- 新 region 上线前应明确使用原始耗时还是单位工作量耗时，并验证 `work_units`
+  的单位在所有 rank 上一致。当前自动归一化适用于精确名称
+  `local_expert_compute` 以及名称包含 `d2h`/`h2d` 的 region；其他自定义
+  compute region 使用原始耗时。
 
 新增协议字段时必须同步修改 Python dataclass、Rust protocol、兼容默认值和两侧测试。破坏性字段变更必须提升 `schema_version`。
 
@@ -653,14 +707,45 @@ export MCORE_STRAGGLER_EXTRA_HOOKS='[
 - Agent 进程存活和 UDP 出站错误；
 - Analyzer 窗口数量、历史键数量和进程 RSS；
 - state 中四类状态的当前量/上限，以及 resource_counters 是否增长；
+- 每 region 的 `cohorts_analyzed_raw`、`cohorts_analyzed_per_work_unit`、
+  `cohorts_zero_work_units_fallback`、`cohorts_analyzed_median_mad` 和
+  `cohorts_analyzed_pairwise_ratio`；
 
 Analyzer 每次输出 straggler_analyzer_stats 时会 best-effort 读取 Linux /proc/self/status 的 VmRSS，以 KiB 写入 state.rss_kib。也可用 ps -o pid,rss,%mem,cmd -C straggler-analyzer 独立核对。建议状态使用率达到 80% 或任一容量淘汰计数增长时告警。
 - 告警关联的 MUSA/GPU 频率、温度、功耗、ECC、PCIe 与 NUMA 数据。
 
+### 17.1 钉钉通知
+
+在 Analyzer 进程环境中设置 `STRAGGLER_DINGTALK_WEBHOOK` 即可启用钉钉自定义机器人
+通知；未设置或为空时保持关闭。Webhook 是密钥，应通过 Kubernetes Secret、Slurm
+受保护环境文件或等价凭据系统注入，不要写进 Git、命令行参数和日志。Analyzer 使用
+HTTPS，并且不会在启动或错误日志中打印 URL。
+
+通知是 Analyzer 已输出 `NodeAlert` 后的附加动作，正文使用 `NodeAlert.job_id` 作为
+`JOB_ID`，同时带上节点/rank、region、分析模式、检测方法、原始及归一化耗时、ratio、
+robust-z、连续异常窗口、cohort 覆盖率和 execution fields。消息标题及正文都含“发现”，
+满足机器人的关键词安全设置。
+
+发送路径与检测路径隔离：检测线程只向 256 条有界 Tokio channel 执行非阻塞
+`try_send`，HTTP 由单独 worker 处理；队列满或 worker 关闭时只丢通知，不丢 JSON
+告警，也不回压 Agent/训练。HTTP 请求超时 10 秒，失败最多再重试两次，退避为
+500 ms 和 1500 ms。相同 `(JOB_ID, hostname, global_rank, region, alert_type)` 默认
+300 秒最多入队发送一次，可用以下变量调整，设为 0 可关闭冷却：
+
+```bash
+export STRAGGLER_DINGTALK_WEBHOOK='https://oapi.dingtalk.com/robot/send?access_token=<secret>'
+export STRAGGLER_DINGTALK_COOLDOWN_SECONDS=300
+```
+
+`straggler_analyzer_stats.dingtalk` 提供 `enabled`、`enqueued`、`sent`、`failed`、
+`suppressed_cooldown`、`dropped_queue_full`、`dropped_queue_closed`。应重点监控
+`failed` 和两个 `dropped_*` 是否增长；`enqueued - sent - failed` 可近似观察队列中及
+正在发送的数量，`suppressed_cooldown` 是入队前单独统计的抑制量。
+
 告警解释顺序：
 
 1. 先检查 cohort 覆盖率；
-2. 确认 layout、work_units 和 execution fields 一致；
+2. 确认 layout 和 execution fields 一致，并检查 work_units 单位及归一化模式；
 3. 检查同一 hostname 上是否多个 rank 同时变慢；
 4. 对照硬件频率、温度和链路遥测；
 5. 必要时注入可控延迟复现，而不是仅依赖单次线上告警。
@@ -671,8 +756,8 @@ Analyzer 每次输出 straggler_analyzer_stats 时会 best-effort 读取 Linux /
 | --- | --- | --- |
 | 没有任何指标 | detector 未启用、provider 不可用、hook skipped | 检查 `--log-straggler`、安装结果和设备 Event API |
 | rank 有指标但 Analyzer 无数据 | Agent 未启动、UDS 路径不一致、UDP 被阻断 | 对照 socket 环境变量和 Agent 参数 |
-| cohort_received 很低 | UDP 丢包、rank hook 覆盖不完整、work_units 过度分裂 | 检查 Agent、网络和 cohort key |
-| `local_expert_compute` cohort 过碎 | token 路由工作量不同 | 先使用 `mlp_compute`，再考虑分桶或归一化 |
+| cohort_received 很低 | UDP 丢包、rank hook 覆盖不完整或 execution fields 不一致 | 检查 Agent、网络和 cohort key |
+| `local_expert_compute` 单位工作量回退增长 | 某些 rank 上报 `work_units=0` | 检查 token 工作量提取与 hook 输入 |
 | Agent 拒绝 socket 路径 | 路径已被普通文件/符号链接占用 | 检查配置，不要手工强删未知文件 |
 | 不产生连续告警 | `required_bad_windows` 太高或历史容量太小 | 检查两个参数及正常窗口是否中断 streak |
 | CUDA Graph 下无 compute 指标 | replay 不再执行 Python wrapper | 改用 graph 内 Event 或 graph 外稳定边界 |
@@ -761,7 +846,7 @@ python python/tools/x1w_musa_probe.py
 4. 增加显式 job-end 协议，使作业结束后无需等待空闲 TTL；
 5. 将现有 Analyzer JSON 自监控接入统一指标系统；
 6. 为 UDP 链路增加可选的序号、丢包统计或可靠传输层；
-7. 为 `local_expert_compute` 增加工作量分桶或归一化模型；
+7. 为小工作量固定开销和非线性算子增加分桶或回归归一化模型；
 8. 增加 Analyzer 双实例、状态持久化和故障切换；
 9. 支持 graph 内 Event 或更稳定的 CUDA Graph 外采样点；
 10. 在可信边界不足的部署中增加消息认证；

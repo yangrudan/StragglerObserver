@@ -9,6 +9,10 @@ use straggler_protocol::{MetricBatch, MetricRecord, NodeAlert};
 use tokio::net::UdpSocket;
 use tokio::time;
 
+mod dingtalk;
+
+use dingtalk::{DingTalkCountersSnapshot, DingTalkNotifier};
+
 #[derive(Debug, Parser)]
 #[command(about = "Node-level analyzer for Megatron compute and D2H stragglers")]
 struct Args {
@@ -24,7 +28,7 @@ struct Args {
     #[arg(long, default_value_t = 5_000)]
     window_timeout_ms: u64,
 
-    #[arg(long, default_value_t = 1.10)]
+    #[arg(long, default_value_t = 1.30)]
     ratio_threshold: f64,
 
     #[arg(long, default_value_t = 5.0)]
@@ -88,6 +92,9 @@ impl Args {
         if self.min_samples > self.expected_per_cohort {
             bail!("--min-samples must not exceed --expected-per-cohort");
         }
+        if self.expected_per_cohort == 2 && self.min_samples != 2 {
+            bail!("--min-samples must be 2 when --expected-per-cohort is 2");
+        }
         if self.required_bad_windows > self.history_windows {
             bail!("--required-bad-windows must not exceed --history-windows");
         }
@@ -106,6 +113,11 @@ struct RegionStats {
     cohorts_complete: u64,
     cohorts_partial: u64,
     cohorts_insufficient: u64,
+    cohorts_analyzed_raw: u64,
+    cohorts_analyzed_per_work_unit: u64,
+    cohorts_zero_work_units_fallback: u64,
+    cohorts_analyzed_median_mad: u64,
+    cohorts_analyzed_pairwise_ratio: u64,
     decisions_median_nonpositive: u64,
     decisions_ratio_below_threshold: u64,
     decisions_robust_z_below_threshold: u64,
@@ -147,6 +159,7 @@ struct AnalyzerStatsReport<'a> {
     regions: &'a BTreeMap<String, RegionStats>,
     state: AnalyzerStateReport,
     resource_counters: &'a ResourceCounters,
+    dingtalk: DingTalkCountersSnapshot,
 }
 
 fn parse_rss_kib(status: &str) -> Option<u64> {
@@ -162,6 +175,7 @@ fn read_rss_kib() -> Option<u64> {
         .and_then(|status| parse_rss_kib(&status))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_analyzer_stats(
     stats: &BTreeMap<String, RegionStats>,
     windows: &HashMap<CohortKey, WindowState>,
@@ -169,6 +183,7 @@ fn emit_analyzer_stats(
     histories: &HashMap<RankHistoryKey, RankHistory>,
     jobs: &HashMap<String, Instant>,
     resources: &ResourceCounters,
+    dingtalk: &DingTalkNotifier,
     args: &Args,
 ) {
     let report = AnalyzerStatsReport {
@@ -187,6 +202,7 @@ fn emit_analyzer_stats(
             max_active_jobs: args.max_active_jobs,
         },
         resource_counters: resources,
+        dingtalk: dingtalk.snapshot(),
     };
     if let Ok(line) = serde_json::to_string(&report) {
         eprintln!("{line}");
@@ -218,7 +234,6 @@ struct CohortKey {
     ep_rank: i32,
     region: String,
     model_layout_signature: String,
-    work_units: u64,
     iteration_id: i64,
     microbatch_id: i32,
     num_microbatches: i32,
@@ -235,7 +250,6 @@ impl From<&MetricRecord> for CohortKey {
             ep_rank: value.ep_rank,
             region: value.region.clone(),
             model_layout_signature: value.model_layout_signature.clone(),
-            work_units: value.work_units,
             iteration_id: value.iteration_id,
             microbatch_id: value.microbatch_id,
             num_microbatches: value.num_microbatches,
@@ -475,15 +489,78 @@ fn median(values: &mut [f64]) -> f64 {
     }
 }
 
-fn stats(records: &[MetricRecord]) -> Option<(f64, f64)> {
-    if records.is_empty() {
+fn stats(values: &[f64]) -> Option<(f64, f64)> {
+    if values.is_empty() {
         return None;
     }
-    let mut values: Vec<f64> = records.iter().map(|r| r.elapsed_ms).collect();
+    let mut values = values.to_vec();
     let med = median(&mut values);
     let mut deviations: Vec<f64> = values.iter().map(|v| (v - med).abs()).collect();
     let mad = median(&mut deviations);
     Some((med, mad))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AnalysisMode {
+    ElapsedMs,
+    ElapsedMsPerWorkUnit,
+}
+
+impl AnalysisMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::ElapsedMs => "elapsed_ms",
+            Self::ElapsedMsPerWorkUnit => "elapsed_ms_per_work_unit",
+        }
+    }
+
+    fn value(self, record: &MetricRecord) -> f64 {
+        match self {
+            Self::ElapsedMs => record.elapsed_ms,
+            Self::ElapsedMsPerWorkUnit => record.elapsed_ms / record.work_units as f64,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DetectionMethod {
+    MedianMad,
+    PairwiseRatio,
+}
+
+impl DetectionMethod {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::MedianMad => "median_mad",
+            Self::PairwiseRatio => "pairwise_ratio",
+        }
+    }
+
+    fn robust_z_applied(self) -> bool {
+        self == Self::MedianMad
+    }
+}
+
+fn detection_method(args: &Args, cohort_received: usize) -> DetectionMethod {
+    if args.expected_per_cohort == 2 && cohort_received == 2 {
+        DetectionMethod::PairwiseRatio
+    } else {
+        DetectionMethod::MedianMad
+    }
+}
+
+fn prefers_work_unit_normalization(region: &str) -> bool {
+    let region = region.to_ascii_lowercase();
+    region == "local_expert_compute" || region.contains("d2h") || region.contains("h2d")
+}
+
+fn analysis_mode(region: &str, records: &[MetricRecord]) -> AnalysisMode {
+    if prefers_work_unit_normalization(region) && records.iter().all(|record| record.work_units > 0)
+    {
+        AnalysisMode::ElapsedMsPerWorkUnit
+    } else {
+        AnalysisMode::ElapsedMs
+    }
 }
 
 fn alert_type(region: &str) -> String {
@@ -497,6 +574,7 @@ fn alert_type(region: &str) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn analyze_window(
     key: &CohortKey,
     state: WindowState,
@@ -504,26 +582,55 @@ fn analyze_window(
     histories: &mut HashMap<RankHistoryKey, RankHistory>,
     observability: &mut BTreeMap<String, RegionStats>,
     resources: &mut ResourceCounters,
+    dingtalk: Option<&DingTalkNotifier>,
     now: Instant,
 ) {
     let records: Vec<MetricRecord> = state.records.into_values().collect();
     let cohort_received = records.len();
-    let Some((med, mad)) = stats(&records) else {
+    let raw_values: Vec<f64> = records.iter().map(|record| record.elapsed_ms).collect();
+    let Some((raw_med, _)) = stats(&raw_values) else {
         return;
     };
-    if med <= 0.0 {
-        observability
-            .entry(key.region.clone())
-            .or_default()
-            .decisions_median_nonpositive += records.len() as u64;
+    let mode = analysis_mode(&key.region, &records);
+    let values: Vec<f64> = records.iter().map(|record| mode.value(record)).collect();
+    let Some((med, mad)) = stats(&values) else {
+        return;
+    };
+    let detection = detection_method(args, cohort_received);
+    let region_stats = observability.entry(key.region.clone()).or_default();
+    match mode {
+        AnalysisMode::ElapsedMsPerWorkUnit => region_stats.cohorts_analyzed_per_work_unit += 1,
+        AnalysisMode::ElapsedMs => {
+            region_stats.cohorts_analyzed_raw += 1;
+            if prefers_work_unit_normalization(&key.region)
+                && records.iter().any(|record| record.work_units == 0)
+            {
+                region_stats.cohorts_zero_work_units_fallback += 1;
+            }
+        }
+    }
+    let comparison_baseline = match detection {
+        DetectionMethod::MedianMad => {
+            region_stats.cohorts_analyzed_median_mad += 1;
+            med
+        }
+        DetectionMethod::PairwiseRatio => {
+            region_stats.cohorts_analyzed_pairwise_ratio += 1;
+            values.iter().copied().min_by(f64::total_cmp).unwrap_or(0.0)
+        }
+    };
+    if comparison_baseline <= 0.0 {
+        region_stats.decisions_median_nonpositive += records.len() as u64;
         return;
     }
-    let epsilon = (med.abs() * 1e-9).max(1e-9);
+    let epsilon = (med.abs() * 1e-9).max(f64::EPSILON);
     for record in records {
-        let ratio = record.elapsed_ms / med;
-        let robust_z = (record.elapsed_ms - med) / (1.4826 * mad + epsilon);
+        let value = mode.value(&record);
+        let ratio = value / comparison_baseline;
+        let robust_z = (value - med) / (1.4826 * mad + epsilon);
         let ratio_bad = ratio >= args.ratio_threshold;
-        let z_bad = robust_z >= args.robust_z_threshold;
+        let robust_z_applied = detection.robust_z_applied();
+        let z_bad = !robust_z_applied || robust_z >= args.robust_z_threshold;
         let bad = ratio_bad && z_bad;
         let region_stats = observability.entry(record.region.clone()).or_default();
         if !ratio_bad {
@@ -558,7 +665,17 @@ fn analyze_window(
                 ep_rank: record.ep_rank,
                 window_id: key.window_id,
                 elapsed_ms: record.elapsed_ms,
-                cohort_median_ms: med,
+                work_units: record.work_units,
+                analysis_mode: mode.as_str().to_string(),
+                detection_method: detection.as_str().to_string(),
+                robust_z_applied,
+                comparison_baseline,
+                normalized_ms_per_work_unit: (mode == AnalysisMode::ElapsedMsPerWorkUnit)
+                    .then_some(value),
+                cohort_median_normalized_ms_per_work_unit: (mode
+                    == AnalysisMode::ElapsedMsPerWorkUnit)
+                    .then_some(med),
+                cohort_median_ms: raw_med,
                 ratio,
                 robust_z,
                 bad_windows,
@@ -574,6 +691,9 @@ fn analyze_window(
             if let Ok(line) = serde_json::to_string(&alert) {
                 println!("{line}");
             }
+            if let Some(dingtalk) = dingtalk {
+                dingtalk.enqueue(&alert);
+            }
         } else if bad {
             region_stats.decisions_streak_below_required += 1;
         }
@@ -584,6 +704,7 @@ fn analyze_window(
 async fn main() -> Result<()> {
     let args = Args::parse();
     args.validate()?;
+    let dingtalk = DingTalkNotifier::from_env()?;
     let socket = UdpSocket::bind(args.bind)
         .await
         .with_context(|| format!("bind analyzer UDP {}", args.bind))?;
@@ -603,17 +724,18 @@ async fn main() -> Result<()> {
     let timeout = Duration::from_millis(args.window_timeout_ms);
 
     eprintln!(
-        "straggler-analyzer bind={} pending_limit={} finalized_limit={} history_limit={} job_limit={} window_timeout_ms={} finalized_ttl_ms={} history_ttl_ms={} job_idle_ttl_ms={}",
+        "straggler-analyzer bind={} pending_limit={} finalized_limit={} history_limit={} job_limit={} window_timeout_ms={} finalized_ttl_ms={} history_ttl_ms={} job_idle_ttl_ms={} dingtalk_enabled={}",
         args.bind, args.max_pending_cohorts, args.max_finalized_tombstones,
         args.max_rank_histories, args.max_active_jobs, args.window_timeout_ms,
         args.finalized_ttl().as_millis(), args.rank_history_ttl_ms, args.job_idle_ttl_ms,
+        dingtalk.enabled(),
     );
 
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break,
             _ = stats_ticker.tick() => emit_analyzer_stats(
-                &observability, &windows, &finalized, &histories, &jobs, &resources, &args
+                &observability, &windows, &finalized, &histories, &jobs, &resources, &dingtalk, &args
             ),
             _ = gc_ticker.tick() => {
                 let now = Instant::now();
@@ -655,7 +777,7 @@ async fn main() -> Result<()> {
                         if observe_cohort(&mut observability, &key.region, state.records.len(), &args) {
                             analyze_window(
                                 &key, state, &args, &mut histories, &mut observability,
-                                &mut resources, now,
+                                &mut resources, Some(&dingtalk), now,
                             );
                         }
                     }
@@ -681,6 +803,7 @@ async fn main() -> Result<()> {
         &histories,
         &jobs,
         &resources,
+        &dingtalk,
         &args,
     );
     Ok(())
@@ -715,6 +838,21 @@ mod tests {
         }
     }
 
+    fn expert_records(samples: &[(f64, u64)]) -> HashMap<i64, MetricRecord> {
+        samples
+            .iter()
+            .enumerate()
+            .map(|(rank, (elapsed_ms, work_units))| {
+                let mut record = metric(*elapsed_ms);
+                record.global_rank = rank as i64;
+                record.local_rank = rank as i32;
+                record.region = "local_expert_compute".into();
+                record.work_units = *work_units;
+                (record.global_rank, record)
+            })
+            .collect()
+    }
+
     fn args() -> Args {
         Args {
             bind: "127.0.0.1:0".parse().unwrap(),
@@ -739,12 +877,12 @@ mod tests {
 
     #[test]
     fn robust_stats_reject_single_slow_value() {
-        let values = vec![metric(10.0), metric(10.1), metric(9.9), metric(20.0)];
+        let values = [10.0, 10.1, 9.9, 20.0];
         let (med, mad) = stats(&values).unwrap();
         assert!((med - 10.05).abs() < 1e-9);
         assert!(mad > 0.0);
-        let ratio = values[3].elapsed_ms / med;
-        let z = (values[3].elapsed_ms - med) / (1.4826 * mad);
+        let ratio = values[3] / med;
+        let z = (values[3] - med) / (1.4826 * mad);
         assert!(ratio > 1.1);
         assert!(z > 5.0);
     }
@@ -754,6 +892,123 @@ mod tests {
         assert_eq!(alert_type("optimizer_d2h"), "d2h_slow_node");
         assert_eq!(alert_type("optimizer_h2d"), "h2d_slow_node");
         assert_eq!(alert_type("mlp_compute"), "compute_slow_node");
+    }
+
+    #[test]
+    fn variable_work_units_share_cohort_and_avoid_raw_time_false_positive() {
+        let mut args = args();
+        args.robust_z_threshold = 0.5;
+        let records = expert_records(&[(10.0, 1_000), (20.0, 2_000), (30.0, 3_000), (40.0, 4_000)]);
+        let mut keys = records.values().map(CohortKey::from);
+        let key = keys.next().unwrap();
+        assert!(keys.all(|candidate| candidate == key));
+
+        let now = Instant::now();
+        let mut histories = HashMap::new();
+        let mut observability = BTreeMap::new();
+        let mut resources = ResourceCounters::default();
+        analyze_window(
+            &key,
+            WindowState {
+                first_seen: now,
+                records,
+            },
+            &args,
+            &mut histories,
+            &mut observability,
+            &mut resources,
+            None,
+            now,
+        );
+
+        let stats = &observability["local_expert_compute"];
+        assert_eq!(stats.cohorts_analyzed_per_work_unit, 1);
+        assert_eq!(stats.cohorts_analyzed_raw, 0);
+        assert_eq!(stats.decisions_ratio_below_threshold, 4);
+        assert_eq!(stats.alerts_emitted, 0);
+    }
+
+    #[test]
+    fn normalized_cost_detects_slow_expert_with_more_work() {
+        let args = args();
+        let records = expert_records(&[(10.0, 1_000), (20.0, 2_000), (30.0, 3_000), (80.0, 4_000)]);
+        let key = CohortKey::from(records.values().next().unwrap());
+        let now = Instant::now();
+        let mut histories = HashMap::new();
+        let mut observability = BTreeMap::new();
+        let mut resources = ResourceCounters::default();
+        analyze_window(
+            &key,
+            WindowState {
+                first_seen: now,
+                records,
+            },
+            &args,
+            &mut histories,
+            &mut observability,
+            &mut resources,
+            None,
+            now,
+        );
+
+        let stats = &observability["local_expert_compute"];
+        assert_eq!(stats.cohorts_analyzed_per_work_unit, 1);
+        assert_eq!(stats.alerts_emitted, 1);
+    }
+
+    #[test]
+    fn expected_two_uses_pairwise_ratio_without_robust_z_gate() {
+        let mut args = args();
+        args.expected_per_cohort = 2;
+        args.min_samples = 2;
+        let records = expert_records(&[(10.0, 1_000), (15.0, 1_000)]);
+        let key = CohortKey::from(records.values().next().unwrap());
+        let now = Instant::now();
+        let mut histories = HashMap::new();
+        let mut observability = BTreeMap::new();
+        let mut resources = ResourceCounters::default();
+        analyze_window(
+            &key,
+            WindowState {
+                first_seen: now,
+                records,
+            },
+            &args,
+            &mut histories,
+            &mut observability,
+            &mut resources,
+            None,
+            now,
+        );
+
+        let stats = &observability["local_expert_compute"];
+        assert_eq!(stats.cohorts_analyzed_pairwise_ratio, 1);
+        assert_eq!(stats.cohorts_analyzed_median_mad, 0);
+        assert_eq!(stats.decisions_ratio_below_threshold, 1);
+        assert_eq!(stats.decisions_robust_z_below_threshold, 0);
+        assert_eq!(stats.alerts_emitted, 1);
+    }
+
+    #[test]
+    fn pairwise_is_only_selected_for_an_expected_two_rank_cohort() {
+        let mut args = args();
+        args.expected_per_cohort = 2;
+        assert_eq!(detection_method(&args, 2), DetectionMethod::PairwiseRatio);
+        args.expected_per_cohort = 30;
+        assert_eq!(detection_method(&args, 2), DetectionMethod::MedianMad);
+        assert_eq!(detection_method(&args, 30), DetectionMethod::MedianMad);
+    }
+
+    #[test]
+    fn zero_work_units_falls_back_to_raw_elapsed_time() {
+        let records = expert_records(&[(10.0, 0), (10.0, 1_000)]);
+        assert_eq!(
+            analysis_mode(
+                "local_expert_compute",
+                &records.into_values().collect::<Vec<_>>()
+            ),
+            AnalysisMode::ElapsedMs
+        );
     }
 
     #[test]
@@ -823,6 +1078,7 @@ mod tests {
             &mut histories,
             &mut observability,
             &mut resources,
+            None,
             now,
         );
 
@@ -905,8 +1161,13 @@ mod tests {
     fn parses_linux_rss_and_rejects_zero_limits() {
         assert_eq!(parse_rss_kib("Name:\ta\nVmRSS:\t 9876 kB\n"), Some(9876));
         assert_eq!(parse_rss_kib("Name:\ta\n"), None);
-        let mut args = args();
-        args.max_pending_cohorts = 0;
-        assert!(args.validate().is_err());
+        let mut invalid_args = args();
+        invalid_args.max_pending_cohorts = 0;
+        assert!(invalid_args.validate().is_err());
+
+        let mut pairwise_args = args();
+        pairwise_args.expected_per_cohort = 2;
+        pairwise_args.min_samples = 1;
+        assert!(pairwise_args.validate().is_err());
     }
 }

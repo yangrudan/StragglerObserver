@@ -72,6 +72,20 @@ pub struct NodeAlert {
     pub ep_rank: i32,
     pub window_id: u64,
     pub elapsed_ms: f64,
+    #[serde(default)]
+    pub work_units: u64,
+    #[serde(default = "default_analysis_mode")]
+    pub analysis_mode: String,
+    #[serde(default = "default_detection_method")]
+    pub detection_method: String,
+    #[serde(default = "default_true")]
+    pub robust_z_applied: bool,
+    #[serde(default)]
+    pub comparison_baseline: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normalized_ms_per_work_unit: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cohort_median_normalized_ms_per_work_unit: Option<f64>,
     pub cohort_median_ms: f64,
     pub ratio: f64,
     pub robust_z: f64,
@@ -84,6 +98,18 @@ pub struct NodeAlert {
     pub num_microbatches: i32,
     pub vp_stage: i32,
     pub call_index: i32,
+}
+
+fn default_analysis_mode() -> String {
+    "elapsed_ms".to_string()
+}
+
+fn default_detection_method() -> String {
+    "median_mad".to_string()
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[cfg(test)]
@@ -152,6 +178,25 @@ mod tests {
         metric.hostname = "node".into();
         metric.provider = "x".repeat(65);
         assert!(!metric.is_valid());
+    }
+
+    #[test]
+    fn legacy_alert_defaults_analysis_and_detection_metadata() {
+        let payload = br#"{
+            "schema_version":1,"job_id":"job","hostname":"node",
+            "alert_type":"compute_slow_node","region":"mlp_compute",
+            "global_rank":1,"local_rank":1,"pp_rank":0,"ep_rank":0,
+            "window_id":7,"elapsed_ms":12.0,"cohort_median_ms":10.0,
+            "ratio":1.2,"robust_z":6.0,"bad_windows":3,"history_windows":5,
+            "cohort_received":30,"cohort_expected":30,"iteration_id":9,
+            "microbatch_id":1,"num_microbatches":4,"vp_stage":0,"call_index":2
+        }"#;
+        let decoded: NodeAlert = serde_json::from_slice(payload).unwrap();
+        assert_eq!(decoded.work_units, 0);
+        assert_eq!(decoded.analysis_mode, "elapsed_ms");
+        assert_eq!(decoded.detection_method, "median_mad");
+        assert!(decoded.robust_z_applied);
+        assert_eq!(decoded.comparison_baseline, 0.0);
     }
 
     #[test]
