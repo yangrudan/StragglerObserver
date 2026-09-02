@@ -142,10 +142,11 @@ DP_SIZE=2 MEGATRON_ROOT=/path/to/Megatron-LM bash scripts/run_a100_tp1_pp2.sh
 DP_SIZE=4 MEGATRON_ROOT=/path/to/Megatron-LM bash scripts/run_a100_tp1_pp2.sh
 ```
 
-脚本会把 `expected-per-cohort` 和 `min-samples` 设置为 DP size。DP2 只有两个
-同构样本，默认把 robust-z 阈值降为 `0.60`，仅用于验证 PP2 下的采样、传输和
-告警链路；DP4 保持 `5.0`，适合验证稳健统计。默认 global batch 为 16，因此
-DP2 每个 iteration 有 4 个 micro-batch，DP4 有 2 个。
+脚本会把 `expected-per-cohort` 和 `min-samples` 设置为 DP size。DP2 自动使用
+`pairwise_ratio`，按慢值/快值比较且不把 robust-z 作为门槛；DP4 使用
+`median_mad`。两种方法都继续要求 `required-bad-windows` 个连续坏观测。
+默认 global batch 为 16，因此 DP2 每个 iteration 有 4 个 micro-batch，DP4 有
+2 个。
 
 `--disable-straggler-on-startup` 在当前无控制端口实现中表示全程关闭，不要同时
 使用。现有 `--straggler-ctrlr-port` 和 `--straggler-minmax-count` 仅为 CLI/API
@@ -272,14 +273,18 @@ export MCORE_STRAGGLER_EXTRA_HOOKS='[
 每行是一条节点定位告警，例如：
 
 ```json
-{"schema_version":1,"job_id":"123","hostname":"train-042","alert_type":"compute_slow_node","region":"mlp_compute","global_rank":337,"local_rank":1,"pp_rank":11,"ep_rank":2,"window_id":19,"iteration_id":1901,"microbatch_id":3,"num_microbatches":8,"vp_stage":0,"call_index":2,"elapsed_ms":12.8,"work_units":4194304,"analysis_mode":"elapsed_ms","cohort_median_ms":10.1,"ratio":1.267,"robust_z":8.4,"bad_windows":3,"history_windows":5,"cohort_received":48,"cohort_expected":48}
+{"schema_version":1,"job_id":"123","hostname":"train-042","alert_type":"compute_slow_node","region":"mlp_compute","global_rank":337,"local_rank":1,"pp_rank":11,"ep_rank":2,"window_id":19,"iteration_id":1901,"microbatch_id":3,"num_microbatches":8,"vp_stage":0,"call_index":2,"elapsed_ms":12.8,"work_units":4194304,"analysis_mode":"elapsed_ms","detection_method":"median_mad","robust_z_applied":true,"comparison_baseline":10.1,"cohort_median_ms":10.1,"ratio":1.267,"robust_z":8.4,"bad_windows":3,"history_windows":5,"cohort_received":48,"cohort_expected":48}
 ```
 
-判断需同时满足相对中位数倍率、MAD robust-z 和连续窗口次数，避免把一次抖动
-直接判为慢节点。`local_expert_compute` 和 D2H/H2D region 在 cohort 内所有
+大于两个样本的 cohort 需同时满足相对中位数倍率、MAD robust-z 和连续窗口
+次数；DP2 则满足 peer ratio 和连续窗口次数，避免把一次抖动直接判为慢节点。
+`local_expert_compute` 和 D2H/H2D region 在 cohort 内所有
 `work_units > 0` 时输出 `analysis_mode=elapsed_ms_per_work_unit`，并附带
 `normalized_ms_per_work_unit` 与 cohort 对应中位数；`ratio`、`robust_z`
-基于该归一化值。D2H region 输出 `d2h_slow_node`，H2D region 输出
+基于该归一化值。当 `expected-per-cohort=2` 时，Analyzer 自动输出
+`detection_method=pairwise_ratio`，`ratio` 使用慢值/快值，且
+`robust_z_applied=false`；更大的 cohort 使用 `median_mad`。D2H region 输出
+`d2h_slow_node`，H2D region 输出
 `h2d_slow_node`，其余输出 `compute_slow_node`。后续可由日志采集系统消费 stdout，再关联 MUSA 频率、温度、
 ECC、PCIe/NUMA 等硬件遥测。
 

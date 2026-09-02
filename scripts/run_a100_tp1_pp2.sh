@@ -16,14 +16,13 @@ command -v "$PYTHON_BIN" >/dev/null 2>&1 || { echo "ERROR: $PYTHON_BIN is not in
 DP_SIZE=${DP_SIZE:-2}
 TP=1
 PP=2
+ROBUST_Z_DEFAULT=5.0
 case "$DP_SIZE" in
     2)
         DEFAULT_CUDA_VISIBLE_DEVICES=0,1,2,3
-        ROBUST_Z_DEFAULT=0.60
         ;;
     4)
         DEFAULT_CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
-        ROBUST_Z_DEFAULT=5.0
         ;;
     *)
         echo "ERROR: DP_SIZE must be 2 (4 GPUs) or 4 (8 GPUs)" >&2
@@ -37,7 +36,7 @@ MASTER_ADDR=${MASTER_ADDR:-127.0.0.1}
 MASTER_PORT=${MASTER_PORT:-6002}
 
 if [[ "$DP_SIZE" == 2 ]]; then
-    echo "[straggler] WARNING: DP2 uses paired comparison with robust-z=${ROBUST_Z_THRESHOLD:-$ROBUST_Z_DEFAULT}; this validates the pipeline but is not robust enough for production diagnosis" >&2
+    echo "[straggler] INFO: DP2 uses automatic pairwise ratio; robust-z is reported but is not a decision gate" >&2
 fi
 
 RUN_ID=${SLURM_JOB_ID:-${JOB_ID:-"local-$(date +%Y%m%d-%H%M%S)-$$"}}

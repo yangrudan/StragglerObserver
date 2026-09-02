@@ -88,6 +88,9 @@ impl Args {
         if self.min_samples > self.expected_per_cohort {
             bail!("--min-samples must not exceed --expected-per-cohort");
         }
+        if self.expected_per_cohort == 2 && self.min_samples != 2 {
+            bail!("--min-samples must be 2 when --expected-per-cohort is 2");
+        }
         if self.required_bad_windows > self.history_windows {
             bail!("--required-bad-windows must not exceed --history-windows");
         }
@@ -109,6 +112,8 @@ struct RegionStats {
     cohorts_analyzed_raw: u64,
     cohorts_analyzed_per_work_unit: u64,
     cohorts_zero_work_units_fallback: u64,
+    cohorts_analyzed_median_mad: u64,
+    cohorts_analyzed_pairwise_ratio: u64,
     decisions_median_nonpositive: u64,
     decisions_ratio_below_threshold: u64,
     decisions_robust_z_below_threshold: u64,
@@ -509,6 +514,33 @@ impl AnalysisMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DetectionMethod {
+    MedianMad,
+    PairwiseRatio,
+}
+
+impl DetectionMethod {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::MedianMad => "median_mad",
+            Self::PairwiseRatio => "pairwise_ratio",
+        }
+    }
+
+    fn robust_z_applied(self) -> bool {
+        self == Self::MedianMad
+    }
+}
+
+fn detection_method(args: &Args, cohort_received: usize) -> DetectionMethod {
+    if args.expected_per_cohort == 2 && cohort_received == 2 {
+        DetectionMethod::PairwiseRatio
+    } else {
+        DetectionMethod::MedianMad
+    }
+}
+
 fn prefers_work_unit_normalization(region: &str) -> bool {
     let region = region.to_ascii_lowercase();
     region == "local_expert_compute" || region.contains("d2h") || region.contains("h2d")
@@ -554,6 +586,7 @@ fn analyze_window(
     let Some((med, mad)) = stats(&values) else {
         return;
     };
+    let detection = detection_method(args, cohort_received);
     let region_stats = observability.entry(key.region.clone()).or_default();
     match mode {
         AnalysisMode::ElapsedMsPerWorkUnit => region_stats.cohorts_analyzed_per_work_unit += 1,
@@ -566,17 +599,28 @@ fn analyze_window(
             }
         }
     }
-    if med <= 0.0 {
+    let comparison_baseline = match detection {
+        DetectionMethod::MedianMad => {
+            region_stats.cohorts_analyzed_median_mad += 1;
+            med
+        }
+        DetectionMethod::PairwiseRatio => {
+            region_stats.cohorts_analyzed_pairwise_ratio += 1;
+            values.iter().copied().min_by(f64::total_cmp).unwrap_or(0.0)
+        }
+    };
+    if comparison_baseline <= 0.0 {
         region_stats.decisions_median_nonpositive += records.len() as u64;
         return;
     }
     let epsilon = (med.abs() * 1e-9).max(f64::EPSILON);
     for record in records {
         let value = mode.value(&record);
-        let ratio = value / med;
+        let ratio = value / comparison_baseline;
         let robust_z = (value - med) / (1.4826 * mad + epsilon);
         let ratio_bad = ratio >= args.ratio_threshold;
-        let z_bad = robust_z >= args.robust_z_threshold;
+        let robust_z_applied = detection.robust_z_applied();
+        let z_bad = !robust_z_applied || robust_z >= args.robust_z_threshold;
         let bad = ratio_bad && z_bad;
         let region_stats = observability.entry(record.region.clone()).or_default();
         if !ratio_bad {
@@ -613,6 +657,9 @@ fn analyze_window(
                 elapsed_ms: record.elapsed_ms,
                 work_units: record.work_units,
                 analysis_mode: mode.as_str().to_string(),
+                detection_method: detection.as_str().to_string(),
+                robust_z_applied,
+                comparison_baseline,
                 normalized_ms_per_work_unit: (mode == AnalysisMode::ElapsedMsPerWorkUnit)
                     .then_some(value),
                 cohort_median_normalized_ms_per_work_unit: (mode
@@ -892,6 +939,48 @@ mod tests {
     }
 
     #[test]
+    fn expected_two_uses_pairwise_ratio_without_robust_z_gate() {
+        let mut args = args();
+        args.expected_per_cohort = 2;
+        args.min_samples = 2;
+        let records = expert_records(&[(10.0, 1_000), (15.0, 1_000)]);
+        let key = CohortKey::from(records.values().next().unwrap());
+        let now = Instant::now();
+        let mut histories = HashMap::new();
+        let mut observability = BTreeMap::new();
+        let mut resources = ResourceCounters::default();
+        analyze_window(
+            &key,
+            WindowState {
+                first_seen: now,
+                records,
+            },
+            &args,
+            &mut histories,
+            &mut observability,
+            &mut resources,
+            now,
+        );
+
+        let stats = &observability["local_expert_compute"];
+        assert_eq!(stats.cohorts_analyzed_pairwise_ratio, 1);
+        assert_eq!(stats.cohorts_analyzed_median_mad, 0);
+        assert_eq!(stats.decisions_ratio_below_threshold, 1);
+        assert_eq!(stats.decisions_robust_z_below_threshold, 0);
+        assert_eq!(stats.alerts_emitted, 1);
+    }
+
+    #[test]
+    fn pairwise_is_only_selected_for_an_expected_two_rank_cohort() {
+        let mut args = args();
+        args.expected_per_cohort = 2;
+        assert_eq!(detection_method(&args, 2), DetectionMethod::PairwiseRatio);
+        args.expected_per_cohort = 30;
+        assert_eq!(detection_method(&args, 2), DetectionMethod::MedianMad);
+        assert_eq!(detection_method(&args, 30), DetectionMethod::MedianMad);
+    }
+
+    #[test]
     fn zero_work_units_falls_back_to_raw_elapsed_time() {
         let records = expert_records(&[(10.0, 0), (10.0, 1_000)]);
         assert_eq!(
@@ -1052,8 +1141,13 @@ mod tests {
     fn parses_linux_rss_and_rejects_zero_limits() {
         assert_eq!(parse_rss_kib("Name:\ta\nVmRSS:\t 9876 kB\n"), Some(9876));
         assert_eq!(parse_rss_kib("Name:\ta\n"), None);
-        let mut args = args();
-        args.max_pending_cohorts = 0;
-        assert!(args.validate().is_err());
+        let mut invalid_args = args();
+        invalid_args.max_pending_cohorts = 0;
+        assert!(invalid_args.validate().is_err());
+
+        let mut pairwise_args = args();
+        pairwise_args.expected_per_cohort = 2;
+        pairwise_args.min_samples = 1;
+        assert!(pairwise_args.validate().is_err());
     }
 }

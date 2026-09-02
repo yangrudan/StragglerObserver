@@ -314,8 +314,9 @@ Node Agent 将多条 MetricRecord 封装为：
 ### 9.3 NodeAlert
 
 Analyzer 将告警输出为一行 JSON，包含原始 rank 信息、原始耗时、work_units、
-`analysis_mode`、cohort 中位数、ratio、robust-z、连续坏次数和 cohort 覆盖率。
-单位工作量模式还会输出 `normalized_ms_per_work_unit` 与
+`analysis_mode`、`detection_method`、`comparison_baseline`、ratio、robust-z、
+连续坏次数和 cohort 覆盖率。`robust_z_applied` 表示 robust-z 是否参与本次
+判定；单位工作量模式还会输出 `normalized_ms_per_work_unit` 与
 `cohort_median_normalized_ms_per_work_unit`。stdout 应由日志采集系统接管。
 
 ## 10. Node Agent 设计
@@ -418,36 +419,49 @@ local_expert_compute 或 region 名包含 d2h/h2d
 cohort 中混合不同量纲；该情况累计到
 `cohorts_zero_work_units_fallback`。
 
-对一个 cohort 的 `analysis_value` 计算：
+对一个 cohort 始终计算 `analysis_value` 的 median、MAD 和 robust-z，随后根据
+配置的期望 cohort 大小自动选择判定方法：
+
+```text
+expected_per_cohort == 2 且收到 2 条记录：
+    detection_method   = pairwise_ratio
+    comparison_baseline = min(analysis_value)
+    ratio               = analysis_value / comparison_baseline
+    bad                 = ratio >= ratio_threshold
+    robust_z_applied    = false
+
+其他 cohort：
+    detection_method   = median_mad
+    comparison_baseline = median(analysis_value)
+    ratio               = analysis_value / comparison_baseline
+    bad                 = ratio >= ratio_threshold
+                          AND robust_z >= robust_z_threshold
+    robust_z_applied    = true
+```
+
+其中 robust-z 始终按以下公式计算并输出，便于诊断：
 
 ```text
 median   = median(analysis_value)
 MAD      = median(abs(analysis_value - median))
-ratio    = analysis_value / median
 robust_z = (analysis_value - median) / (1.4826 * MAD + epsilon)
+epsilon  = max(abs(median) * 1e-9, f64::EPSILON)
 ```
 
-其中：
+两样本场景中 MAD robust-z 的慢样本上限约为 `0.6745`，因此不能作为有效门槛；
+pairwise 分支直接比较慢值/快值，并继续依靠 `required_bad_windows` 提供时间确认。
+只有明确配置 `expected_per_cohort=2` 才会启用该分支；大 cohort 因丢包只收到
+两个样本时不会误切换为 DP2 策略。
 
-```text
-epsilon = max(abs(median) * 1e-9, f64::EPSILON)
-```
-
-单窗口坏样本条件为：
-
-```text
-ratio >= ratio_threshold
-AND
-robust_z >= robust_z_threshold
-```
-
-分析值中位数小于等于 0 时不分析该 cohort。告警里的 `cohort_median_ms`
-始终是原始 `elapsed_ms` 中位数；单位工作量模式额外输出
+`comparison_baseline` 小于等于 0 时不分析该 cohort。告警里的
+`cohort_median_ms` 始终是原始 `elapsed_ms` 中位数；单位工作量模式额外输出
 `normalized_ms_per_work_unit` 和
-`cohort_median_normalized_ms_per_work_unit`，且 `ratio`、`robust_z`
-基于这两个归一化值。Analyzer stats 使用
-`cohorts_analyzed_raw`、`cohorts_analyzed_per_work_unit` 和
-`cohorts_zero_work_units_fallback` 说明实际采用的分析路径。
+`cohort_median_normalized_ms_per_work_unit`。`ratio` 使用告警中的
+`comparison_baseline`，是否应用 robust-z 由 `robust_z_applied` 明确表示。
+Analyzer stats 使用 `cohorts_analyzed_raw`、
+`cohorts_analyzed_per_work_unit`、`cohorts_zero_work_units_fallback`、
+`cohorts_analyzed_median_mad` 和 `cohorts_analyzed_pairwise_ratio` 说明实际
+采用的归一化与检测路径。
 
 ### 11.5 连续坏观测
 
@@ -599,7 +613,7 @@ python -m megatron_straggler_patch.launcher \
 | `--min-samples` | 8 | 超时后允许分析的最少样本 |
 | `--window-timeout-ms` | 5000 | cohort 等待时间 |
 | `--ratio-threshold` | 1.10 | 相对中位数阈值 |
-| `--robust-z-threshold` | 5.0 | MAD robust-z 阈值 |
+| `--robust-z-threshold` | 5.0 | Median+MAD 模式的 robust-z 阈值；DP2 pairwise 不应用 |
 | `--history-windows` | 5 | 每 rank/region 历史容量 |
 | `--required-bad-windows` | 3 | 连续坏观测阈值 |
 | `--max-pending-cohorts` | 50000 | 未完成 cohort 硬上限 |
@@ -612,10 +626,17 @@ python -m megatron_straggler_patch.launcher \
 | `--state-gc-interval-ms` | 1000 | 状态 GC 周期 |
 
 应保证 `required_bad_windows <= history_windows`，否则告警条件永远无法满足。
+当 `expected-per-cohort=2` 时，`min-samples` 必须为 2，防止单条残缺
+cohort 被分析并重置 rank 的连续坏历史。
 
 ### 15.4 生产阈值与自动校准
 
-生产环境不应要求使用者在作业启动前人工找到一组通用的 `ratio_threshold`、`robust_z_threshold` 和 `required_bad_windows`。这些低层统计参数会随 cohort 大小、模型结构、micro-batch 数、采样区域、调用点轮转周期和硬件代际变化。四卡验收中有效的参数不能直接用于数千卡训练；反过来，为大 cohort 设置的严格 robust-z 阈值也可能让小 cohort 完全失去灵敏度。
+生产环境不应要求使用者在作业启动前人工找到一组通用的 `ratio_threshold`、
+`robust_z_threshold` 和 `required_bad_windows`。这些低层统计参数会随 cohort
+大小、模型结构、micro-batch 数、采样区域、调用点轮转周期和硬件代际变化。
+期望大小为 2 的 cohort 已自动使用 pairwise ratio，不应用 robust-z；更大的 cohort
+使用 Median+MAD。两样本方法的统计证据仍弱于 DP30 等大 cohort，必须依靠连续
+窗口、注入演练和误报预算验证，不能把小规模验收参数直接外推到数千卡训练。
 
 当前实现仍使用固定阈值和严格连续坏观测，因此必须注意以下耦合：
 
@@ -686,8 +707,9 @@ export MCORE_STRAGGLER_EXTRA_HOOKS='[
 - Agent 进程存活和 UDP 出站错误；
 - Analyzer 窗口数量、历史键数量和进程 RSS；
 - state 中四类状态的当前量/上限，以及 resource_counters 是否增长；
-- 每 region 的 `cohorts_analyzed_raw`、`cohorts_analyzed_per_work_unit` 和
-  `cohorts_zero_work_units_fallback`；
+- 每 region 的 `cohorts_analyzed_raw`、`cohorts_analyzed_per_work_unit`、
+  `cohorts_zero_work_units_fallback`、`cohorts_analyzed_median_mad` 和
+  `cohorts_analyzed_pairwise_ratio`；
 
 Analyzer 每次输出 straggler_analyzer_stats 时会 best-effort 读取 Linux /proc/self/status 的 VmRSS，以 KiB 写入 state.rss_kib。也可用 ps -o pid,rss,%mem,cmd -C straggler-analyzer 独立核对。建议状态使用率达到 80% 或任一容量淘汰计数增长时告警。
 - 告警关联的 MUSA/GPU 频率、温度、功耗、ECC、PCIe 与 NUMA 数据。
