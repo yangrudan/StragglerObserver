@@ -106,6 +106,9 @@ struct RegionStats {
     cohorts_complete: u64,
     cohorts_partial: u64,
     cohorts_insufficient: u64,
+    cohorts_analyzed_raw: u64,
+    cohorts_analyzed_per_work_unit: u64,
+    cohorts_zero_work_units_fallback: u64,
     decisions_median_nonpositive: u64,
     decisions_ratio_below_threshold: u64,
     decisions_robust_z_below_threshold: u64,
@@ -218,7 +221,6 @@ struct CohortKey {
     ep_rank: i32,
     region: String,
     model_layout_signature: String,
-    work_units: u64,
     iteration_id: i64,
     microbatch_id: i32,
     num_microbatches: i32,
@@ -235,7 +237,6 @@ impl From<&MetricRecord> for CohortKey {
             ep_rank: value.ep_rank,
             region: value.region.clone(),
             model_layout_signature: value.model_layout_signature.clone(),
-            work_units: value.work_units,
             iteration_id: value.iteration_id,
             microbatch_id: value.microbatch_id,
             num_microbatches: value.num_microbatches,
@@ -475,15 +476,51 @@ fn median(values: &mut [f64]) -> f64 {
     }
 }
 
-fn stats(records: &[MetricRecord]) -> Option<(f64, f64)> {
-    if records.is_empty() {
+fn stats(values: &[f64]) -> Option<(f64, f64)> {
+    if values.is_empty() {
         return None;
     }
-    let mut values: Vec<f64> = records.iter().map(|r| r.elapsed_ms).collect();
+    let mut values = values.to_vec();
     let med = median(&mut values);
     let mut deviations: Vec<f64> = values.iter().map(|v| (v - med).abs()).collect();
     let mad = median(&mut deviations);
     Some((med, mad))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AnalysisMode {
+    ElapsedMs,
+    ElapsedMsPerWorkUnit,
+}
+
+impl AnalysisMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::ElapsedMs => "elapsed_ms",
+            Self::ElapsedMsPerWorkUnit => "elapsed_ms_per_work_unit",
+        }
+    }
+
+    fn value(self, record: &MetricRecord) -> f64 {
+        match self {
+            Self::ElapsedMs => record.elapsed_ms,
+            Self::ElapsedMsPerWorkUnit => record.elapsed_ms / record.work_units as f64,
+        }
+    }
+}
+
+fn prefers_work_unit_normalization(region: &str) -> bool {
+    let region = region.to_ascii_lowercase();
+    region == "local_expert_compute" || region.contains("d2h") || region.contains("h2d")
+}
+
+fn analysis_mode(region: &str, records: &[MetricRecord]) -> AnalysisMode {
+    if prefers_work_unit_normalization(region) && records.iter().all(|record| record.work_units > 0)
+    {
+        AnalysisMode::ElapsedMsPerWorkUnit
+    } else {
+        AnalysisMode::ElapsedMs
+    }
 }
 
 fn alert_type(region: &str) -> String {
@@ -508,20 +545,36 @@ fn analyze_window(
 ) {
     let records: Vec<MetricRecord> = state.records.into_values().collect();
     let cohort_received = records.len();
-    let Some((med, mad)) = stats(&records) else {
+    let raw_values: Vec<f64> = records.iter().map(|record| record.elapsed_ms).collect();
+    let Some((raw_med, _)) = stats(&raw_values) else {
         return;
     };
+    let mode = analysis_mode(&key.region, &records);
+    let values: Vec<f64> = records.iter().map(|record| mode.value(record)).collect();
+    let Some((med, mad)) = stats(&values) else {
+        return;
+    };
+    let region_stats = observability.entry(key.region.clone()).or_default();
+    match mode {
+        AnalysisMode::ElapsedMsPerWorkUnit => region_stats.cohorts_analyzed_per_work_unit += 1,
+        AnalysisMode::ElapsedMs => {
+            region_stats.cohorts_analyzed_raw += 1;
+            if prefers_work_unit_normalization(&key.region)
+                && records.iter().any(|record| record.work_units == 0)
+            {
+                region_stats.cohorts_zero_work_units_fallback += 1;
+            }
+        }
+    }
     if med <= 0.0 {
-        observability
-            .entry(key.region.clone())
-            .or_default()
-            .decisions_median_nonpositive += records.len() as u64;
+        region_stats.decisions_median_nonpositive += records.len() as u64;
         return;
     }
-    let epsilon = (med.abs() * 1e-9).max(1e-9);
+    let epsilon = (med.abs() * 1e-9).max(f64::EPSILON);
     for record in records {
-        let ratio = record.elapsed_ms / med;
-        let robust_z = (record.elapsed_ms - med) / (1.4826 * mad + epsilon);
+        let value = mode.value(&record);
+        let ratio = value / med;
+        let robust_z = (value - med) / (1.4826 * mad + epsilon);
         let ratio_bad = ratio >= args.ratio_threshold;
         let z_bad = robust_z >= args.robust_z_threshold;
         let bad = ratio_bad && z_bad;
@@ -558,7 +611,14 @@ fn analyze_window(
                 ep_rank: record.ep_rank,
                 window_id: key.window_id,
                 elapsed_ms: record.elapsed_ms,
-                cohort_median_ms: med,
+                work_units: record.work_units,
+                analysis_mode: mode.as_str().to_string(),
+                normalized_ms_per_work_unit: (mode == AnalysisMode::ElapsedMsPerWorkUnit)
+                    .then_some(value),
+                cohort_median_normalized_ms_per_work_unit: (mode
+                    == AnalysisMode::ElapsedMsPerWorkUnit)
+                    .then_some(med),
+                cohort_median_ms: raw_med,
                 ratio,
                 robust_z,
                 bad_windows,
@@ -715,6 +775,21 @@ mod tests {
         }
     }
 
+    fn expert_records(samples: &[(f64, u64)]) -> HashMap<i64, MetricRecord> {
+        samples
+            .iter()
+            .enumerate()
+            .map(|(rank, (elapsed_ms, work_units))| {
+                let mut record = metric(*elapsed_ms);
+                record.global_rank = rank as i64;
+                record.local_rank = rank as i32;
+                record.region = "local_expert_compute".into();
+                record.work_units = *work_units;
+                (record.global_rank, record)
+            })
+            .collect()
+    }
+
     fn args() -> Args {
         Args {
             bind: "127.0.0.1:0".parse().unwrap(),
@@ -739,12 +814,12 @@ mod tests {
 
     #[test]
     fn robust_stats_reject_single_slow_value() {
-        let values = vec![metric(10.0), metric(10.1), metric(9.9), metric(20.0)];
+        let values = [10.0, 10.1, 9.9, 20.0];
         let (med, mad) = stats(&values).unwrap();
         assert!((med - 10.05).abs() < 1e-9);
         assert!(mad > 0.0);
-        let ratio = values[3].elapsed_ms / med;
-        let z = (values[3].elapsed_ms - med) / (1.4826 * mad);
+        let ratio = values[3] / med;
+        let z = (values[3] - med) / (1.4826 * mad);
         assert!(ratio > 1.1);
         assert!(z > 5.0);
     }
@@ -754,6 +829,78 @@ mod tests {
         assert_eq!(alert_type("optimizer_d2h"), "d2h_slow_node");
         assert_eq!(alert_type("optimizer_h2d"), "h2d_slow_node");
         assert_eq!(alert_type("mlp_compute"), "compute_slow_node");
+    }
+
+    #[test]
+    fn variable_work_units_share_cohort_and_avoid_raw_time_false_positive() {
+        let mut args = args();
+        args.robust_z_threshold = 0.5;
+        let records = expert_records(&[(10.0, 1_000), (20.0, 2_000), (30.0, 3_000), (40.0, 4_000)]);
+        let mut keys = records.values().map(CohortKey::from);
+        let key = keys.next().unwrap();
+        assert!(keys.all(|candidate| candidate == key));
+
+        let now = Instant::now();
+        let mut histories = HashMap::new();
+        let mut observability = BTreeMap::new();
+        let mut resources = ResourceCounters::default();
+        analyze_window(
+            &key,
+            WindowState {
+                first_seen: now,
+                records,
+            },
+            &args,
+            &mut histories,
+            &mut observability,
+            &mut resources,
+            now,
+        );
+
+        let stats = &observability["local_expert_compute"];
+        assert_eq!(stats.cohorts_analyzed_per_work_unit, 1);
+        assert_eq!(stats.cohorts_analyzed_raw, 0);
+        assert_eq!(stats.decisions_ratio_below_threshold, 4);
+        assert_eq!(stats.alerts_emitted, 0);
+    }
+
+    #[test]
+    fn normalized_cost_detects_slow_expert_with_more_work() {
+        let args = args();
+        let records = expert_records(&[(10.0, 1_000), (20.0, 2_000), (30.0, 3_000), (80.0, 4_000)]);
+        let key = CohortKey::from(records.values().next().unwrap());
+        let now = Instant::now();
+        let mut histories = HashMap::new();
+        let mut observability = BTreeMap::new();
+        let mut resources = ResourceCounters::default();
+        analyze_window(
+            &key,
+            WindowState {
+                first_seen: now,
+                records,
+            },
+            &args,
+            &mut histories,
+            &mut observability,
+            &mut resources,
+            now,
+        );
+
+        let stats = &observability["local_expert_compute"];
+        assert_eq!(stats.cohorts_analyzed_per_work_unit, 1);
+        assert_eq!(stats.alerts_emitted, 1);
+    }
+
+    #[test]
+    fn zero_work_units_falls_back_to_raw_elapsed_time() {
+        let records = expert_records(&[(10.0, 0), (10.0, 1_000)]);
+        assert_eq!(
+            analysis_mode(
+                "local_expert_compute",
+                &records.into_values().collect::<Vec<_>>()
+            ),
+            AnalysisMode::ElapsedMs
+        );
     }
 
     #[test]

@@ -72,6 +72,14 @@ pub struct NodeAlert {
     pub ep_rank: i32,
     pub window_id: u64,
     pub elapsed_ms: f64,
+    #[serde(default)]
+    pub work_units: u64,
+    #[serde(default = "default_analysis_mode")]
+    pub analysis_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normalized_ms_per_work_unit: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cohort_median_normalized_ms_per_work_unit: Option<f64>,
     pub cohort_median_ms: f64,
     pub ratio: f64,
     pub robust_z: f64,
@@ -84,6 +92,10 @@ pub struct NodeAlert {
     pub num_microbatches: i32,
     pub vp_stage: i32,
     pub call_index: i32,
+}
+
+fn default_analysis_mode() -> String {
+    "elapsed_ms".to_string()
 }
 
 #[cfg(test)]
