@@ -8,9 +8,14 @@ world collective、world barrier、设备同步或 rank 0 汇总，也不依赖 
 
 - `MLP.forward`：`mlp_compute`
 - `TEGroupedMLP.forward`：`local_expert_compute`
+- `get_batch_on_this_tp_rank()` 内的 `Tensor.cuda()/musa()`：`batch_h2d`
+- DeepEP `.item()`：`deepep_metadata_d2h`
+- Expert token-count `.tolist()`：`expert_metadata_d2h`
 - `ChunkOffloadHandler.offload`：`activation_d2h`
+- `ChunkOffloadHandler.reload`：`activation_h2d`
 - `HybridDeviceOptimizer._set_sub_optimizer_grads`：`optimizer_d2h`
 - X1W CPU optimizer 参数回拷 hook：`optimizer_h2d`
+- Megatron/X1W async-checkpoint preload：`checkpoint_d2h`
 
 原有包围整段 `model(...)` 的 `with stimer` 默认是空操作，因为该区间包含
 PP/EP 通信。只有显式设置 `MCORE_STRAGGLER_COMPAT_CONTEXT_REGION` 才会恢复
@@ -195,8 +200,9 @@ X1W 的 `musa_patch` 必须先于 Megatron/Transformer Engine 相关模块加载
 ```text
 import musa_patch
 → 安装通用 StragglerDetector 和 compute hooks
+→ 安装 batch H2D 与 MoE metadata D2H 作用域 hook
 → 向 megatron.training.training 与 musa_patch.training 注入同一个 stimer
-→ 安装 X1W async-checkpoint D2H hook
+→ 安装当前 Megatron 和旧 X1W async-checkpoint D2H hook
 → 安装 X1W CPU optimizer H2D hook
 → 执行原训练入口
 ```
@@ -231,11 +237,27 @@ python -m megatron_straggler_patch.x1w_launcher \
   <其余原训练参数>
 ```
 
-该适配层新增 `checkpoint_d2h` region，目标是
-`FileSystemWriterAsync_patch.preload_tensors()`。它保留原 `staticmethod` 描述符，
+通用 hook 还会安装作用域传输探针。它不全局统计任意 `.cuda()`、`.item()` 或
+`.tolist()`；只有调用位于指定 Megatron 方法内时才尝试 claim：
+
+- `get_batch_on_this_tp_rank()` 内的 CPU tensor `.cuda()/musa()` 记为 `batch_h2d`；
+- `_DeepepManager.get_permuted_hidden_states_by_experts()` 内的 `.item()` 记为
+  `deepep_metadata_d2h`；
+- `TEGroupedMLP.forward()` 或 `SequentialMLP.forward()` 内的 `.tolist()` 记为
+  `expert_metadata_d2h`。
+
+Event 直接包围实际 Tensor 原语，所以 `batch_h2d` 不包含 dataset `next()` 或函数后续
+的 TP broadcast。`work_units` 是被采样源 tensor 的字节数；同一 region 每个窗口仍只
+记录一对 Event，并通过 micro-batch/site 轮转覆盖重复调用。作用域外的 Tensor 方法只
+执行一次 `ContextVar` 空值判断，不创建 Event、不计算字节数，也不改变返回值。
+
+`checkpoint_d2h` 同时尝试当前 Megatron 的
+`megatron.core.dist_checkpointing.strategies.filesystem_async.FileSystemWriterAsync`
+和旧 X1W 的 `FileSystemWriterAsync_patch`。wrapper 保留原 `staticmethod` 描述符，
 统计本 rank 本次 checkpoint staging 的总 tensor 字节数，并包围平台现有的
-`tensor.to("cpu", non_blocking=False)`。这个 region 不属于 micro-batch，执行元数据
-字段为 `-1/0`；Event 在下一个 log window 才 query。
+`tensor.to("cpu", ...)`。这个 region 不属于 micro-batch，执行元数据字段为 `-1/0`；
+Event 在下一个 log window 才 query。启用 `ENABLE_ASYNC_CKPT=1` 后改走的 DLrover
+flash-checkpoint 不使用这两个类，仍需单独适配其 staging 入口。
 
 `optimizer_h2d` 不包围整个 optimizer step。适配层在
 `HybridDeviceOptimizer._register_param_copy_back_gpu_hook()` 注册的平台原生
@@ -350,8 +372,9 @@ HTTP 发送运行在独立 worker 中，Analyzer 检测主循环只做非阻塞 
 - 每个 region 每个 log window 最多采一次；提高
   `MCORE_STRAGGLER_SAMPLE_EVERY_WINDOWS` 可进一步降采样，轮转使用实际采样序号，
   不会因为降采样步长和 micro-batch 数有公约数而永久漏掉某些 micro-batch。
-- 非目标调用仍会经过 Python wrapper 和一次采样资格判断，但只有目标调用才计算
-  `work_units`、创建 Event。后台线程只在窗口推进时被唤醒，不做 1ms 轮询。
+- 非目标调用仍会经过 Python wrapper 和一次采样资格判断；Tensor 传输原语在作用域外
+  只读取一次 `ContextVar`。只有目标调用 claim 成功后才计算 `work_units`、创建 Event。
+  后台线程只在窗口推进时被唤醒，不做 1ms 轮询。
 - 迭代门控只在配置理论值后启用；只有 global rank 0 对 `train_step()` 调用两次
   `time.perf_counter_ns()` 并发送一条非阻塞 UDS 记录，不调用 `cuda.synchronize()`。
   该时间包含 forward/backward/optimizer，但不包含 `train_step()` 外的 checkpoint、
@@ -377,6 +400,8 @@ Rust 单测和本机端到端传输；上线前仍需在 1 节点和小规模多
 
 1. `torch.musa.Event(enable_timing=True)`、`record/query/elapsed_time` API 与语义兼容。
 2. `Event.query()` 不触发设备/stream 同步，且可由窗口触发的后台 Python 线程安全调用。
-3. D2H hook 执行时当前 stream 确实是对应 D2H stream。
-4. 注入单卡降频或可控计算延迟后，hostname 定位正确，正常卡不误报。
-5. 对比关闭/开启 patch 的 tokens/s、step p50/p99 与 CPU 利用率，再决定生产采样率。
+3. `batch_h2d`、`deepep_metadata_d2h` 和 `expert_metadata_d2h` 的 rank stats 中
+   `hook_calls/events_started/samples_exported` 持续增长。
+4. D2H/H2D hook 执行时 Event 位于实际传输使用的 stream。
+5. 注入单卡降频或可控计算/传输延迟后，hostname 定位正确，正常卡不误报。
+6. 对比关闭/开启 patch 的 tokens/s、step p50/p99 与 CPU 利用率，再决定生产采样率。

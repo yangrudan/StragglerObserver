@@ -162,7 +162,11 @@ call_index       = 0
 | --- | --- | ---: | --- | --- |
 | `MLP.forward` | `mlp_compute` | 输入 tensor numel | 是 | 普通 MLP 计算 |
 | `TEGroupedMLP.forward` | `local_expert_compute` | 输入 token tensor numel | 是 | 本地 Expert 计算 |
+| `get_batch_on_this_tp_rank` 内的 `Tensor.cuda/musa` | `batch_h2d` | 单次源 tensor bytes | 否；存在时沿用 | 输入 batch H2D |
+| `_DeepepManager.get_permuted_hidden_states_by_experts` 内的 `Tensor.item` | `deepep_metadata_d2h` | scalar tensor bytes | 是 | DeepEP token-count D2H/同步 |
+| `TEGroupedMLP/SequentialMLP.forward` 内的 `Tensor.tolist` | `expert_metadata_d2h` | token-count tensor bytes | 是 | Expert metadata D2H/同步 |
 | `ChunkOffloadHandler.offload` | `activation_d2h` | 输入 tensor bytes | 是 | 激活 D2H |
+| `ChunkOffloadHandler.reload` | `activation_h2d` | CPU state tensor bytes | 是 | 激活 H2D |
 | `HybridDeviceOptimizer._set_sub_optimizer_grads` | `optimizer_d2h` | 0 | 否 | optimizer 梯度 D2H |
 | X1W checkpoint preload | `checkpoint_d2h` | staging tensor bytes | 否 | checkpoint staging |
 | X1W optimizer copy-back | `optimizer_h2d` | sub-optimizer 参数 bytes | 否 | CPU 参数 H2D |
@@ -243,15 +247,50 @@ wake queue 容量为 1，多次快速推进会合并唤醒，但后台线程读�
 
 线程不会定时轮询，也不会调用 `synchronize()`。
 
-## 8. X1W 数据传输计时
+## 8. 数据传输计时
 
-### 8.1 Checkpoint D2H
+### 8.1 作用域 Tensor 原语
 
-`FileSystemWriterAsync_patch.preload_tensors()` 保持原 `staticmethod` 描述符。wrapper 在执行原实现前统计 bucket 中 tensor 总字节数，并用通用 Event pair 包围原 preload。
+batch 和 MoE metadata 使用两层 wrapper：外层目标方法只在 `ContextVar` 中发布
+`region + 允许的 Tensor operation`，内层 Tensor primitive wrapper 仅在 scope 匹配时
+调用 `claim()`。因此不会把模型初始化、日志 `.item()` 或任意 `.to()` 误归类为传输
+region。作用域外只增加一次 `ContextVar.get()` 和空值分支；claim 失败时不计算 tensor
+字节数，也不创建 Event。
+
+primitive 的 start/stop Event 直接包围 `.cuda/.musa/.item/.tolist`，而不是包围包含
+数据读取、通信或 Expert 计算的整个高层函数。D2H 只接受 accelerator tensor，H2D 只
+接受 CPU tensor，避免把同设备 no-op 计入传输。
+
+### 8.2 Batch H2D
+
+`get_batch_on_this_tp_rank()` 建立 `batch_h2d` scope，并捕获其中的 CPU tensor
+`.cuda(non_blocking=True)` 或 `.musa(non_blocking=True)`。每个 Tensor 调用是一个可轮转
+site，`work_units` 为该源 tensor 的字节数。Event 不包含调用前的 dataset `next()`，也
+不包含返回前发生在采样原语之外的 TP broadcast。
+
+### 8.3 MoE metadata D2H
+
+DeepEP 在 permute 前对 token count 执行 `.sum().item()`，Grouped/Sequential Expert
+会对 `tokens_per_expert` 执行 `.tolist()`。两者搬运字节量很小，但通常伴随 accelerator
+到 host 的同步，慢节点更可能表现为固定延迟而非带宽下降，因此分别使用
+`deepep_metadata_d2h` 和 `expert_metadata_d2h`，避免和大块 activation/checkpoint D2H
+共享历史基线。
+
+### 8.4 Checkpoint D2H
+
+当前 Megatron 的
+`megatron.core.dist_checkpointing.strategies.filesystem_async.FileSystemWriterAsync`
+以及旧 X1W `musa_patch.ckpt_torch_dist.filesystem_async.FileSystemWriterAsync_patch` 的
+`preload_tensors()` 都会尝试安装。wrapper 保持原 `staticmethod` 描述符，在执行原实现
+前统计 bucket 中 tensor 总字节数，并用通用 Event pair 包围原 preload。
 
 生产适配时必须确认传入的 `write_buckets` 是可重复遍历的容器；如果上游未来改为一次性 iterator，应先物化或调整字节统计，避免消费输入。
 
-### 8.2 Optimizer H2D
+若 X1W 设置 `ENABLE_ASYNC_CKPT=1`，`musa_patch.checkpointing` 会将 save/load 改到
+DLrover flash-checkpoint。这条路径不经过上述两个 `FileSystemWriterAsync` 类，当前版本
+不会把它标记成 `checkpoint_d2h`，必须针对实际 DLrover staging 入口增加适配。
+
+### 8.5 Optimizer H2D
 
 系统包装 `_register_param_copy_back_gpu_hook()`，在平台原生 copy-back post-hook 前后注册两个 post-hook：
 
@@ -271,6 +310,11 @@ stop hook
 start hook 先把依赖等待排入 H2D stream，再记录 start Event，因此 elapsed time 不包含上游默认 stream 在 start 前的计算。
 
 每个窗口只允许 `optimizer_h2d` claim 一次，所以当存在多个 CPU sub-optimizer 时，当前版本采样第一个成功命中的 sub-optimizer，而不是整个 optimizer step。
+
+`--use-distributed-optimizer` 只表示按 DP 分片 optimizer state，不会创建
+`HybridDeviceOptimizer`。只有启用 `--optimizer-cpu-offload` 并实际创建 CPU
+sub-optimizer 时，`optimizer_d2h/optimizer_h2d` 才会产生记录；capability 中的
+`installed` 仅表示类方法成功包装，不代表该类在任务中实例化或调用。
 
 ## 9. 指标协议
 
@@ -908,5 +952,6 @@ python python/tools/x1w_musa_probe.py
 9. 支持 graph 内 Event 或更稳定的 CUDA Graph 外采样点；
 10. 在可信边界不足的部署中增加消息认证；
 11. 增加真实 MUSA optimizer H2D 集成测试，而不只使用 fake stream。
+12. 为 `ENABLE_ASYNC_CKPT=1` 的 DLrover flash-checkpoint 增加独立 D2H staging 适配。
 
 任何优化都必须优先保持“训练路径无 collective、无 synchronize、无阻塞回压”这一核心边界。

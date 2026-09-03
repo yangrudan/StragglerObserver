@@ -86,6 +86,23 @@
       "timing_contract": "local_expert_forward"
     },
     {
+      "id": "musa-kimi-deepep-tp1-pp2-ep8-dp32",
+      "accelerator": "musa",
+      "adapter": "x1w_musa",
+      "model": "moe",
+      "tp": 1,
+      "pp": 2,
+      "ep": 8,
+      "dp": 32,
+      "required_regions": [
+        "local_expert_compute",
+        "batch_h2d",
+        "deepep_metadata_d2h",
+        "expert_metadata_d2h"
+      ],
+      "timing_contract": "scoped_tensor_transfer_primitives"
+    },
+    {
       "id": "musa-x1w-offload-tp1-pp1-dp4",
       "accelerator": "musa",
       "adapter": "x1w_musa",

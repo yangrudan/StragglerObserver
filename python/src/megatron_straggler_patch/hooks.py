@@ -253,7 +253,9 @@ def install_default_hooks() -> dict[str, str]:
             # hook must not disable training or other hooks.
             results[spec.path] = f"skipped:{type(exc).__name__}"
 
-    from .transfer_hooks import HYBRID_OPTIMIZER_H2D_HOOK, install_optimizer_h2d_hook
+    from .transfer_hooks import HYBRID_OPTIMIZER_H2D_HOOK, install_optimizer_h2d_hook, install_scoped_transfer_hooks
+
+    results.update(install_scoped_transfer_hooks())
 
     try:
         results[HYBRID_OPTIMIZER_H2D_HOOK] = "installed" if install_optimizer_h2d_hook() else "already-installed"

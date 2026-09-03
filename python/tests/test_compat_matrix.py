@@ -4,7 +4,6 @@ import tempfile
 import unittest
 from pathlib import Path
 
-
 TOOL_PATH = Path(__file__).parents[1] / "tools" / "compat_matrix.py"
 SPEC = importlib.util.spec_from_file_location("compat_matrix_tool", TOOL_PATH)
 compat_matrix = importlib.util.module_from_spec(SPEC)
@@ -23,6 +22,18 @@ class TestCompatibilityMatrix(unittest.TestCase):
         for case in cases:
             self.assertEqual(case["dp"] % case["ep"], 0)
             self.assertGreaterEqual(case["dp"] // case["ep"], 4)
+
+    def test_matrix_covers_kimi_deepep_transfer_regions(self):
+        case = compat_matrix.load_cases()["musa-kimi-deepep-tp1-pp2-ep8-dp32"]
+        self.assertEqual(
+            set(case["required_regions"]),
+            {
+                "local_expert_compute",
+                "batch_h2d",
+                "deepep_metadata_d2h",
+                "expert_metadata_d2h",
+            },
+        )
 
     def test_hardware_log_verifier_requires_export_receive_and_complete_cohort(self):
         case = compat_matrix.load_cases()["cuda-dense-tp1-pp1-dp4"]

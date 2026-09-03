@@ -10,16 +10,18 @@ from typing import Any, Iterable
 
 from ..compat import StragglerDetector, get_detector
 from ..patch import install as install_generic
-from ..transfer_hooks import (
-    HYBRID_OPTIMIZER_CLASS as X1W_HYBRID_OPTIMIZER_CLASS,
-    optimizer_bytes as _optimizer_bytes,
-    wrap_optimizer_h2d_registration as _wrap_optimizer_h2d_registration,
-)
+from ..transfer_hooks import HYBRID_OPTIMIZER_CLASS as X1W_HYBRID_OPTIMIZER_CLASS
+from ..transfer_hooks import optimizer_bytes as _optimizer_bytes
+from ..transfer_hooks import wrap_optimizer_h2d_registration as _wrap_optimizer_h2d_registration
 
 _lock = threading.Lock()
 _installed = False
 
-X1W_CHECKPOINT_CLASS = "musa_patch.ckpt_torch_dist.filesystem_async:FileSystemWriterAsync_patch"
+MEGATRON_CHECKPOINT_CLASS = "megatron.core.dist_checkpointing.strategies.filesystem_async:FileSystemWriterAsync"
+LEGACY_X1W_CHECKPOINT_CLASS = "musa_patch.ckpt_torch_dist.filesystem_async:FileSystemWriterAsync_patch"
+X1W_CHECKPOINT_CLASSES = (MEGATRON_CHECKPOINT_CLASS, LEGACY_X1W_CHECKPOINT_CLASS)
+# Kept for import compatibility with earlier integrations.
+X1W_CHECKPOINT_CLASS = LEGACY_X1W_CHECKPOINT_CLASS
 
 
 def _checkpoint_bytes(write_buckets: Iterable[Any]) -> int:
@@ -73,9 +75,9 @@ def _resolve_class(path: str) -> type[Any]:
     return owner
 
 
-def install_checkpoint_d2h_hook() -> bool:
+def install_checkpoint_d2h_hook(path: str = X1W_CHECKPOINT_CLASS) -> bool:
     """Install the platform-specific async-checkpoint D2H hook."""
-    return _wrap_checkpoint_preload(_resolve_class(X1W_CHECKPOINT_CLASS))
+    return _wrap_checkpoint_preload(_resolve_class(path))
 
 
 def install_optimizer_h2d_hook() -> bool:
@@ -111,11 +113,13 @@ def install() -> dict[str, str]:
         results = install_generic()
         detector = get_detector()
         results.update(_repair_stimer_globals(detector))
-        try:
-            results[X1W_CHECKPOINT_CLASS + ".preload_tensors"] = (
-                "installed" if install_checkpoint_d2h_hook() else "already-installed"
-            )
-        except Exception as exc:
-            results[X1W_CHECKPOINT_CLASS + ".preload_tensors"] = f"skipped:{type(exc).__name__}"
+        for checkpoint_class in X1W_CHECKPOINT_CLASSES:
+            capability = checkpoint_class + ".preload_tensors"
+            try:
+                results[capability] = (
+                    "installed" if install_checkpoint_d2h_hook(checkpoint_class) else "already-installed"
+                )
+            except Exception as exc:
+                results[capability] = f"skipped:{type(exc).__name__}"
         _installed = True
         return results

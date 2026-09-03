@@ -27,3 +27,8 @@ python3 python/tools/compat_matrix.py verify-logs \
 Run the same case against every supported Megatron checkout. Store the JSON result with the
 revision in CI artifacts. CUDA and MUSA results are separate; a CUDA pass cannot satisfy a MUSA
 case. Dense, MoE, transfer, TP, PP, and EP cases likewise cannot substitute for one another.
+
+For the current Kimi-K2 DeepEP production path use
+`musa-kimi-deepep-tp1-pp2-ep8-dp32`. It requires real exported and analyzed samples for
+`batch_h2d`, `deepep_metadata_d2h`, `expert_metadata_d2h`, and
+`local_expert_compute`; a capability status of `installed` alone is not sufficient.

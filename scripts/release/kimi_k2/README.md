@@ -15,6 +15,20 @@ shim so that the unchanged training script is launched through
 The shim also appends `--log-straggler` when the original command does not
 contain it. Set `MCORE_STRAGGLER_AUTO_ENABLE=0` to suppress this behavior.
 
+For current Kimi-K2/DeepEP jobs the patch samples these production transfer
+paths in addition to compute regions:
+
+- `batch_h2d`: CPU batch tensor `.cuda()`/`.musa()` calls inside
+  `get_batch_on_this_tp_rank()`;
+- `deepep_metadata_d2h`: DeepEP token-count `.item()`;
+- `expert_metadata_d2h`: Grouped/Sequential Expert token-count `.tolist()`;
+- `checkpoint_d2h`: current Megatron and legacy X1W filesystem-async preload;
+- `optimizer_d2h`/`optimizer_h2d`: only when optimizer CPU offload is enabled.
+
+The transfer probes wrap the actual Tensor primitive only inside the named
+method scope. They do not globally classify arbitrary Tensor copies, and they
+do not insert device synchronization.
+
 The release may be placed on a `noexec` shared mount. Each node automatically
 copies the analyzer, node agent, and `torchrun` shim to
 `/tmp/straggler-observer-$JOB_ID/bin`, applies executable permissions, and

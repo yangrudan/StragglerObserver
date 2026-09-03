@@ -5,6 +5,9 @@ import unittest
 from unittest.mock import patch
 
 from megatron_straggler_patch.platforms.x1w_musa import (
+    LEGACY_X1W_CHECKPOINT_CLASS,
+    MEGATRON_CHECKPOINT_CLASS,
+    X1W_CHECKPOINT_CLASSES,
     _checkpoint_bytes,
     _optimizer_bytes,
     _wrap_checkpoint_preload,
@@ -74,6 +77,16 @@ class FakeDetector:
 
 
 class TestX1WMusaAdapter(unittest.TestCase):
+    def test_checkpoint_targets_cover_current_megatron_and_legacy_x1w(self):
+        self.assertEqual(
+            X1W_CHECKPOINT_CLASSES,
+            (MEGATRON_CHECKPOINT_CLASS, LEGACY_X1W_CHECKPOINT_CLASS),
+        )
+        self.assertIn(
+            "megatron.core.dist_checkpointing.strategies.filesystem_async",
+            MEGATRON_CHECKPOINT_CLASS,
+        )
+
     def test_checkpoint_bytes_ignores_malformed_entries(self):
         buckets = [
             ("file", "key", ([], [(None, FakeTensor(8, 4)), (None, FakeTensor(3, 2))])),
