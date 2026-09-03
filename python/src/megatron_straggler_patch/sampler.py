@@ -12,7 +12,8 @@ from typing import Any, Iterator
 
 from .device import EventProvider
 from .execution import current_execution
-from .protocol import MetricRecord, Topology
+from .iteration import IterationTimingConfig
+from .protocol import ITERATION_WALL_TIME_REGION, MetricRecord, Topology
 from .sink import MetricSink
 
 
@@ -61,6 +62,7 @@ class AsyncEventSampler:
         queue_capacity: int = 32,
         sample_every_windows: int = 1,
         event_timeout_s: float = 30.0,
+        iteration_timing: IterationTimingConfig | None = None,
     ):
         self.provider = provider
         self.sink = sink
@@ -68,6 +70,7 @@ class AsyncEventSampler:
         self.queue_capacity = max(1, queue_capacity)
         self.sample_every_windows = max(1, sample_every_windows)
         self.event_timeout_s = max(0.1, event_timeout_s)
+        self.iteration_timing = iteration_timing
         self.enabled = True
         self.window_id = 0
         self.dropped_queue_full = 0
@@ -246,6 +249,15 @@ class AsyncEventSampler:
                     num_microbatches=ticket.num_microbatches,
                     vp_stage=ticket.vp_stage,
                     call_index=ticket.call_index,
+                    expected_iteration_ms=(
+                        self.iteration_timing.expected_ms if self.iteration_timing is not None else None
+                    ),
+                    iteration_overrun_ratio=(
+                        self.iteration_timing.overrun_ratio if self.iteration_timing is not None else None
+                    ),
+                    iteration_warmup=(
+                        self.iteration_timing.warmup_iterations if self.iteration_timing is not None else None
+                    ),
                 )
                 sent = self.sink.send(record.to_bytes())
                 with self._lock:
@@ -264,6 +276,29 @@ class AsyncEventSampler:
                     for pending in retry[max(0, available) :]:
                         self._region_stats[pending.ticket.region]["dropped_queue_full"] += 1
                 self._pending.extend(retry[: max(0, available)])
+
+    def report_iteration(self, iteration_id: int, elapsed_ms: float) -> bool:
+        """Send one rank-zero host wall-time record without touching device Events."""
+        config = self.iteration_timing
+        if config is None or iteration_id < config.warmup_iterations:
+            return False
+        record = MetricRecord.create(
+            self.topology,
+            iteration_id,
+            ITERATION_WALL_TIME_REGION,
+            elapsed_ms,
+            0,
+            "host_wall_clock",
+            iteration_id=iteration_id,
+            expected_iteration_ms=config.expected_ms,
+            iteration_overrun_ratio=config.overrun_ratio,
+            iteration_warmup=config.warmup_iterations,
+        )
+        sent = self.sink.send(record.to_bytes())
+        with self._lock:
+            counter = "samples_exported" if sent else "dropped_sink"
+            self._region_stats[ITERATION_WALL_TIME_REGION][counter] += 1
+        return sent
 
     def stats_snapshot(self) -> dict[str, dict[str, int]]:
         """Return a consistent copy of per-region sampling counters."""

@@ -27,6 +27,9 @@ PP/EP 通信。只有显式设置 `MCORE_STRAGGLER_COMPAT_CONTEXT_REGION` 才会
 不再定时轮询，也绝不调用 `synchronize()`。
 完成后的单条 JSON 指标通过非阻塞 Unix datagram 发给本机 Rust Agent。
 Agent 批量转发到独立 Rust Analyzer，Analyzer 按同构 cohort 比较并输出 JSON 告警。
+设置理论迭代时间后，global rank 0 还会使用主机单调时钟测量完整
+`train_step()`；它只作为作业影响门控，不执行设备同步。正常迭代中的 rank
+异常候选只写日志，只有实际迭代耗时超过配置门槛才发送钉钉通知。
 
 ```text
 training ranks --UDS--> one node-agent per host --UDP--> analyzer
@@ -105,6 +108,11 @@ export MCORE_STRAGGLER_MODEL_LAYOUT_SIGNATURE=tp1-pp31-ep8-cp1-v1
 export MCORE_STRAGGLER_SAMPLE_EVERY_WINDOWS=1
 export MCORE_STRAGGLER_QUEUE_CAPACITY=32
 export MCORE_STRAGGLER_EVENT_TIMEOUT_SECONDS=30
+
+# 可选：启用作业级迭代影响门控。26000 ms 超出 80% 即 actual >= 46800 ms。
+export MCORE_STRAGGLER_EXPECTED_ITERATION_MS=26000
+export MCORE_STRAGGLER_ITERATION_OVERRUN_RATIO=0.80
+export MCORE_STRAGGLER_ITERATION_WARMUP=5
 
 python -m megatron_straggler_patch.launcher \
   /path/to/Megatron-LM/pretrain_gpt.py \
@@ -288,10 +296,29 @@ export MCORE_STRAGGLER_EXTRA_HOOKS='[
 `h2d_slow_node`，其余输出 `compute_slow_node`。后续可由日志采集系统消费 stdout，再关联 MUSA 频率、温度、
 ECC、PCIe/NUMA 等硬件遥测。
 
+设置 `MCORE_STRAGGLER_EXPECTED_ITERATION_MS` 后，Analyzer 每轮额外输出一条
+job 级计时记录：
+
+```json
+{"schema_version":1,"event":"straggler_iteration_timing","job_id":"123","iteration_id":1901,"actual_iteration_ms":48200.0,"expected_iteration_ms":26000.0,"overrun_ratio":0.8538,"overrun_threshold":0.8,"slow":true}
+```
+
+判定公式为：
+
+```text
+overrun_ratio = actual_iteration_ms / expected_iteration_ms - 1
+slow = overrun_ratio >= configured_overrun_ratio
+```
+
+慢迭代会等待默认 5 秒关联乱序到达的计算样本，然后输出
+`straggler_iteration_slowdown`。其中 `candidates` 是按估算额外耗时排序的 Top-K，
+`high_confidence=true` 表示该候选还满足原有 ratio、robust-z 和连续坏窗口条件。
+没有候选时仍输出慢迭代告警，并明确提示检查通信、数据加载和 optimizer。
+
 ### 钉钉机器人通知
 
-Analyzer 可将同一条 `NodeAlert` 异步发送给钉钉自定义机器人。Webhook 只从环境变量
-读取，不应写入仓库、启动参数或日志：
+Analyzer 可异步发送 `NodeAlert` 或作业级迭代变慢告警。Webhook 只从环境变量读取，
+不应写入仓库、启动参数或日志：
 
 ```bash
 # 应由 Secret/凭据管理系统注入真实值
@@ -302,9 +329,15 @@ export STRAGGLER_DINGTALK_COOLDOWN_SECONDS=300
 /opt/straggler/bin/straggler-analyzer [ANALYZER ARGS ...]
 ```
 
-未设置或设置为空时不启用钉钉通知。消息标题和正文都含机器人关键词“发现”，正文包含
-`JOB_ID`、hostname/rank、region、分析模式和方法、耗时/单位工作量耗时、ratio、
-robust-z、连续坏窗口、cohort 覆盖率及 execution fields。
+未设置或设置为空时不启用钉钉通知。未配置理论迭代时间的旧任务保持原行为，满足
+rank 检测条件的 `NodeAlert` 直接通知。配置理论迭代时间后，rank 检测变为辅助定位：
+
+- iteration 正常：保留 JSON 候选，不发钉钉；
+- iteration 严重变慢且有候选：发送实际/理论耗时并附 Top-K hostname/rank/region；
+- iteration 严重变慢但无候选：仍发送 job 级告警，提示检查通信、数据或 optimizer。
+
+消息标题和正文都含机器人关键词“发现”。iteration 通知按 JOB_ID 冷却，避免同一任务
+每轮连续刷屏。
 
 HTTP 发送运行在独立 worker 中，Analyzer 检测主循环只做非阻塞 `try_send`。队列固定
 为 256 条；满时只丢弃通知，不影响 JSON 告警、指标接收或训练。单次请求超时 10 秒，
@@ -319,12 +352,16 @@ HTTP 发送运行在独立 worker 中，Analyzer 检测主循环只做非阻塞 
   不会因为降采样步长和 micro-batch 数有公约数而永久漏掉某些 micro-batch。
 - 非目标调用仍会经过 Python wrapper 和一次采样资格判断，但只有目标调用才计算
   `work_units`、创建 Event。后台线程只在窗口推进时被唤醒，不做 1ms 轮询。
+- 迭代门控只在配置理论值后启用；只有 global rank 0 对 `train_step()` 调用两次
+  `time.perf_counter_ns()` 并发送一条非阻塞 UDS 记录，不调用 `cuda.synchronize()`。
+  该时间包含 forward/backward/optimizer，但不包含 `train_step()` 外的 checkpoint、
+  evaluation 或日志处理。
 - rank 侧队列和 UDS 均有界、非阻塞；队列满、socket 不存在、Agent/Analyzer
   宕机时直接丢指标。
 - 没有 `torch.distributed` 通信、world barrier、rank 0 聚合和 pynvml。
 - UDP 不保证送达。告警会携带 `cohort_received`，生产上应监控样本覆盖率。
 - Analyzer v1 是单进程内存状态且无鉴权；应只绑定受控管理网地址。pending、墓碑、
-  rank history 和活跃 job 已有默认 TTL/硬上限并输出 RSS/淘汰计数；超大规模长期
+  rank history、iteration gate 和活跃 job 已有默认 TTL/硬上限并输出 RSS/淘汰计数；超大规模长期
   多作业部署仍应增加持久队列和双实例容灾。
 - `work_units` 不进入 CohortKey，因此 MoE token 路由差异不会切碎
   `local_expert_compute` cohort。Expert 和 D2H/H2D 默认按

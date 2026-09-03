@@ -8,6 +8,8 @@ import socket
 import time
 from dataclasses import asdict, dataclass
 
+ITERATION_WALL_TIME_REGION = "iteration_wall_time"
+
 
 @dataclass(frozen=True)
 class Topology:
@@ -66,6 +68,9 @@ class MetricRecord:
     num_microbatches: int
     vp_stage: int
     call_index: int
+    expected_iteration_ms: float | None = None
+    iteration_overrun_ratio: float | None = None
+    iteration_warmup: int | None = None
 
     @classmethod
     def create(
@@ -82,6 +87,9 @@ class MetricRecord:
         num_microbatches: int = 0,
         vp_stage: int = -1,
         call_index: int = 0,
+        expected_iteration_ms: float | None = None,
+        iteration_overrun_ratio: float | None = None,
+        iteration_warmup: int | None = None,
     ) -> "MetricRecord":
         return cls(
             schema_version=1,
@@ -104,7 +112,11 @@ class MetricRecord:
             num_microbatches=num_microbatches,
             vp_stage=vp_stage,
             call_index=call_index,
+            expected_iteration_ms=expected_iteration_ms,
+            iteration_overrun_ratio=iteration_overrun_ratio,
+            iteration_warmup=iteration_warmup,
         )
 
     def to_bytes(self) -> bytes:
-        return json.dumps(asdict(self), separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        payload = {key: value for key, value in asdict(self).items() if value is not None}
+        return json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")

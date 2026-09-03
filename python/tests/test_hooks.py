@@ -1,7 +1,7 @@
 import sys
 import types
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from megatron_straggler_patch.hooks import (
     DEFAULT_HOOKS,
@@ -9,7 +9,9 @@ from megatron_straggler_patch.hooks import (
     _work_units,
     install_default_hooks,
     install_hook,
+    install_iteration_timing_hook,
 )
+from megatron_straggler_patch.iteration import IterationTimingConfig
 
 
 class TestHooks(unittest.TestCase):
@@ -76,6 +78,44 @@ class TestHooks(unittest.TestCase):
                 num_microbatches=12,
                 vp_stage=7,
             )
+        finally:
+            sys.modules.pop(module.__name__, None)
+
+    def test_iteration_hook_times_only_successful_rank_zero_train_step(self):
+        import megatron_straggler_patch.hooks as hooks
+
+        module = types.ModuleType("_straggler_train_step_fixture")
+        module.train_step = lambda value: value + 1
+        detector = MagicMock(enabled=True, my_rank=0)
+        sys.modules[module.__name__] = module
+        try:
+            with patch.object(hooks, "ITERATION_HOOK_PATH", f"{module.__name__}:train_step"), patch.object(
+                hooks, "get_detector", return_value=detector
+            ), patch.object(hooks, "_current_iteration", return_value=7), patch.object(
+                hooks.time, "perf_counter_ns", side_effect=[1_000_000_000, 1_125_000_000]
+            ):
+                self.assertTrue(install_iteration_timing_hook(IterationTimingConfig(26_000.0, 0.8, 5)))
+                self.assertEqual(module.train_step(2), 3)
+
+            detector.report_iteration.assert_called_once_with(7, 125.0)
+        finally:
+            sys.modules.pop(module.__name__, None)
+
+    def test_iteration_hook_skips_nonzero_rank_and_warmup(self):
+        import megatron_straggler_patch.hooks as hooks
+
+        module = types.ModuleType("_straggler_train_step_skip_fixture")
+        module.train_step = lambda: "ok"
+        detector = MagicMock(enabled=True, my_rank=1)
+        sys.modules[module.__name__] = module
+        try:
+            with patch.object(hooks, "ITERATION_HOOK_PATH", f"{module.__name__}:train_step"), patch.object(
+                hooks, "get_detector", return_value=detector
+            ), patch.object(hooks, "_current_iteration", return_value=2):
+                self.assertTrue(install_iteration_timing_hook(IterationTimingConfig(26_000.0, 0.8, 5)))
+                self.assertEqual(module.train_step(), "ok")
+
+            detector.report_iteration.assert_not_called()
         finally:
             sys.modules.pop(module.__name__, None)
 

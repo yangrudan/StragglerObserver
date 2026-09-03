@@ -7,11 +7,13 @@ import importlib
 import inspect
 import json
 import os
+import time
 from dataclasses import dataclass
 from typing import Any
 
 from .compat import get_detector
 from .execution import execution_scope
+from .iteration import IterationTimingConfig
 
 
 @dataclass(frozen=True)
@@ -25,6 +27,7 @@ class HookSpec:
 
 
 EXECUTION_HOOK_PATH = "megatron.core.pipeline_parallel.schedules:forward_step"
+ITERATION_HOOK_PATH = "megatron.training.training:train_step"
 
 DEFAULT_HOOKS = (
     HookSpec("megatron.core.transformer.mlp:MLP.forward", "mlp_compute", "numel"),
@@ -137,6 +140,32 @@ def install_execution_context_hook() -> bool:
     return True
 
 
+def install_iteration_timing_hook(config: IterationTimingConfig) -> bool:
+    """Measure complete train_step wall time on rank zero without synchronizing the device."""
+    owner, attribute = _resolve_owner(ITERATION_HOOK_PATH)
+    original = getattr(owner, attribute)
+    if getattr(original, "__low_overhead_straggler_iteration_hook__", False):
+        return False
+
+    @functools.wraps(original)
+    def wrapped(*args: Any, **kwargs: Any):
+        detector = get_detector()
+        iteration_id = _current_iteration()
+        should_measure = detector.enabled and detector.my_rank == 0 and iteration_id >= config.warmup_iterations
+        if not should_measure:
+            return original(*args, **kwargs)
+        started_ns = time.perf_counter_ns()
+        result = original(*args, **kwargs)
+        elapsed_ms = (time.perf_counter_ns() - started_ns) / 1_000_000.0
+        detector.report_iteration(iteration_id, elapsed_ms)
+        return result
+
+    wrapped.__low_overhead_straggler_iteration_hook__ = True
+    wrapped.__low_overhead_straggler_original__ = original
+    setattr(owner, attribute, wrapped)
+    return True
+
+
 def install_hook(spec: HookSpec) -> bool:
     """Install one idempotent timing hook."""
     owner, attribute = _resolve_owner(spec.path)
@@ -198,6 +227,17 @@ def install_default_hooks() -> dict[str, str]:
         results[EXECUTION_HOOK_PATH] = "installed" if install_execution_context_hook() else "already-installed"
     except Exception as exc:
         results[EXECUTION_HOOK_PATH] = f"skipped:{type(exc).__name__}"
+
+    try:
+        iteration_timing = IterationTimingConfig.from_environment()
+        if iteration_timing is None:
+            results[ITERATION_HOOK_PATH] = "disabled:expected-iteration-ms-unset"
+        else:
+            results[ITERATION_HOOK_PATH] = (
+                "installed" if install_iteration_timing_hook(iteration_timing) else "already-installed"
+            )
+    except Exception as exc:
+        results[ITERATION_HOOK_PATH] = f"skipped:{type(exc).__name__}"
 
     try:
         extra_hooks = _extra_hooks()

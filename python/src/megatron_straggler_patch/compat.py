@@ -10,6 +10,7 @@ from typing import Any
 
 from .device import TorchEventProvider
 from .diagnostics import emit_rank_stats
+from .iteration import IterationTimingConfig
 from .protocol import Topology
 from .sampler import ActiveSample, AsyncEventSampler, SamplingTicket
 from .sink import UnixDatagramSink
@@ -67,6 +68,12 @@ class StragglerDetector:
             return
         topology = Topology.resolve(self.rank)
         sink = UnixDatagramSink.from_environment()
+        try:
+            iteration_timing = IterationTimingConfig.from_environment()
+        except ValueError as exc:
+            iteration_timing = None
+            if self.rank == 0:
+                logger.warning("Iteration timing disabled: %s", exc)
         self._sampler = AsyncEventSampler(
             provider,
             sink,
@@ -74,6 +81,7 @@ class StragglerDetector:
             queue_capacity=int(os.getenv("MCORE_STRAGGLER_QUEUE_CAPACITY", "32")),
             sample_every_windows=int(os.getenv("MCORE_STRAGGLER_SAMPLE_EVERY_WINDOWS", "1")),
             event_timeout_s=float(os.getenv("MCORE_STRAGGLER_EVENT_TIMEOUT_SECONDS", "30")),
+            iteration_timing=iteration_timing,
         )
         self._enabled = bool(enabled)
         self._sampler.enabled = self._enabled
@@ -145,6 +153,15 @@ class StragglerDetector:
                 )
         # No collective and no rank-0 aggregation.
         return False
+
+    def report_iteration(self, iteration_id: int, elapsed_ms: float) -> bool:
+        """Export one complete iteration duration from global rank zero."""
+        if not self._enabled or self.rank != 0 or self._sampler is None:
+            return False
+        try:
+            return self._sampler.report_iteration(int(iteration_id), float(elapsed_ms))
+        except Exception:
+            return False
 
     def reset(self) -> None:
         return None

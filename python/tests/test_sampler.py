@@ -3,6 +3,7 @@ import time
 import unittest
 
 from megatron_straggler_patch.execution import execution_scope
+from megatron_straggler_patch.iteration import IterationTimingConfig
 from megatron_straggler_patch.protocol import Topology
 from megatron_straggler_patch.sampler import AsyncEventSampler
 
@@ -94,6 +95,7 @@ class TestAsyncEventSampler(unittest.TestCase):
             wait_for_payloads(sink, 1)
             self.assertEqual(provider.query_count, 1)
             self.assertEqual(json.loads(sink.payloads[0])["window_id"], 0)
+            self.assertNotIn("expected_iteration_ms", json.loads(sink.payloads[0]))
             stats = sampler.stats_snapshot()["optimizer_d2h"]
             self.assertEqual(stats["hook_calls"], 1)
             self.assertEqual(stats["tickets_claimed"], 1)
@@ -175,6 +177,29 @@ class TestAsyncEventSampler(unittest.TestCase):
         sampler, _provider, _sink = self.make_sampler()
         try:
             self.assertIsNone(sampler.claim("mlp_compute", require_execution_context=True))
+        finally:
+            sampler.close()
+
+    def test_iteration_wall_time_is_sent_immediately_with_gate_configuration(self):
+        sink = MemorySink()
+        provider = FakeProvider()
+        topology = Topology("job", "node", 0, 0, 0, 0, 0, "layout")
+        sampler = AsyncEventSampler(
+            provider,
+            sink,
+            topology,
+            iteration_timing=IterationTimingConfig(26_000.0, 0.8, 5),
+        )
+        try:
+            self.assertFalse(sampler.report_iteration(4, 50_000.0))
+            self.assertTrue(sampler.report_iteration(5, 48_000.0))
+            record = json.loads(sink.payloads[0])
+            self.assertEqual(record["region"], "iteration_wall_time")
+            self.assertEqual(record["iteration_id"], 5)
+            self.assertEqual(record["expected_iteration_ms"], 26_000.0)
+            self.assertEqual(record["iteration_overrun_ratio"], 0.8)
+            self.assertEqual(record["iteration_warmup"], 5)
+            self.assertEqual(provider.query_count, 0)
         finally:
             sampler.close()
 

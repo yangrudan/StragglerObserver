@@ -48,6 +48,19 @@ class StragglerDetectorCompatibilityTest(unittest.TestCase):
             regions={"mlp_compute": {"hook_calls": 4}},
         )
 
+    def test_iteration_report_is_rank_zero_only(self):
+        detector = StragglerDetector()
+        detector._enabled = True
+        detector._sampler = MagicMock()
+        detector.rank = 1
+        self.assertFalse(detector.report_iteration(7, 48_000.0))
+        detector._sampler.report_iteration.assert_not_called()
+
+        detector.rank = 0
+        detector._sampler.report_iteration.return_value = True
+        self.assertTrue(detector.report_iteration(7, 48_000.0))
+        detector._sampler.report_iteration.assert_called_once_with(7, 48_000.0)
+
 
 if __name__ == "__main__":
     unittest.main()

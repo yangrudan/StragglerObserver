@@ -59,6 +59,14 @@ struct Args {
     job_idle_ttl_ms: u64,
     #[arg(long, default_value_t = 1_000)]
     state_gc_interval_ms: u64,
+    #[arg(long, default_value_t = 50_000)]
+    max_iteration_states: usize,
+    #[arg(long, default_value_t = 300_000)]
+    iteration_state_ttl_ms: u64,
+    #[arg(long, default_value_t = 5_000)]
+    iteration_correlation_wait_ms: u64,
+    #[arg(long, default_value_t = 3)]
+    iteration_top_k: usize,
 }
 
 impl Args {
@@ -72,6 +80,8 @@ impl Args {
             ("max-finalized-tombstones", self.max_finalized_tombstones),
             ("max-rank-histories", self.max_rank_histories),
             ("max-active-jobs", self.max_active_jobs),
+            ("max-iteration-states", self.max_iteration_states),
+            ("iteration-top-k", self.iteration_top_k),
         ] {
             if value == 0 {
                 bail!("--{name} must be greater than zero");
@@ -84,6 +94,7 @@ impl Args {
             ("rank-history-ttl-ms", self.rank_history_ttl_ms),
             ("job-idle-ttl-ms", self.job_idle_ttl_ms),
             ("state-gc-interval-ms", self.state_gc_interval_ms),
+            ("iteration-state-ttl-ms", self.iteration_state_ttl_ms),
         ] {
             if value == 0 {
                 bail!("--{name} must be greater than zero");
@@ -97,6 +108,9 @@ impl Args {
         }
         if self.required_bad_windows > self.history_windows {
             bail!("--required-bad-windows must not exceed --history-windows");
+        }
+        if self.iteration_correlation_wait_ms > self.iteration_state_ttl_ms {
+            bail!("--iteration-correlation-wait-ms must not exceed --iteration-state-ttl-ms");
         }
         Ok(())
     }
@@ -136,6 +150,322 @@ struct ResourceCounters {
     jobs_expired: u64,
     late_records_rejected: u64,
     records_ignored_cohort_full: u64,
+    iteration_states_evicted_capacity: u64,
+    iteration_states_expired: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct IterationCandidate {
+    hostname: String,
+    global_rank: i64,
+    local_rank: i32,
+    pp_rank: i32,
+    ep_rank: i32,
+    region: String,
+    window_id: u64,
+    elapsed_ms: f64,
+    work_units: u64,
+    analysis_mode: String,
+    detection_method: String,
+    comparison_baseline: f64,
+    ratio: f64,
+    robust_z: f64,
+    estimated_excess_ms: f64,
+    bad_windows: usize,
+    high_confidence: bool,
+    microbatch_id: i32,
+    num_microbatches: i32,
+    vp_stage: i32,
+    call_index: i32,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct IterationSlowdownAlert {
+    schema_version: u16,
+    event: &'static str,
+    pub(crate) job_id: String,
+    pub(crate) iteration_id: i64,
+    actual_iteration_ms: f64,
+    expected_iteration_ms: f64,
+    overrun_ratio: f64,
+    overrun_threshold: f64,
+    high_confidence_candidates: usize,
+    pub(crate) candidates: Vec<IterationCandidate>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+struct IterationGateStats {
+    timing_records_received: u64,
+    normal_iterations: u64,
+    slow_iterations: u64,
+    candidate_observations: u64,
+    candidates_suppressed_normal_iteration: u64,
+    candidate_alerts_gated: u64,
+    candidate_alerts_legacy_notified: u64,
+    candidate_observations_late: u64,
+    notifications_emitted: u64,
+    notifications_with_high_confidence: u64,
+    notifications_without_high_confidence: u64,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct IterationKey {
+    job_id: String,
+    iteration_id: i64,
+}
+
+#[derive(Clone, Debug)]
+struct IterationTiming {
+    actual_ms: f64,
+    expected_ms: f64,
+    overrun_ratio: f64,
+    threshold: f64,
+    slow: bool,
+    received_at: Instant,
+}
+
+struct IterationState {
+    last_seen: Instant,
+    timing: Option<IterationTiming>,
+    candidates: Vec<IterationCandidate>,
+    notified: bool,
+}
+
+#[derive(Serialize)]
+struct IterationTimingReport<'a> {
+    schema_version: u16,
+    event: &'static str,
+    job_id: &'a str,
+    iteration_id: i64,
+    actual_iteration_ms: f64,
+    expected_iteration_ms: f64,
+    overrun_ratio: f64,
+    overrun_threshold: f64,
+    slow: bool,
+}
+
+#[derive(Default)]
+struct IterationGate {
+    states: HashMap<IterationKey, IterationState>,
+    stats: IterationGateStats,
+}
+
+impl IterationGate {
+    fn ensure_capacity(&mut self, resources: &mut ResourceCounters, args: &Args) {
+        if self.states.len() < args.max_iteration_states {
+            return;
+        }
+        let remove_count = self
+            .states
+            .len()
+            .saturating_sub(low_watermark(args.max_iteration_states))
+            .max(1);
+        let mut ordered: Vec<_> = self
+            .states
+            .iter()
+            .map(|(key, state)| (key.clone(), state.last_seen))
+            .collect();
+        ordered.sort_unstable_by_key(|(_, at)| *at);
+        for (key, _) in ordered.into_iter().take(remove_count) {
+            if self.states.remove(&key).is_some() {
+                resources.iteration_states_evicted_capacity += 1;
+            }
+        }
+    }
+
+    fn state_mut(
+        &mut self,
+        key: IterationKey,
+        now: Instant,
+        resources: &mut ResourceCounters,
+        args: &Args,
+    ) -> &mut IterationState {
+        if !self.states.contains_key(&key) {
+            self.ensure_capacity(resources, args);
+            self.states.insert(
+                key.clone(),
+                IterationState {
+                    last_seen: now,
+                    timing: None,
+                    candidates: Vec::new(),
+                    notified: false,
+                },
+            );
+        }
+        let state = self.states.get_mut(&key).expect("iteration state exists");
+        state.last_seen = now;
+        state
+    }
+
+    fn observe_timing(
+        &mut self,
+        record: MetricRecord,
+        now: Instant,
+        resources: &mut ResourceCounters,
+        args: &Args,
+    ) {
+        let (Some(expected_ms), Some(threshold)) =
+            (record.expected_iteration_ms, record.iteration_overrun_ratio)
+        else {
+            return;
+        };
+        let overrun_ratio = record.elapsed_ms / expected_ms - 1.0;
+        let slow = overrun_ratio >= threshold;
+        self.stats.timing_records_received += 1;
+        if slow {
+            self.stats.slow_iterations += 1;
+        } else {
+            self.stats.normal_iterations += 1;
+        }
+        let report = IterationTimingReport {
+            schema_version: 1,
+            event: "straggler_iteration_timing",
+            job_id: &record.job_id,
+            iteration_id: record.iteration_id,
+            actual_iteration_ms: record.elapsed_ms,
+            expected_iteration_ms: expected_ms,
+            overrun_ratio,
+            overrun_threshold: threshold,
+            slow,
+        };
+        if let Ok(line) = serde_json::to_string(&report) {
+            println!("{line}");
+        }
+        let key = IterationKey {
+            job_id: record.job_id,
+            iteration_id: record.iteration_id,
+        };
+        let suppressed = {
+            let state = self.state_mut(key, now, resources, args);
+            state.timing = Some(IterationTiming {
+                actual_ms: record.elapsed_ms,
+                expected_ms,
+                overrun_ratio,
+                threshold,
+                slow,
+                received_at: now,
+            });
+            if slow {
+                0
+            } else {
+                let count = state.candidates.len() as u64;
+                state.candidates.clear();
+                count
+            }
+        };
+        self.stats.candidates_suppressed_normal_iteration += suppressed;
+    }
+
+    fn observe_candidate(
+        &mut self,
+        key: IterationKey,
+        candidate: IterationCandidate,
+        warmup: u64,
+        now: Instant,
+        resources: &mut ResourceCounters,
+        args: &Args,
+    ) {
+        if key.iteration_id < 0 || key.iteration_id < warmup as i64 || candidate.ratio <= 1.0 {
+            return;
+        }
+        self.stats.candidate_observations += 1;
+        let state = self.state_mut(key, now, resources, args);
+        if state.notified {
+            self.stats.candidate_observations_late += 1;
+            return;
+        }
+        if state.timing.as_ref().is_some_and(|timing| !timing.slow) {
+            self.stats.candidates_suppressed_normal_iteration += 1;
+            return;
+        }
+        if let Some(existing) = state.candidates.iter_mut().find(|existing| {
+            existing.hostname == candidate.hostname
+                && existing.global_rank == candidate.global_rank
+                && existing.region == candidate.region
+        }) {
+            if candidate.estimated_excess_ms > existing.estimated_excess_ms
+                || (candidate.estimated_excess_ms == existing.estimated_excess_ms
+                    && candidate.ratio > existing.ratio)
+            {
+                *existing = candidate;
+            }
+        } else {
+            state.candidates.push(candidate);
+        }
+        state.candidates.sort_by(|left, right| {
+            right
+                .estimated_excess_ms
+                .total_cmp(&left.estimated_excess_ms)
+                .then_with(|| right.ratio.total_cmp(&left.ratio))
+        });
+        state.candidates.truncate(args.iteration_top_k);
+    }
+
+    fn flush_due(&mut self, now: Instant, dingtalk: &DingTalkNotifier, args: &Args) {
+        let wait = Duration::from_millis(args.iteration_correlation_wait_ms);
+        let ready: Vec<_> = self
+            .states
+            .iter()
+            .filter(|(_, state)| {
+                !state.notified
+                    && state.timing.as_ref().is_some_and(|timing| {
+                        timing.slow && now.saturating_duration_since(timing.received_at) >= wait
+                    })
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in ready {
+            let Some(state) = self.states.get_mut(&key) else {
+                continue;
+            };
+            let Some(timing) = state.timing.as_ref() else {
+                continue;
+            };
+            let high_confidence_candidates = state
+                .candidates
+                .iter()
+                .filter(|candidate| candidate.high_confidence)
+                .count();
+            let alert = IterationSlowdownAlert {
+                schema_version: 1,
+                event: "straggler_iteration_slowdown",
+                job_id: key.job_id.clone(),
+                iteration_id: key.iteration_id,
+                actual_iteration_ms: timing.actual_ms,
+                expected_iteration_ms: timing.expected_ms,
+                overrun_ratio: timing.overrun_ratio,
+                overrun_threshold: timing.threshold,
+                high_confidence_candidates,
+                candidates: state.candidates.clone(),
+            };
+            if let Ok(line) = serde_json::to_string(&alert) {
+                println!("{line}");
+            }
+            dingtalk.enqueue_iteration(&alert);
+            state.notified = true;
+            self.stats.notifications_emitted += 1;
+            if high_confidence_candidates > 0 {
+                self.stats.notifications_with_high_confidence += 1;
+            } else {
+                self.stats.notifications_without_high_confidence += 1;
+            }
+        }
+    }
+
+    fn gc(&mut self, now: Instant, resources: &mut ResourceCounters, args: &Args) {
+        let before = self.states.len();
+        self.states.retain(|_, state| {
+            now.saturating_duration_since(state.last_seen)
+                < Duration::from_millis(args.iteration_state_ttl_ms)
+        });
+        resources.iteration_states_expired += before.saturating_sub(self.states.len()) as u64;
+        self.states
+            .shrink_to(self.states.len().saturating_mul(2).max(16));
+    }
+
+    fn remove_jobs(&mut self, jobs: &HashSet<String>) {
+        self.states.retain(|key, _| !jobs.contains(&key.job_id));
+    }
 }
 
 #[derive(Serialize)]
@@ -150,6 +480,8 @@ struct AnalyzerStateReport {
     max_rank_histories: usize,
     active_jobs: usize,
     max_active_jobs: usize,
+    iteration_states: usize,
+    max_iteration_states: usize,
 }
 
 #[derive(Serialize)]
@@ -159,6 +491,7 @@ struct AnalyzerStatsReport<'a> {
     regions: &'a BTreeMap<String, RegionStats>,
     state: AnalyzerStateReport,
     resource_counters: &'a ResourceCounters,
+    iteration_gate: &'a IterationGateStats,
     dingtalk: DingTalkCountersSnapshot,
 }
 
@@ -183,6 +516,7 @@ fn emit_analyzer_stats(
     histories: &HashMap<RankHistoryKey, RankHistory>,
     jobs: &HashMap<String, Instant>,
     resources: &ResourceCounters,
+    iteration_gate: &IterationGate,
     dingtalk: &DingTalkNotifier,
     args: &Args,
 ) {
@@ -200,8 +534,11 @@ fn emit_analyzer_stats(
             max_rank_histories: args.max_rank_histories,
             active_jobs: jobs.len(),
             max_active_jobs: args.max_active_jobs,
+            iteration_states: iteration_gate.states.len(),
+            max_iteration_states: args.max_iteration_states,
         },
         resource_counters: resources,
+        iteration_gate: &iteration_gate.stats,
         dingtalk: dingtalk.snapshot(),
     };
     if let Ok(line) = serde_json::to_string(&report) {
@@ -582,6 +919,7 @@ fn analyze_window(
     histories: &mut HashMap<RankHistoryKey, RankHistory>,
     observability: &mut BTreeMap<String, RegionStats>,
     resources: &mut ResourceCounters,
+    iteration_gate: &mut IterationGate,
     dingtalk: Option<&DingTalkNotifier>,
     now: Instant,
 ) {
@@ -651,7 +989,49 @@ fn analyze_window(
         let history = histories.get_mut(&history_key).expect("history exists");
         let (bad_windows, history_windows) =
             history.observe(key.window_id, bad, args.history_windows, now);
-        if bad && bad_windows >= args.required_bad_windows.max(1) {
+        let high_confidence = bad && bad_windows >= args.required_bad_windows.max(1);
+        if record.expected_iteration_ms.is_some() && record.iteration_overrun_ratio.is_some() {
+            let estimated_baseline_ms = match mode {
+                AnalysisMode::ElapsedMs => comparison_baseline,
+                AnalysisMode::ElapsedMsPerWorkUnit => {
+                    comparison_baseline * record.work_units as f64
+                }
+            };
+            iteration_gate.observe_candidate(
+                IterationKey {
+                    job_id: record.job_id.clone(),
+                    iteration_id: record.iteration_id,
+                },
+                IterationCandidate {
+                    hostname: record.hostname.clone(),
+                    global_rank: record.global_rank,
+                    local_rank: record.local_rank,
+                    pp_rank: record.pp_rank,
+                    ep_rank: record.ep_rank,
+                    region: record.region.clone(),
+                    window_id: key.window_id,
+                    elapsed_ms: record.elapsed_ms,
+                    work_units: record.work_units,
+                    analysis_mode: mode.as_str().to_string(),
+                    detection_method: detection.as_str().to_string(),
+                    comparison_baseline,
+                    ratio,
+                    robust_z,
+                    estimated_excess_ms: (record.elapsed_ms - estimated_baseline_ms).max(0.0),
+                    bad_windows,
+                    high_confidence,
+                    microbatch_id: record.microbatch_id,
+                    num_microbatches: record.num_microbatches,
+                    vp_stage: record.vp_stage,
+                    call_index: record.call_index,
+                },
+                record.iteration_warmup.unwrap_or_default(),
+                now,
+                resources,
+                args,
+            );
+        }
+        if high_confidence {
             region_stats.alerts_emitted += 1;
             let alert = NodeAlert {
                 schema_version: 1,
@@ -687,12 +1067,18 @@ fn analyze_window(
                 num_microbatches: record.num_microbatches,
                 vp_stage: record.vp_stage,
                 call_index: record.call_index,
+                expected_iteration_ms: record.expected_iteration_ms,
+                iteration_overrun_ratio: record.iteration_overrun_ratio,
+                iteration_warmup: record.iteration_warmup,
             };
             if let Ok(line) = serde_json::to_string(&alert) {
                 println!("{line}");
             }
-            if let Some(dingtalk) = dingtalk {
+            if alert.expected_iteration_ms.is_some() && alert.iteration_overrun_ratio.is_some() {
+                iteration_gate.stats.candidate_alerts_gated += 1;
+            } else if let Some(dingtalk) = dingtalk {
                 dingtalk.enqueue(&alert);
+                iteration_gate.stats.candidate_alerts_legacy_notified += 1;
             }
         } else if bad {
             region_stats.decisions_streak_below_required += 1;
@@ -715,6 +1101,7 @@ async fn main() -> Result<()> {
     let mut jobs: HashMap<String, Instant> = HashMap::new();
     let mut observability: BTreeMap<String, RegionStats> = BTreeMap::new();
     let mut resources = ResourceCounters::default();
+    let mut iteration_gate = IterationGate::default();
     let mut ticker = time::interval(Duration::from_millis(200));
     ticker.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let mut stats_ticker = time::interval(Duration::from_millis(args.stats_interval_ms));
@@ -724,10 +1111,12 @@ async fn main() -> Result<()> {
     let timeout = Duration::from_millis(args.window_timeout_ms);
 
     eprintln!(
-        "straggler-analyzer bind={} pending_limit={} finalized_limit={} history_limit={} job_limit={} window_timeout_ms={} finalized_ttl_ms={} history_ttl_ms={} job_idle_ttl_ms={} dingtalk_enabled={}",
+        "straggler-analyzer bind={} pending_limit={} finalized_limit={} history_limit={} job_limit={} iteration_state_limit={} window_timeout_ms={} finalized_ttl_ms={} history_ttl_ms={} job_idle_ttl_ms={} iteration_state_ttl_ms={} iteration_correlation_wait_ms={} iteration_top_k={} ratio_threshold={} robust_z_threshold={} history_windows={} required_bad_windows={} dingtalk_enabled={}",
         args.bind, args.max_pending_cohorts, args.max_finalized_tombstones,
-        args.max_rank_histories, args.max_active_jobs, args.window_timeout_ms,
+        args.max_rank_histories, args.max_active_jobs, args.max_iteration_states, args.window_timeout_ms,
         args.finalized_ttl().as_millis(), args.rank_history_ttl_ms, args.job_idle_ttl_ms,
+        args.iteration_state_ttl_ms, args.iteration_correlation_wait_ms, args.iteration_top_k,
+        args.ratio_threshold, args.robust_z_threshold, args.history_windows, args.required_bad_windows,
         dingtalk.enabled(),
     );
 
@@ -735,7 +1124,8 @@ async fn main() -> Result<()> {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break,
             _ = stats_ticker.tick() => emit_analyzer_stats(
-                &observability, &windows, &finalized, &histories, &jobs, &resources, &dingtalk, &args
+                &observability, &windows, &finalized, &histories, &jobs, &resources,
+                &iteration_gate, &dingtalk, &args
             ),
             _ = gc_ticker.tick() => {
                 let now = Instant::now();
@@ -748,6 +1138,7 @@ async fn main() -> Result<()> {
                 windows.retain(|key, _| !expired_jobs.contains(&key.job_id));
                 finalized.retain(|key, _| !expired_jobs.contains(&key.job_id));
                 histories.retain(|key, _| !expired_jobs.contains(&key.job_id));
+                iteration_gate.remove_jobs(&expired_jobs);
 
                 let before = finalized.len();
                 finalized.retain(|_, at| now.saturating_duration_since(*at) < args.finalized_ttl());
@@ -761,6 +1152,7 @@ async fn main() -> Result<()> {
                 finalized.shrink_to(finalized.len().saturating_mul(2).max(16));
                 histories.shrink_to(histories.len().saturating_mul(2).max(16));
                 jobs.shrink_to(jobs.len().saturating_mul(2).max(16));
+                iteration_gate.gc(now, &mut resources, &args);
             }
             _ = ticker.tick() => {
                 let now = Instant::now();
@@ -777,21 +1169,31 @@ async fn main() -> Result<()> {
                         if observe_cohort(&mut observability, &key.region, state.records.len(), &args) {
                             analyze_window(
                                 &key, state, &args, &mut histories, &mut observability,
-                                &mut resources, Some(&dingtalk), now,
+                                &mut resources, &mut iteration_gate, Some(&dingtalk), now,
                             );
                         }
                     }
                 }
+                iteration_gate.flush_due(now, &dingtalk, &args);
             }
             received = socket.recv_from(&mut buffer) => {
                 let Ok((size, _peer)) = received else { continue; };
                 let Ok(batch) = serde_json::from_slice::<MetricBatch>(&buffer[..size]) else { continue; };
                 for record in batch.records.into_iter().filter(MetricRecord::is_valid) {
-                    observability.entry(record.region.clone()).or_default().records_received += 1;
-                    insert_record(
-                        &mut windows, &mut finalized, &mut histories, &mut jobs,
-                        &mut resources, record, Instant::now(), &args,
-                    );
+                    let now = Instant::now();
+                    if record.is_iteration_timing() {
+                        touch_job(
+                            &mut jobs, &mut windows, &mut finalized, &mut histories,
+                            &mut resources, &record.job_id, now, &args,
+                        );
+                        iteration_gate.observe_timing(record, now, &mut resources, &args);
+                    } else {
+                        observability.entry(record.region.clone()).or_default().records_received += 1;
+                        insert_record(
+                            &mut windows, &mut finalized, &mut histories, &mut jobs,
+                            &mut resources, record, now, &args,
+                        );
+                    }
                 }
             }
         }
@@ -803,6 +1205,7 @@ async fn main() -> Result<()> {
         &histories,
         &jobs,
         &resources,
+        &iteration_gate,
         &dingtalk,
         &args,
     );
@@ -835,6 +1238,9 @@ mod tests {
             num_microbatches: 8,
             vp_stage: 0,
             call_index: 3,
+            expected_iteration_ms: None,
+            iteration_overrun_ratio: None,
+            iteration_warmup: None,
         }
     }
 
@@ -872,6 +1278,51 @@ mod tests {
             rank_history_ttl_ms: 1_800_000,
             job_idle_ttl_ms: 3_600_000,
             state_gc_interval_ms: 1_000,
+            max_iteration_states: 50_000,
+            iteration_state_ttl_ms: 300_000,
+            iteration_correlation_wait_ms: 5_000,
+            iteration_top_k: 3,
+        }
+    }
+
+    fn iteration_record(iteration_id: i64, actual_ms: f64) -> MetricRecord {
+        let mut record = metric(actual_ms);
+        record.window_id = iteration_id as u64;
+        record.iteration_id = iteration_id;
+        record.global_rank = 0;
+        record.local_rank = 0;
+        record.region = "iteration_wall_time".into();
+        record.provider = "host_wall_clock".into();
+        record.work_units = 0;
+        record.expected_iteration_ms = Some(26_000.0);
+        record.iteration_overrun_ratio = Some(0.8);
+        record.iteration_warmup = Some(5);
+        record
+    }
+
+    fn iteration_candidate(rank: i64, excess_ms: f64, high_confidence: bool) -> IterationCandidate {
+        IterationCandidate {
+            hostname: format!("node-{rank}"),
+            global_rank: rank,
+            local_rank: rank as i32,
+            pp_rank: 0,
+            ep_rank: 0,
+            region: "mlp_compute".into(),
+            window_id: 7,
+            elapsed_ms: 12.0 + excess_ms,
+            work_units: 1024,
+            analysis_mode: "elapsed_ms".into(),
+            detection_method: "median_mad".into(),
+            comparison_baseline: 12.0,
+            ratio: (12.0 + excess_ms) / 12.0,
+            robust_z: 8.0,
+            estimated_excess_ms: excess_ms,
+            bad_windows: usize::from(high_confidence) * 3,
+            high_confidence,
+            microbatch_id: 1,
+            num_microbatches: 4,
+            vp_stage: 0,
+            call_index: 2,
         }
     }
 
@@ -885,6 +1336,106 @@ mod tests {
         let z = (values[3] - med) / (1.4826 * mad);
         assert!(ratio > 1.1);
         assert!(z > 5.0);
+    }
+
+    #[test]
+    fn normal_iteration_suppresses_rank_candidates() {
+        let args = args();
+        let now = Instant::now();
+        let key = IterationKey {
+            job_id: "job".into(),
+            iteration_id: 7,
+        };
+        let mut gate = IterationGate::default();
+        let mut resources = ResourceCounters::default();
+        gate.observe_candidate(
+            key.clone(),
+            iteration_candidate(3, 8.0, true),
+            5,
+            now,
+            &mut resources,
+            &args,
+        );
+        gate.observe_timing(iteration_record(7, 40_000.0), now, &mut resources, &args);
+
+        assert_eq!(gate.stats.normal_iterations, 1);
+        assert_eq!(gate.stats.slow_iterations, 0);
+        assert_eq!(gate.stats.candidates_suppressed_normal_iteration, 1);
+        assert!(gate.states[&key].candidates.is_empty());
+    }
+
+    #[test]
+    fn slow_iteration_notifies_with_top_rank_evidence() {
+        let mut args = args();
+        args.iteration_correlation_wait_ms = 0;
+        args.iteration_top_k = 2;
+        let now = Instant::now();
+        let key = IterationKey {
+            job_id: "job".into(),
+            iteration_id: 7,
+        };
+        let mut gate = IterationGate::default();
+        let mut resources = ResourceCounters::default();
+        gate.observe_timing(iteration_record(7, 48_000.0), now, &mut resources, &args);
+        for (rank, excess, high_confidence) in [(1, 2.0, false), (2, 8.0, true), (3, 5.0, false)] {
+            gate.observe_candidate(
+                key.clone(),
+                iteration_candidate(rank, excess, high_confidence),
+                5,
+                now,
+                &mut resources,
+                &args,
+            );
+        }
+        assert_eq!(gate.states[&key].candidates.len(), 2);
+        assert_eq!(gate.states[&key].candidates[0].global_rank, 2);
+        assert_eq!(gate.states[&key].candidates[1].global_rank, 3);
+
+        gate.flush_due(now, &DingTalkNotifier::disabled(), &args);
+
+        assert_eq!(gate.stats.slow_iterations, 1);
+        assert_eq!(gate.stats.notifications_emitted, 1);
+        assert_eq!(gate.stats.notifications_with_high_confidence, 1);
+        assert!(gate.states[&key].notified);
+    }
+
+    #[test]
+    fn slow_iteration_without_candidate_still_notifies() {
+        let mut args = args();
+        args.iteration_correlation_wait_ms = 0;
+        let now = Instant::now();
+        let mut gate = IterationGate::default();
+        let mut resources = ResourceCounters::default();
+        gate.observe_timing(iteration_record(8, 47_000.0), now, &mut resources, &args);
+        gate.flush_due(now, &DingTalkNotifier::disabled(), &args);
+
+        assert_eq!(gate.stats.notifications_emitted, 1);
+        assert_eq!(gate.stats.notifications_without_high_confidence, 1);
+    }
+
+    #[test]
+    fn iteration_states_have_capacity_and_ttl_bounds() {
+        let mut args = args();
+        args.max_iteration_states = 2;
+        args.iteration_state_ttl_ms = 1;
+        args.iteration_correlation_wait_ms = 0;
+        let now = Instant::now();
+        let mut gate = IterationGate::default();
+        let mut resources = ResourceCounters::default();
+        for iteration_id in 5..=7 {
+            gate.observe_timing(
+                iteration_record(iteration_id, 30_000.0),
+                now + Duration::from_micros(iteration_id as u64),
+                &mut resources,
+                &args,
+            );
+        }
+        assert_eq!(gate.states.len(), 2);
+        assert_eq!(resources.iteration_states_evicted_capacity, 1);
+
+        gate.gc(now + Duration::from_millis(2), &mut resources, &args);
+        assert!(gate.states.is_empty());
+        assert_eq!(resources.iteration_states_expired, 2);
     }
 
     #[test]
@@ -917,6 +1468,7 @@ mod tests {
             &mut histories,
             &mut observability,
             &mut resources,
+            &mut IterationGate::default(),
             None,
             now,
         );
@@ -947,6 +1499,7 @@ mod tests {
             &mut histories,
             &mut observability,
             &mut resources,
+            &mut IterationGate::default(),
             None,
             now,
         );
@@ -977,6 +1530,7 @@ mod tests {
             &mut histories,
             &mut observability,
             &mut resources,
+            &mut IterationGate::default(),
             None,
             now,
         );
@@ -1078,6 +1632,7 @@ mod tests {
             &mut histories,
             &mut observability,
             &mut resources,
+            &mut IterationGate::default(),
             None,
             now,
         );

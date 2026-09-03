@@ -11,9 +11,11 @@ use straggler_protocol::NodeAlert;
 use tokio::sync::mpsc;
 use tokio::time;
 
+use crate::IterationSlowdownAlert;
+
 pub(crate) const WEBHOOK_ENV: &str = "STRAGGLER_DINGTALK_WEBHOOK";
 pub(crate) const COOLDOWN_ENV: &str = "STRAGGLER_DINGTALK_COOLDOWN_SECONDS";
-const DEFAULT_COOLDOWN_SECONDS: u64 = 5;
+const DEFAULT_COOLDOWN_SECONDS: u64 = 300;
 const QUEUE_CAPACITY: usize = 256;
 const MAX_COOLDOWN_KEYS: usize = 100_000;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -41,7 +43,7 @@ pub(crate) struct DingTalkCountersSnapshot {
 }
 
 pub(crate) struct DingTalkNotifier {
-    sender: Option<mpsc::Sender<NodeAlert>>,
+    sender: Option<mpsc::Sender<DingTalkNotification>>,
     counters: Arc<DingTalkCounters>,
     cooldown: Duration,
     cooldown_state: Mutex<CooldownState>,
@@ -102,10 +104,18 @@ impl DingTalkNotifier {
     }
 
     pub(crate) fn enqueue(&self, alert: &NodeAlert) {
+        self.enqueue_notification(DingTalkNotification::Node(Box::new(alert.clone())));
+    }
+
+    pub(crate) fn enqueue_iteration(&self, alert: &IterationSlowdownAlert) {
+        self.enqueue_notification(DingTalkNotification::Iteration(Box::new(alert.clone())));
+    }
+
+    fn enqueue_notification(&self, notification: DingTalkNotification) {
         let Some(sender) = &self.sender else {
             return;
         };
-        let key = AlertKey::from(alert);
+        let key = AlertKey::from(&notification);
         let mut reserved_at = None;
         if self.cooldown > Duration::ZERO {
             let now = Instant::now();
@@ -142,7 +152,7 @@ impl DingTalkNotifier {
                 reserved_at = Some(now);
             }
         }
-        match sender.try_send(alert.clone()) {
+        match sender.try_send(notification) {
             Ok(()) => {
                 self.counters.enqueued.fetch_add(1, Ordering::Relaxed);
             }
@@ -185,6 +195,31 @@ impl DingTalkNotifier {
     }
 }
 
+#[derive(Clone, Debug)]
+enum DingTalkNotification {
+    Node(Box<NodeAlert>),
+    Iteration(Box<IterationSlowdownAlert>),
+}
+
+impl DingTalkNotification {
+    fn failure_context(&self) -> String {
+        match self {
+            Self::Node(alert) => format!(
+                "job_id={} hostname={} global_rank={} region={}",
+                one_line(&alert.job_id),
+                one_line(&alert.hostname),
+                alert.global_rank,
+                one_line(&alert.region),
+            ),
+            Self::Iteration(alert) => format!(
+                "job_id={} iteration_id={} region=iteration_wall_time",
+                one_line(&alert.job_id),
+                alert.iteration_id,
+            ),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct AlertKey {
     job_id: String,
@@ -194,14 +229,23 @@ struct AlertKey {
     alert_type: String,
 }
 
-impl From<&NodeAlert> for AlertKey {
-    fn from(alert: &NodeAlert) -> Self {
-        Self {
-            job_id: alert.job_id.clone(),
-            hostname: alert.hostname.clone(),
-            global_rank: alert.global_rank,
-            region: alert.region.clone(),
-            alert_type: alert.alert_type.clone(),
+impl From<&DingTalkNotification> for AlertKey {
+    fn from(notification: &DingTalkNotification) -> Self {
+        match notification {
+            DingTalkNotification::Node(alert) => Self {
+                job_id: alert.job_id.clone(),
+                hostname: alert.hostname.clone(),
+                global_rank: alert.global_rank,
+                region: alert.region.clone(),
+                alert_type: alert.alert_type.clone(),
+            },
+            DingTalkNotification::Iteration(alert) => Self {
+                job_id: alert.job_id.clone(),
+                hostname: String::new(),
+                global_rank: -1,
+                region: "iteration_wall_time".to_string(),
+                alert_type: "iteration_slowdown".to_string(),
+            },
         }
     }
 }
@@ -223,11 +267,11 @@ impl CooldownState {
 async fn run_worker(
     client: Client,
     webhook: Url,
-    mut receiver: mpsc::Receiver<NodeAlert>,
+    mut receiver: mpsc::Receiver<DingTalkNotification>,
     counters: Arc<DingTalkCounters>,
 ) {
-    while let Some(alert) = receiver.recv().await {
-        let payload = build_payload(&alert);
+    while let Some(notification) = receiver.recv().await {
+        let payload = build_payload(&notification);
         match send_notification(&client, &webhook, &payload).await {
             Ok(()) => {
                 counters.sent.fetch_add(1, Ordering::Relaxed);
@@ -235,11 +279,8 @@ async fn run_worker(
             Err(reason) => {
                 counters.failed.fetch_add(1, Ordering::Relaxed);
                 eprintln!(
-                    "straggler-analyzer dingtalk_notification_failed job_id={} hostname={} global_rank={} region={} reason={}",
-                    one_line(&alert.job_id),
-                    one_line(&alert.hostname),
-                    alert.global_rank,
-                    one_line(&alert.region),
+                    "straggler-analyzer dingtalk_notification_failed {} reason={}",
+                    notification.failure_context(),
                     reason
                 );
             }
@@ -266,7 +307,14 @@ struct DingTalkResponse {
     errmsg: String,
 }
 
-fn build_payload(alert: &NodeAlert) -> DingTalkPayload {
+fn build_payload(notification: &DingTalkNotification) -> DingTalkPayload {
+    match notification {
+        DingTalkNotification::Node(alert) => build_node_payload(alert),
+        DingTalkNotification::Iteration(alert) => build_iteration_payload(alert),
+    }
+}
+
+fn build_node_payload(alert: &NodeAlert) -> DingTalkPayload {
     let robust_z = if alert.robust_z_applied {
         format!("{:.3}", alert.robust_z)
     } else {
@@ -332,6 +380,56 @@ fn build_payload(alert: &NodeAlert) -> DingTalkPayload {
     }
 }
 
+fn build_iteration_payload(alert: &IterationSlowdownAlert) -> DingTalkPayload {
+    let mut lines = vec![
+        "### 发现训练迭代严重变慢".to_string(),
+        String::new(),
+        format!("- JOB_ID: `{}`", markdown_inline(&alert.job_id)),
+        format!("- Iteration: `{}`", alert.iteration_id),
+        format!(
+            "- 迭代耗时: 实际=`{:.3} ms`, 理论=`{:.3} ms`",
+            alert.actual_iteration_ms, alert.expected_iteration_ms
+        ),
+        format!(
+            "- 超出比例: `{:.1}%`, 告警阈值=`{:.1}%`",
+            alert.overrun_ratio * 100.0,
+            alert.overrun_threshold * 100.0
+        ),
+    ];
+    if alert.candidates.is_empty() {
+        lines.push(
+            "- 定位结果: 未发现可关联的计算慢节点；请继续检查通信、数据加载和 optimizer"
+                .to_string(),
+        );
+    } else {
+        lines.push(format!(
+            "- 定位结果: Top `{}` 候选，高置信度=`{}`",
+            alert.candidates.len(),
+            alert.high_confidence_candidates
+        ));
+        for (index, candidate) in alert.candidates.iter().enumerate() {
+            lines.push(format!(
+                "  {}. 节点=`{}`, global_rank=`{}`, region=`{}`, ratio=`{:.3}`, 估算额外耗时=`{:.3} ms`, 连续坏窗口=`{}`, high_confidence=`{}`",
+                index + 1,
+                markdown_inline(&candidate.hostname),
+                candidate.global_rank,
+                markdown_inline(&candidate.region),
+                candidate.ratio,
+                candidate.estimated_excess_ms,
+                candidate.bad_windows,
+                candidate.high_confidence,
+            ));
+        }
+    }
+    DingTalkPayload {
+        msgtype: "markdown",
+        markdown: DingTalkMarkdown {
+            title: "发现训练迭代严重变慢".to_string(),
+            text: lines.join("\n\n"),
+        },
+    }
+}
+
 fn markdown_inline(value: &str) -> String {
     one_line(value).replace('`', "'")
 }
@@ -390,6 +488,7 @@ async fn send_notification(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::IterationCandidate;
 
     fn alert() -> NodeAlert {
         NodeAlert {
@@ -423,13 +522,16 @@ mod tests {
             num_microbatches: 8,
             vp_stage: 0,
             call_index: 2,
+            expected_iteration_ms: None,
+            iteration_overrun_ratio: None,
+            iteration_warmup: None,
         }
     }
 
     fn notifier_with_capacity(
         capacity: usize,
         cooldown: Duration,
-    ) -> (DingTalkNotifier, mpsc::Receiver<NodeAlert>) {
+    ) -> (DingTalkNotifier, mpsc::Receiver<DingTalkNotification>) {
         let (sender, receiver) = mpsc::channel(capacity);
         (
             DingTalkNotifier {
@@ -471,12 +573,15 @@ mod tests {
         assert_eq!(counters.enqueued, 2);
         assert_eq!(counters.dropped_queue_full, 1);
         assert_eq!(counters.suppressed_cooldown, 0);
-        assert_eq!(receiver.try_recv().unwrap().global_rank, second.global_rank);
+        let DingTalkNotification::Node(received) = receiver.try_recv().unwrap() else {
+            panic!("expected node alert");
+        };
+        assert_eq!(received.global_rank, second.global_rank);
     }
 
     #[test]
     fn markdown_contains_keyword_job_and_analysis() {
-        let payload = build_payload(&alert());
+        let payload = build_payload(&DingTalkNotification::Node(Box::new(alert())));
         assert_eq!(payload.msgtype, "markdown");
         assert!(payload.markdown.title.contains("发现"));
         assert!(payload.markdown.text.contains("发现慢节点"));
@@ -489,8 +594,53 @@ mod tests {
     fn untrusted_identity_fields_cannot_break_inline_markdown() {
         let mut alert = alert();
         alert.job_id = "job\n`injected`".into();
-        let payload = build_payload(&alert);
+        let payload = build_payload(&DingTalkNotification::Node(Box::new(alert)));
         assert!(payload.markdown.text.contains("JOB_ID: `job 'injected'`"));
         assert!(!payload.markdown.text.contains("job\n`injected`"));
+    }
+
+    #[test]
+    fn iteration_markdown_contains_impact_and_candidate() {
+        let node = alert();
+        let candidate = IterationCandidate {
+            hostname: node.hostname,
+            global_rank: node.global_rank,
+            local_rank: node.local_rank,
+            pp_rank: node.pp_rank,
+            ep_rank: node.ep_rank,
+            region: node.region,
+            window_id: node.window_id,
+            elapsed_ms: node.elapsed_ms,
+            work_units: node.work_units,
+            analysis_mode: node.analysis_mode,
+            detection_method: node.detection_method,
+            comparison_baseline: node.comparison_baseline,
+            ratio: node.ratio,
+            robust_z: node.robust_z,
+            estimated_excess_ms: 2.7,
+            bad_windows: node.bad_windows,
+            high_confidence: true,
+            microbatch_id: node.microbatch_id,
+            num_microbatches: node.num_microbatches,
+            vp_stage: node.vp_stage,
+            call_index: node.call_index,
+        };
+        let alert = IterationSlowdownAlert {
+            schema_version: 1,
+            event: "straggler_iteration_slowdown",
+            job_id: "job-123".into(),
+            iteration_id: 1901,
+            actual_iteration_ms: 48_200.0,
+            expected_iteration_ms: 26_000.0,
+            overrun_ratio: 0.8538,
+            overrun_threshold: 0.8,
+            high_confidence_candidates: 1,
+            candidates: vec![candidate],
+        };
+        let payload = build_payload(&DingTalkNotification::Iteration(Box::new(alert)));
+        assert!(payload.markdown.title.contains("发现"));
+        assert!(payload.markdown.text.contains("实际=`48200.000 ms`"));
+        assert!(payload.markdown.text.contains("global_rank=`10`"));
+        assert!(payload.markdown.text.contains("high_confidence=`true`"));
     }
 }

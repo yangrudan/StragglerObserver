@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+pub const ITERATION_WALL_TIME_REGION: &str = "iteration_wall_time";
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct MetricRecord {
     pub schema_version: u16,
@@ -27,6 +29,12 @@ pub struct MetricRecord {
     pub vp_stage: i32,
     #[serde(default)]
     pub call_index: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_iteration_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iteration_overrun_ratio: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iteration_warmup: Option<u64>,
 }
 
 fn default_negative_one<T>() -> T
@@ -49,6 +57,22 @@ impl MetricRecord {
             && self.provider.len() <= 64
             && self.elapsed_ms.is_finite()
             && self.elapsed_ms >= 0.0
+            && self
+                .expected_iteration_ms
+                .map(|value| value.is_finite() && value > 0.0)
+                .unwrap_or(true)
+            && self
+                .iteration_overrun_ratio
+                .map(|value| value.is_finite() && value >= 0.0)
+                .unwrap_or(true)
+            && (self.region != ITERATION_WALL_TIME_REGION
+                || (self.iteration_id >= 0
+                    && self.expected_iteration_ms.is_some()
+                    && self.iteration_overrun_ratio.is_some()))
+    }
+
+    pub fn is_iteration_timing(&self) -> bool {
+        self.region == ITERATION_WALL_TIME_REGION
     }
 }
 
@@ -98,6 +122,12 @@ pub struct NodeAlert {
     pub num_microbatches: i32,
     pub vp_stage: i32,
     pub call_index: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_iteration_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iteration_overrun_ratio: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iteration_warmup: Option<u64>,
 }
 
 fn default_analysis_mode() -> String {
@@ -139,6 +169,9 @@ mod tests {
             num_microbatches: 8,
             vp_stage: 0,
             call_index: 3,
+            expected_iteration_ms: Some(26_000.0),
+            iteration_overrun_ratio: Some(0.8),
+            iteration_warmup: Some(5),
         };
         let payload = serde_json::to_vec(&metric).unwrap();
         let decoded: MetricRecord = serde_json::from_slice(&payload).unwrap();
@@ -169,6 +202,9 @@ mod tests {
             num_microbatches: 0,
             vp_stage: -1,
             call_index: 0,
+            expected_iteration_ms: None,
+            iteration_overrun_ratio: None,
+            iteration_warmup: None,
         };
         metric.job_id = "x".repeat(129);
         assert!(!metric.is_valid());
@@ -197,6 +233,9 @@ mod tests {
         assert_eq!(decoded.detection_method, "median_mad");
         assert!(decoded.robust_z_applied);
         assert_eq!(decoded.comparison_baseline, 0.0);
+        assert_eq!(decoded.expected_iteration_ms, None);
+        assert_eq!(decoded.iteration_overrun_ratio, None);
+        assert_eq!(decoded.iteration_warmup, None);
     }
 
     #[test]
@@ -214,5 +253,24 @@ mod tests {
         assert_eq!(decoded.num_microbatches, 0);
         assert_eq!(decoded.vp_stage, -1);
         assert_eq!(decoded.call_index, 0);
+        assert_eq!(decoded.expected_iteration_ms, None);
+        assert_eq!(decoded.iteration_overrun_ratio, None);
+        assert_eq!(decoded.iteration_warmup, None);
+    }
+
+    #[test]
+    fn validates_iteration_timing_configuration() {
+        let payload = br#"{
+            "schema_version":1,"job_id":"job","window_id":7,"timestamp_ns":9,
+            "hostname":"node","global_rank":0,"local_rank":0,"pp_rank":0,
+            "ep_rank":0,"expert_dp_rank":0,"model_layout_signature":"layout",
+            "region":"iteration_wall_time","elapsed_ms":46800.0,"work_units":0,
+            "provider":"host_wall_clock","iteration_id":7,
+            "expected_iteration_ms":26000.0,"iteration_overrun_ratio":0.8,
+            "iteration_warmup":5
+        }"#;
+        let decoded: MetricRecord = serde_json::from_slice(payload).unwrap();
+        assert!(decoded.is_valid());
+        assert!(decoded.is_iteration_timing());
     }
 }

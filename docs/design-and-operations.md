@@ -294,6 +294,9 @@ start hook 先把依赖等待排入 H2D stream，再记录 start Event，因此 
 | `work_units` | integer | numel、bytes 或 0；用于分析阶段归一化，不参与 CohortKey |
 | `provider` | string | `musa`、`cuda` 或测试 provider |
 | execution fields | integer | iteration、micro-batch、VP 和 call site |
+| `expected_iteration_ms` | optional float | 训练任务配置的理论 `train_step` 时间 |
+| `iteration_overrun_ratio` | optional float | 相对理论值允许超出的比例；0.80 表示允许超出 80% |
+| `iteration_warmup` | optional integer | 不上报 iteration timing 的预热轮数 |
 
 Rust 协议层拒绝非法 schema、空 job/host/region、超长 region/layout、非有限或负 elapsed time。
 
@@ -483,6 +486,47 @@ job_id + hostname + global_rank + region
 
 这里使用“连续已观测窗口”而不是要求 `window_id + 1`，因为 rank 侧允许 `sample_every_windows > 1`。UDP 丢包和主动降采样在协议层无法完全区分，因此告警必须同时关注 `cohort_received / cohort_expected`。
 
+### 11.6 作业级迭代影响门控
+
+设置 `MCORE_STRAGGLER_EXPECTED_ITERATION_MS` 后，外置 patch 额外包装
+`megatron.training.training.train_step()`。只有 global rank 0 使用
+`time.perf_counter_ns()` 记录主机墙钟耗时；不插入 accelerator Event、collective、
+barrier 或 `synchronize()`。成功返回的每个非预热 iteration 立即通过现有非阻塞 UDS
+链路发送一条 `region=iteration_wall_time` 的 MetricRecord。异常退出的未完成
+`train_step()` 不上报完整迭代时间。
+
+Analyzer 使用任务随记录携带的理论值和允许超出比例计算：
+
+```text
+overrun_ratio = actual_iteration_ms / expected_iteration_ms - 1
+slow          = overrun_ratio >= configured_overrun_ratio
+```
+
+例如理论值 26000 ms、允许超出 0.80 时，实际值必须达到 46800 ms 才进入慢迭代
+状态。理论值配置在训练任务而不是 Analyzer 上，因此同一个 Analyzer 能同时接收
+不同模型和 JOB_ID。
+
+rank 相对检测与作业影响采用以下组合：
+
+| 迭代影响 | rank 证据 | 动作 |
+| --- | --- | --- |
+| 正常 | 有或无 | 输出 timing/NodeAlert JSON，不发送迭代钉钉通知 |
+| 严重变慢 | 有 | 输出 slowdown，附按估算额外耗时排序的 Top-K |
+| 严重变慢 | 无 | 输出 slowdown，标记未定位并提示排查通信、数据和 optimizer |
+
+Analyzer 会为同一 `JOB_ID + iteration_id` 暂存 timing 和候选，允许两类 UDP 记录乱序
+到达。收到慢 iteration 后默认等待 5 秒再通知，使对应 cohort 有时间 finalize。
+候选不要求已经形成 NodeAlert；所有 ratio 大于 1 的样本都可进入 Top-K。
+`high_confidence=true` 才表示它同时满足 ratio、robust-z 和连续坏窗口门槛。
+单位工作量候选的估算额外耗时为
+`elapsed_ms - comparison_baseline * work_units`，原始耗时模式为
+`elapsed_ms - comparison_baseline`。
+
+未设置理论迭代时间时不安装计时 hook，NodeAlert 保持原来的直接通知行为。iteration
+状态同样具有 TTL 和硬容量上限；stats 的 `iteration_gate` 给出正常/慢迭代、候选抑制和
+有/无高置信度定位的通知计数。`train_step()` 计时覆盖 forward、backward 和 optimizer，
+不包含其外部的 evaluation、checkpoint 保存或日志处理。
+
 ## 12. 11904 卡拓扑计算
 
 对 `tp1-pp31-ep8-cp1`：
@@ -589,6 +633,9 @@ python -m megatron_straggler_patch.launcher \
 | `MCORE_STRAGGLER_QUEUE_CAPACITY` | `32` | 32–128 | rank pending Event 上限 |
 | `MCORE_STRAGGLER_SAMPLE_EVERY_WINDOWS` | `1` | 先 1 后调高 | 采样窗口步长 |
 | `MCORE_STRAGGLER_EVENT_TIMEOUT_SECONDS` | `30` | 大于最长正常 step | Event 等待超时 |
+| `MCORE_STRAGGLER_EXPECTED_ITERATION_MS` | 空 | 按稳定训练基线设置 | 理论 `train_step()` 时间；设置后启用迭代门控 |
+| `MCORE_STRAGGLER_ITERATION_OVERRUN_RATIO` | `0.80` | 按业务容忍度设置 | 允许相对理论值超出的比例 |
+| `MCORE_STRAGGLER_ITERATION_WARMUP` | `5` | 覆盖启动抖动 | 跳过的初始 iteration 数 |
 | `MCORE_STRAGGLER_COMPAT_CONTEXT_REGION` | 空 | 通常不要设置 | 恢复包含通信的旧 context 计时 |
 | `MCORE_STRAGGLER_EXTRA_HOOKS` | 空 | 谨慎使用 | JSON 额外 hook 配置 |
 
@@ -624,6 +671,10 @@ python -m megatron_straggler_patch.launcher \
 | `--rank-history-ttl-ms` | 1800000 | history 无更新后的 TTL |
 | `--job-idle-ttl-ms` | 3600000 | job 无数据后的整体清理 TTL |
 | `--state-gc-interval-ms` | 1000 | 状态 GC 周期 |
+| `--max-iteration-states` | 50000 | `JOB_ID + iteration_id` 门控状态硬上限 |
+| `--iteration-state-ttl-ms` | 300000 | timing/候选关联状态 TTL |
+| `--iteration-correlation-wait-ms` | 5000 | 慢 iteration 等待候选乱序到达的时间 |
+| `--iteration-top-k` | 3 | slowdown 告警最多携带的候选数 |
 
 应保证 `required_bad_windows <= history_windows`，否则告警条件永远无法满足。
 当 `expected-per-cohort=2` 时，`min-samples` 必须为 2，防止单条残缺
@@ -638,7 +689,8 @@ cohort 被分析并重置 rank 的连续坏历史。
 使用 Median+MAD。两样本方法的统计证据仍弱于 DP30 等大 cohort，必须依靠连续
 窗口、注入演练和误报预算验证，不能把小规模验收参数直接外推到数千卡训练。
 
-当前实现仍使用固定阈值和严格连续坏观测，因此必须注意以下耦合：
+当前实现已有作业级理论 iteration 影响门控，但 rank 定位仍使用固定阈值和严格连续
+坏观测，因此必须注意以下耦合：
 
 - site 每经过 `num_microbatches` 个采样窗口轮换一次；
 - 不同层和调用点对降频、访存或通信异常的敏感度不同；
@@ -706,7 +758,8 @@ export MCORE_STRAGGLER_EXTRA_HOOKS='[
 - Event timeout 和 query failure 次数；
 - Agent 进程存活和 UDP 出站错误；
 - Analyzer 窗口数量、历史键数量和进程 RSS；
-- state 中四类状态的当前量/上限，以及 resource_counters 是否增长；
+- state 中五类状态的当前量/上限，以及 resource_counters 是否增长；
+- `iteration_gate` 中 timing、normal/slow、候选抑制及有/无高置信度定位计数；
 - 每 region 的 `cohorts_analyzed_raw`、`cohorts_analyzed_per_work_unit`、
   `cohorts_zero_work_units_fallback`、`cohorts_analyzed_median_mad` 和
   `cohorts_analyzed_pairwise_ratio`；
@@ -721,16 +774,18 @@ Analyzer 每次输出 straggler_analyzer_stats 时会 best-effort 读取 Linux /
 受保护环境文件或等价凭据系统注入，不要写进 Git、命令行参数和日志。Analyzer 使用
 HTTPS，并且不会在启动或错误日志中打印 URL。
 
-通知是 Analyzer 已输出 `NodeAlert` 后的附加动作，正文使用 `NodeAlert.job_id` 作为
-`JOB_ID`，同时带上节点/rank、region、分析模式、检测方法、原始及归一化耗时、ratio、
-robust-z、连续异常窗口、cohort 覆盖率和 execution fields。消息标题及正文都含“发现”，
-满足机器人的关键词安全设置。
+未设置理论迭代时间时，通知仍是 Analyzer 输出 `NodeAlert` 后的附加动作。设置理论值
+后，NodeAlert 只作为定位证据：正常 iteration 不发钉钉；严重变慢的 iteration 发送一条
+job 级通知，带实际/理论耗时、超出比例和 Top-K hostname/rank/region。没有候选时也会
+通知并标记“未定位”，避免通信、数据或 optimizer 类退化静默。消息标题及正文都含
+“发现”，满足机器人的关键词安全设置。
 
 发送路径与检测路径隔离：检测线程只向 256 条有界 Tokio channel 执行非阻塞
 `try_send`，HTTP 由单独 worker 处理；队列满或 worker 关闭时只丢通知，不丢 JSON
 告警，也不回压 Agent/训练。HTTP 请求超时 10 秒，失败最多再重试两次，退避为
-500 ms 和 1500 ms。相同 `(JOB_ID, hostname, global_rank, region, alert_type)` 默认
-300 秒最多入队发送一次，可用以下变量调整，设为 0 可关闭冷却：
+500 ms 和 1500 ms。旧 NodeAlert 按
+`(JOB_ID, hostname, global_rank, region, alert_type)` 冷却，iteration slowdown 按
+`JOB_ID` 冷却。可用以下变量调整，设为 0 可关闭冷却：
 
 ```bash
 export STRAGGLER_DINGTALK_WEBHOOK='https://oapi.dingtalk.com/robot/send?access_token=<secret>'
@@ -760,6 +815,8 @@ export STRAGGLER_DINGTALK_COOLDOWN_SECONDS=300
 | `local_expert_compute` 单位工作量回退增长 | 某些 rank 上报 `work_units=0` | 检查 token 工作量提取与 hook 输入 |
 | Agent 拒绝 socket 路径 | 路径已被普通文件/符号链接占用 | 检查配置，不要手工强删未知文件 |
 | 不产生连续告警 | `required_bad_windows` 太高或历史容量太小 | 检查两个参数及正常窗口是否中断 streak |
+| 没有 iteration timing | 未配置理论值、train_step hook skipped、rank0 UDS 丢包 | 检查三个 iteration 环境变量、capability report 和 rank0 stats |
+| slowdown 无 rank 候选 | 瓶颈可能在通信、数据、optimizer，或计算 cohort 尚未完成 | 检查 Top-K 等待时间、覆盖率及外部遥测 |
 | CUDA Graph 下无 compute 指标 | replay 不再执行 Python wrapper | 改用 graph 内 Event 或 graph 外稳定边界 |
 | Event timeout 增长 | step 太长、设备异常或 report 推进不足 | 调大超时并检查设备与训练进度 |
 
@@ -832,7 +889,7 @@ python python/tools/x1w_musa_probe.py
 - Agent 会拒绝删除非 socket 路径；
 - UDP 无鉴权，网络侧必须限制发送源；
 - Analyzer 仍是单进程内存状态，应监控周期统计中的 state.rss_kib 和各状态使用率；
-- pending、墓碑、rank history 和活跃 job 均有默认硬上限及 TTL；达到容量时淘汰最旧观测状态并累计 resource_counters；
+- pending、墓碑、rank history、iteration gate 和活跃 job 均有默认硬上限及 TTL；达到容量时淘汰最旧观测状态并累计 resource_counters；
 - 训练 rank 队列满时丢指标，不得通过扩大到无界队列解决；
 - Analyzer/Agent 应限制 CPU 与内存，避免争用训练资源。
 
@@ -840,7 +897,7 @@ python python/tools/x1w_musa_probe.py
 
 建议按优先级推进：
 
-1. 增加 warm-up/shadow、候选判定日志和自动阈值校准；
+1. 在已有 iteration warm-up/候选日志之上增加 shadow 模式和自动阈值校准；
 2. 用 K-of-N、EWMA 或 CUSUM 替代与 site 轮转耦合的严格连续 streak；
 3. 增加告警状态机、去重、冷却、恢复事件和作业级误报预算；
 4. 增加显式 job-end 协议，使作业结束后无需等待空闲 TTL；
