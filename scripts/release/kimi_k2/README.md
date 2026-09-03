@@ -38,6 +38,19 @@ Logs default to `$OUTPUT_DIR/straggler-logs/$JOB_ID`, or to
 - `STRAGGLER_DINGTALK_WEBHOOK` (optional; inject the robot URL through a Secret)
 - `STRAGGLER_DINGTALK_COOLDOWN_SECONDS` (default 300; 0 disables cooldown)
 
+To make rank-level detection auxiliary evidence for a job-level slowdown, set the
+following variables in the training container before sourcing the installer:
+
+- `MCORE_STRAGGLER_EXPECTED_ITERATION_MS` (for example `26000`; unset disables the gate)
+- `MCORE_STRAGGLER_ITERATION_OVERRUN_RATIO` (default `0.80`)
+- `MCORE_STRAGGLER_ITERATION_WARMUP` (default `5`)
+
+With an expected time of 26000 ms and an overrun ratio of 0.80, only a successful
+`train_step()` taking at least 46800 ms opens the DingTalk gate. Rank candidates are
+then attached as Top-K evidence; a slow iteration without a candidate is still
+reported as an unlocalized job-level slowdown. Normal iterations and rank candidates
+continue to appear in Analyzer JSON output without producing DingTalk notifications.
+
 Only the rank-0 process starts Analyzer, and it inherits these variables from the
 sourced installer. Do not put the webhook value in the release archive or training
 script. DingTalk delivery is asynchronous and does not block Analyzer's UDP loop.
