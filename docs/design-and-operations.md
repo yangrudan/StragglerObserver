@@ -532,12 +532,16 @@ job_id + hostname + global_rank + region
 
 ### 11.6 作业级迭代影响门控
 
-设置 `MCORE_STRAGGLER_EXPECTED_ITERATION_MS` 后，外置 patch 额外包装
-`megatron.training.training.train_step()`。只有 global rank 0 使用
-`time.perf_counter_ns()` 记录主机墙钟耗时；不插入 accelerator Event、collective、
-barrier 或 `synchronize()`。成功返回的每个非预热 iteration 立即通过现有非阻塞 UDS
-链路发送一条 `region=iteration_wall_time` 的 MetricRecord。异常退出的未完成
-`train_step()` 不上报完整迭代时间。
+设置 `MCORE_STRAGGLER_EXPECTED_ITERATION_MS` 后，通用适配包装
+`megatron.training.training.train_step()`。X1W Kimi 的 `train()` 使用模块局部
+`musa_patch.training.train_step()`，平台适配器也会包装这个实际调用入口。只有 global
+rank 0 使用 `time.perf_counter_ns()` 记录主机墙钟耗时；不插入 accelerator Event、
+collective、barrier 或新的 `synchronize()`。
+
+当前 X1W 循环在 `train_step()` 前后已经调用 `torch.musa.synchronize()`。适配器在
+module-local `train_step` 入口开始，在现有 post-step synchronize 返回后结束并立即通过
+非阻塞 UDS 发送 `region=iteration_wall_time`，因此包含设备完成时间但不改变原训练同步
+语义。其他平台在 `train_step()` 成功返回时结束计时。异常退出的未完成 step 不上报。
 
 Analyzer 使用任务随记录携带的理论值和允许超出比例计算：
 
@@ -677,7 +681,7 @@ python -m megatron_straggler_patch.launcher \
 | `MCORE_STRAGGLER_QUEUE_CAPACITY` | `32` | 32–128 | rank pending Event 上限 |
 | `MCORE_STRAGGLER_SAMPLE_EVERY_WINDOWS` | `1` | 先 1 后调高 | 采样窗口步长 |
 | `MCORE_STRAGGLER_EVENT_TIMEOUT_SECONDS` | `30` | 大于最长正常 step | Event 等待超时 |
-| `MCORE_STRAGGLER_EXPECTED_ITERATION_MS` | 空 | 按稳定训练基线设置 | 理论 `train_step()` 时间；设置后启用迭代门控 |
+| `MCORE_STRAGGLER_EXPECTED_ITERATION_MS` | 空 | 按稳定训练基线设置 | 理论 `train_step()` 时间，单位 ms；7 秒填写 `7000`；设置后启用迭代门控 |
 | `MCORE_STRAGGLER_ITERATION_OVERRUN_RATIO` | `0.80` | 按业务容忍度设置 | 允许相对理论值超出的比例 |
 | `MCORE_STRAGGLER_ITERATION_WARMUP` | `5` | 覆盖启动抖动 | 跳过的初始 iteration 数 |
 | `MCORE_STRAGGLER_COMPAT_CONTEXT_REGION` | 空 | 通常不要设置 | 恢复包含通信的旧 context 计时 |
@@ -859,7 +863,7 @@ export STRAGGLER_DINGTALK_COOLDOWN_SECONDS=300
 | `local_expert_compute` 单位工作量回退增长 | 某些 rank 上报 `work_units=0` | 检查 token 工作量提取与 hook 输入 |
 | Agent 拒绝 socket 路径 | 路径已被普通文件/符号链接占用 | 检查配置，不要手工强删未知文件 |
 | 不产生连续告警 | `required_bad_windows` 太高或历史容量太小 | 检查两个参数及正常窗口是否中断 streak |
-| 没有 iteration timing | 未配置理论值、train_step hook skipped、rank0 UDS 丢包 | 检查三个 iteration 环境变量、capability report 和 rank0 stats |
+| 没有 iteration timing | 未配置理论值、实际 train_step 入口未包装、rank0 UDS 丢包 | 检查三个 iteration 环境变量、capability 中 Megatron/X1W train_step 状态和 rank0 stats |
 | slowdown 无 rank 候选 | 瓶颈可能在通信、数据、optimizer，或计算 cohort 尚未完成 | 检查 Top-K 等待时间、覆盖率及外部遥测 |
 | CUDA Graph 下无 compute 指标 | replay 不再执行 Python wrapper | 改用 graph 内 Event 或 graph 外稳定边界 |
 | Event timeout 增长 | step 太长、设备异常或 report 推进不足 | 调大超时并检查设备与训练进度 |

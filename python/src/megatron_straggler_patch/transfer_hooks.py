@@ -79,6 +79,22 @@ def _tensor_bytes(tensor: Any) -> int:
 
 
 def _is_accelerator_tensor(tensor: Any) -> bool:
+    # X1W's Transformer Engine compatibility layer rewrites Tensor.is_cuda to
+    # return True even for CPU tensors. Prefer the real device type so batch
+    # inputs are not mistaken for already-resident accelerator tensors.
+    try:
+        device = getattr(tensor, "device", None)
+        device_type = device if isinstance(device, str) else getattr(device, "type", None)
+        if isinstance(device_type, str):
+            device_type = device_type.split(":", 1)[0].lower()
+            if device_type == "cpu":
+                return False
+            if device_type in {"cuda", "musa", "xpu", "npu", "privateuseone"}:
+                return True
+    except Exception:
+        pass
+
+    # Older/fake tensor implementations may not expose ``device.type``.
     for attribute in ("is_musa", "is_cuda"):
         try:
             if bool(getattr(tensor, attribute, False)):

@@ -2,8 +2,9 @@ import contextlib
 import sys
 import types
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
+from megatron_straggler_patch.iteration import IterationTimingConfig
 from megatron_straggler_patch.platforms.x1w_musa import (
     LEGACY_X1W_CHECKPOINT_CLASS,
     MEGATRON_CHECKPOINT_CLASS,
@@ -11,6 +12,7 @@ from megatron_straggler_patch.platforms.x1w_musa import (
     _checkpoint_bytes,
     _optimizer_bytes,
     _wrap_checkpoint_preload,
+    _wrap_musa_iteration_timing,
     _wrap_optimizer_h2d_registration,
 )
 
@@ -77,6 +79,39 @@ class FakeDetector:
 
 
 class TestX1WMusaAdapter(unittest.TestCase):
+    def test_musa_iteration_finishes_at_existing_post_step_sync(self):
+        owner = types.SimpleNamespace(train_step=lambda value: value + 1)
+
+        class SyncOwner:
+            def __init__(self):
+                self.calls = 0
+
+            def synchronize(self):
+                self.calls += 1
+
+        synchronize_owner = SyncOwner()
+        detector = MagicMock(enabled=True, my_rank=0)
+        with patch("megatron_straggler_patch.platforms.x1w_musa.get_detector", return_value=detector,), patch(
+            "megatron_straggler_patch.platforms.x1w_musa._current_iteration",
+            return_value=8,
+        ), patch(
+            "megatron_straggler_patch.platforms.x1w_musa.time.perf_counter_ns",
+            side_effect=[2_000_000_000, 2_250_000_000],
+        ):
+            self.assertTrue(
+                _wrap_musa_iteration_timing(
+                    owner,
+                    synchronize_owner,
+                    IterationTimingConfig(7_000.0, 0.8, 5),
+                )
+            )
+            self.assertEqual(owner.train_step(3), 4)
+            detector.report_iteration.assert_not_called()
+            synchronize_owner.synchronize()
+
+        self.assertEqual(synchronize_owner.calls, 1)
+        detector.report_iteration.assert_called_once_with(8, 250.0)
+
     def test_checkpoint_targets_cover_current_megatron_and_legacy_x1w(self):
         self.assertEqual(
             X1W_CHECKPOINT_CLASSES,

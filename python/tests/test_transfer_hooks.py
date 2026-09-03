@@ -12,9 +12,10 @@ from megatron_straggler_patch.transfer_hooks import (
 
 
 class FakeTensor:
-    def __init__(self, *, accelerator=False, elements=8, element_size=4):
+    def __init__(self, *, accelerator=False, elements=8, element_size=4, reported_is_cuda=None):
+        self.device = types.SimpleNamespace(type="musa" if accelerator else "cpu")
         self.is_musa = accelerator
-        self.is_cuda = accelerator
+        self.is_cuda = accelerator if reported_is_cuda is None else reported_is_cuda
         self.elements = elements
         self.bytes_per_element = element_size
 
@@ -77,7 +78,9 @@ class TestScopedTransferHooks(unittest.TestCase):
             ):
                 self.assertTrue(wrap_scoped_transfer_target(spec))
                 self.assertTrue(wrap_tensor_transfer_primitive(FakeTensor, "cuda"))
-                result, non_blocking = module.get_batch(FakeTensor())
+                # X1W Transformer Engine reports is_cuda=True even for this CPU
+                # source tensor; device.type must take precedence.
+                result, non_blocking = module.get_batch(FakeTensor(reported_is_cuda=True))
                 self.assertTrue(result.is_musa)
                 self.assertTrue(non_blocking)
 

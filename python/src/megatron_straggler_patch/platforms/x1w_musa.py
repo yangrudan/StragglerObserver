@@ -1,4 +1,4 @@
-"""Thin checkpoint and optimizer-transfer adapter for the X1W MUSA platform."""
+"""Iteration and transfer adapters for the X1W MUSA platform."""
 
 from __future__ import annotations
 
@@ -6,9 +6,11 @@ import functools
 import importlib
 import sys
 import threading
+import time
 from typing import Any, Iterable
 
 from ..compat import StragglerDetector, get_detector
+from ..iteration import IterationTimingConfig
 from ..patch import install as install_generic
 from ..transfer_hooks import HYBRID_OPTIMIZER_CLASS as X1W_HYBRID_OPTIMIZER_CLASS
 from ..transfer_hooks import optimizer_bytes as _optimizer_bytes
@@ -22,6 +24,9 @@ LEGACY_X1W_CHECKPOINT_CLASS = "musa_patch.ckpt_torch_dist.filesystem_async:FileS
 X1W_CHECKPOINT_CLASSES = (MEGATRON_CHECKPOINT_CLASS, LEGACY_X1W_CHECKPOINT_CLASS)
 # Kept for import compatibility with earlier integrations.
 X1W_CHECKPOINT_CLASS = LEGACY_X1W_CHECKPOINT_CLASS
+MUSA_ITERATION_HOOK_PATH = "musa_patch.training:train_step"
+
+_iteration_timing_local = threading.local()
 
 
 def _checkpoint_bytes(write_buckets: Iterable[Any]) -> int:
@@ -85,6 +90,76 @@ def install_optimizer_h2d_hook() -> bool:
     return _wrap_optimizer_h2d_registration(_resolve_class(X1W_HYBRID_OPTIMIZER_CLASS))
 
 
+def _current_iteration() -> int:
+    try:
+        from megatron.training.global_vars import get_args
+
+        return int(getattr(get_args(), "curr_iteration", -1))
+    except Exception:
+        return -1
+
+
+def _wrap_musa_iteration_timing(owner: Any, synchronize_owner: Any, config: IterationTimingConfig) -> bool:
+    """Finish rank-zero iteration timing at X1W's existing post-step synchronization."""
+    original = getattr(owner, "train_step")
+    if getattr(original, "__low_overhead_straggler_musa_iteration_hook__", False):
+        return False
+
+    original_synchronize = getattr(synchronize_owner, "synchronize")
+    if getattr(original_synchronize, "__low_overhead_straggler_musa_iteration_sync__", False):
+        raise RuntimeError("MUSA iteration synchronize hook exists without train_step hook")
+
+    @functools.wraps(original_synchronize)
+    def synchronize_wrapped(*args: Any, **kwargs: Any):
+        try:
+            result = original_synchronize(*args, **kwargs)
+        except Exception:
+            _iteration_timing_local.pending = None
+            raise
+        pending = getattr(_iteration_timing_local, "pending", None)
+        if pending is not None:
+            _iteration_timing_local.pending = None
+            detector, iteration_id, started_ns = pending
+            elapsed_ms = (time.perf_counter_ns() - started_ns) / 1_000_000.0
+            detector.report_iteration(iteration_id, elapsed_ms)
+        return result
+
+    @functools.wraps(original)
+    def train_step_wrapped(*args: Any, **kwargs: Any):
+        detector = get_detector()
+        iteration_id = _current_iteration()
+        should_measure = detector.enabled and detector.my_rank == 0 and iteration_id >= config.warmup_iterations
+        if not should_measure:
+            return original(*args, **kwargs)
+        _iteration_timing_local.pending = None
+        started_ns = time.perf_counter_ns()
+        try:
+            result = original(*args, **kwargs)
+        except Exception:
+            _iteration_timing_local.pending = None
+            raise
+        # musa_patch.training.train() immediately calls torch.musa.synchronize()
+        # after train_step. Defer the finish timestamp to that existing sync so
+        # device work is included without adding another synchronization.
+        _iteration_timing_local.pending = (detector, iteration_id, started_ns)
+        return result
+
+    synchronize_wrapped.__low_overhead_straggler_musa_iteration_sync__ = True
+    synchronize_wrapped.__low_overhead_straggler_original__ = original_synchronize
+    train_step_wrapped.__low_overhead_straggler_musa_iteration_hook__ = True
+    train_step_wrapped.__low_overhead_straggler_original__ = original
+    setattr(synchronize_owner, "synchronize", synchronize_wrapped)
+    setattr(owner, "train_step", train_step_wrapped)
+    return True
+
+
+def install_musa_iteration_timing_hook(config: IterationTimingConfig) -> bool:
+    """Install timing on the module-local train_step called by X1W's train loop."""
+    owner = importlib.import_module("musa_patch.training")
+    torch = importlib.import_module("torch")
+    return _wrap_musa_iteration_timing(owner, torch.musa, config)
+
+
 def _repair_stimer_globals(detector: StragglerDetector) -> dict[str, str]:
     results: dict[str, str] = {}
     for module_name in ("megatron.training.training", "musa_patch.training"):
@@ -113,6 +188,16 @@ def install() -> dict[str, str]:
         results = install_generic()
         detector = get_detector()
         results.update(_repair_stimer_globals(detector))
+        try:
+            iteration_timing = IterationTimingConfig.from_environment()
+            if iteration_timing is None:
+                results[MUSA_ITERATION_HOOK_PATH] = "disabled:expected-iteration-ms-unset"
+            else:
+                results[MUSA_ITERATION_HOOK_PATH] = (
+                    "installed" if install_musa_iteration_timing_hook(iteration_timing) else "already-installed"
+                )
+        except Exception as exc:
+            results[MUSA_ITERATION_HOOK_PATH] = f"skipped:{type(exc).__name__}"
         for checkpoint_class in X1W_CHECKPOINT_CLASSES:
             capability = checkpoint_class + ".preload_tensors"
             try:

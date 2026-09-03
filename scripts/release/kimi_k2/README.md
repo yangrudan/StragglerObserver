@@ -55,7 +55,8 @@ Logs default to `$OUTPUT_DIR/straggler-logs/$JOB_ID`, or to
 To make rank-level detection auxiliary evidence for a job-level slowdown, set the
 following variables in the training container before sourcing the installer:
 
-- `MCORE_STRAGGLER_EXPECTED_ITERATION_MS` (for example `26000`; unset disables the gate)
+- `MCORE_STRAGGLER_EXPECTED_ITERATION_MS` (milliseconds; use `7000` for 7 seconds;
+  unset disables the gate)
 - `MCORE_STRAGGLER_ITERATION_OVERRUN_RATIO` (default `0.80`)
 - `MCORE_STRAGGLER_ITERATION_WARMUP` (default `5`)
 
@@ -64,6 +65,11 @@ With an expected time of 26000 ms and an overrun ratio of 0.80, only a successfu
 then attached as Top-K evidence; a slow iteration without a candidate is still
 reported as an unlocalized job-level slowdown. Normal iterations and rank candidates
 continue to appear in Analyzer JSON output without producing DingTalk notifications.
+
+The X1W adapter instruments the module-local `musa_patch.training.train_step()` used
+by the real training loop. It finishes timing after that loop's existing post-step
+`torch.musa.synchronize()`, so device completion is included without adding another
+synchronization.
 
 Only the rank-0 process starts Analyzer, and it inherits these variables from the
 sourced installer. Do not put the webhook value in the release archive or training

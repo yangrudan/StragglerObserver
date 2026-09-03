@@ -249,7 +249,9 @@ python -m megatron_straggler_patch.x1w_launcher \
 Event 直接包围实际 Tensor 原语，所以 `batch_h2d` 不包含 dataset `next()` 或函数后续
 的 TP broadcast。`work_units` 是被采样源 tensor 的字节数；同一 region 每个窗口仍只
 记录一对 Event，并通过 micro-batch/site 轮转覆盖重复调用。作用域外的 Tensor 方法只
-执行一次 `ContextVar` 空值判断，不创建 Event、不计算字节数，也不改变返回值。
+执行一次 `ContextVar` 空值判断，不创建 Event、不计算字节数，也不改变返回值。CPU 与
+accelerator 的判定优先使用真实 `tensor.device.type`；不能依赖 X1W Transformer Engine
+重写后对 CPU tensor 也返回 `True` 的 `Tensor.is_cuda`。
 
 `checkpoint_d2h` 同时尝试当前 Megatron 的
 `megatron.core.dist_checkpointing.strategies.filesystem_async.FileSystemWriterAsync`
@@ -319,7 +321,7 @@ export MCORE_STRAGGLER_EXTRA_HOOKS='[
 ECC、PCIe/NUMA 等硬件遥测。
 
 设置 `MCORE_STRAGGLER_EXPECTED_ITERATION_MS` 后，Analyzer 每轮额外输出一条
-job 级计时记录：
+job 级计时记录。变量单位是毫秒，例如 7 秒必须填写 `7000`，不能填写 `7`：
 
 ```json
 {"schema_version":1,"event":"straggler_iteration_timing","job_id":"123","iteration_id":1901,"actual_iteration_ms":48200.0,"expected_iteration_ms":26000.0,"overrun_ratio":0.8538,"overrun_threshold":0.8,"slow":true}
@@ -331,6 +333,11 @@ job 级计时记录：
 overrun_ratio = actual_iteration_ms / expected_iteration_ms - 1
 slow = overrun_ratio >= configured_overrun_ratio
 ```
+
+通用 Megatron 包装 `megatron.training.training.train_step()`。X1W Kimi 的训练循环实际
+调用模块局部的 `musa_patch.training.train_step()`，因此平台适配器额外包装该入口，并
+在训练循环本来就会执行的 post-step `torch.musa.synchronize()` 返回后结束计时。这个
+实现包含已提交的设备工作，但不会新增一次同步。
 
 慢迭代会等待默认 5 秒关联乱序到达的计算样本，然后输出
 `straggler_iteration_slowdown`。其中 `candidates` 是按估算额外耗时排序的 Top-K，
