@@ -18,7 +18,8 @@ contain it. Set `MCORE_STRAGGLER_AUTO_ENABLE=0` to suppress this behavior.
 For current Kimi-K2/DeepEP jobs the patch samples these production transfer
 paths in addition to compute regions:
 
-- `batch_h2d`: CPU batch tensor `.cuda()`/`.musa()` calls inside
+- `batch_h2d`: CPU batch tensor `.cuda()`/`.musa()` calls inside the current
+  `megatron.core.utils` or legacy `megatron.training.utils`
   `get_batch_on_this_tp_rank()`;
 - `deepep_metadata_d2h`: DeepEP token-count `.item()`;
 - `expert_metadata_d2h`: Grouped/Sequential Expert token-count `.tolist()`;
@@ -65,6 +66,8 @@ With an expected time of 26000 ms and an overrun ratio of 0.80, only a successfu
 then attached as Top-K evidence; a slow iteration without a candidate is still
 reported as an unlocalized job-level slowdown. Normal iterations and rank candidates
 continue to appear in Analyzer JSON output without producing DingTalk notifications.
+When no candidate is high confidence, the notification explicitly says the root cause
+is unlocalized and labels Top-K entries as weak correlations rather than causes.
 
 The X1W adapter instruments the module-local `musa_patch.training.train_step()` used
 by the real training loop. It finishes timing after that loop's existing post-step

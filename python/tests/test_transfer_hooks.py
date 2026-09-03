@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import patch
 
 from megatron_straggler_patch.transfer_hooks import (
+    SCOPED_TRANSFER_HOOKS,
     ScopedTransferHook,
     wrap_scoped_transfer_target,
     wrap_tensor_transfer_primitive,
@@ -60,6 +61,20 @@ class FakeDetector:
 
 
 class TestScopedTransferHooks(unittest.TestCase):
+    def test_batch_scope_covers_current_and_legacy_megatron_paths(self):
+        paths = {
+            spec.path
+            for spec in SCOPED_TRANSFER_HOOKS
+            if spec.region == "batch_h2d"
+        }
+        self.assertEqual(
+            paths,
+            {
+                "megatron.core.utils:get_batch_on_this_tp_rank",
+                "megatron.training.utils:get_batch_on_this_tp_rank",
+            },
+        )
+
     def test_batch_scope_measures_cpu_tensor_cuda_only_inside_target(self):
         module = types.ModuleType("_straggler_batch_transfer_fixture")
         module.get_batch = lambda tensor: tensor.cuda(non_blocking=True)

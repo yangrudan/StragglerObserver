@@ -31,6 +31,12 @@ class ScopedTransferHook:
 
 SCOPED_TRANSFER_HOOKS = (
     ScopedTransferHook(
+        "megatron.core.utils:get_batch_on_this_tp_rank",
+        "batch_h2d",
+        ("cuda", "musa"),
+        False,
+    ),
+    ScopedTransferHook(
         "megatron.training.utils:get_batch_on_this_tp_rank",
         "batch_h2d",
         ("cuda", "musa"),

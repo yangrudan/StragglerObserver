@@ -8,7 +8,8 @@ world collective、world barrier、设备同步或 rank 0 汇总，也不依赖 
 
 - `MLP.forward`：`mlp_compute`
 - `TEGroupedMLP.forward`：`local_expert_compute`
-- `get_batch_on_this_tp_rank()` 内的 `Tensor.cuda()/musa()`：`batch_h2d`
+- `megatron.core.utils`（新版）或 `megatron.training.utils`（旧版）的
+  `get_batch_on_this_tp_rank()` 内 `Tensor.cuda()/musa()`：`batch_h2d`
 - DeepEP `.item()`：`deepep_metadata_d2h`
 - Expert token-count `.tolist()`：`expert_metadata_d2h`
 - `ChunkOffloadHandler.offload`：`activation_d2h`
@@ -240,7 +241,8 @@ python -m megatron_straggler_patch.x1w_launcher \
 通用 hook 还会安装作用域传输探针。它不全局统计任意 `.cuda()`、`.item()` 或
 `.tolist()`；只有调用位于指定 Megatron 方法内时才尝试 claim：
 
-- `get_batch_on_this_tp_rank()` 内的 CPU tensor `.cuda()/musa()` 记为 `batch_h2d`；
+- 新版 `megatron.core.utils` 或旧版 `megatron.training.utils` 中
+  `get_batch_on_this_tp_rank()` 内的 CPU tensor `.cuda()/musa()` 记为 `batch_h2d`；
 - `_DeepepManager.get_permuted_hidden_states_by_experts()` 内的 `.item()` 记为
   `deepep_metadata_d2h`；
 - `TEGroupedMLP.forward()` 或 `SequentialMLP.forward()` 内的 `.tolist()` 记为
@@ -364,6 +366,9 @@ rank 检测条件的 `NodeAlert` 直接通知。配置理论迭代时间后，ra
 - iteration 正常：保留 JSON 候选，不发钉钉；
 - iteration 严重变慢且有候选：发送实际/理论耗时并附 Top-K hostname/rank/region；
 - iteration 严重变慢但无候选：仍发送 job 级告警，提示检查通信、数据或 optimizer。
+
+当慢迭代只有低置信度候选时，通知明确显示“根因未定位”，并把 Top-K 标为弱相关
+候选；这些候选仅用于后续排查，不表示对应 region 是慢迭代根因。
 
 消息标题和正文都含机器人关键词“发现”。iteration 通知按 JOB_ID 冷却，避免同一任务
 每轮连续刷屏。

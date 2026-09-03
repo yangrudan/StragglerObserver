@@ -398,9 +398,28 @@ fn build_iteration_payload(alert: &IterationSlowdownAlert) -> DingTalkPayload {
     ];
     if alert.candidates.is_empty() {
         lines.push(
-            "- 定位结果: 未发现可关联的计算慢节点；请继续检查通信、数据加载和 optimizer"
+            "- 定位结论: 根因未定位；未发现可关联的已采样 region，请继续检查通信、数据加载、传输和 optimizer"
                 .to_string(),
         );
+    } else if alert.high_confidence_candidates == 0 {
+        lines.push(
+            "- 定位结论: 根因未定位（高置信度候选=`0`）；以下仅为弱相关候选，不代表慢迭代由这些 region 导致"
+                .to_string(),
+        );
+        lines.push(format!("- 弱相关候选: Top `{}`", alert.candidates.len()));
+        for (index, candidate) in alert.candidates.iter().enumerate() {
+            lines.push(format!(
+                "  {}. 节点=`{}`, global_rank=`{}`, region=`{}`, ratio=`{:.3}`, 估算额外耗时=`{:.3} ms`, 连续坏窗口=`{}`, high_confidence=`{}`",
+                index + 1,
+                markdown_inline(&candidate.hostname),
+                candidate.global_rank,
+                markdown_inline(&candidate.region),
+                candidate.ratio,
+                candidate.estimated_excess_ms,
+                candidate.bad_windows,
+                candidate.high_confidence,
+            ));
+        }
     } else {
         lines.push(format!(
             "- 定位结果: Top `{}` 候选，高置信度=`{}`",
@@ -642,5 +661,54 @@ mod tests {
         assert!(payload.markdown.text.contains("实际=`48200.000 ms`"));
         assert!(payload.markdown.text.contains("global_rank=`10`"));
         assert!(payload.markdown.text.contains("high_confidence=`true`"));
+    }
+
+    #[test]
+    fn iteration_markdown_marks_low_confidence_candidates_as_unattributed() {
+        let node = alert();
+        let candidate = IterationCandidate {
+            hostname: node.hostname,
+            global_rank: node.global_rank,
+            local_rank: node.local_rank,
+            pp_rank: node.pp_rank,
+            ep_rank: node.ep_rank,
+            region: node.region,
+            window_id: node.window_id,
+            elapsed_ms: node.elapsed_ms,
+            work_units: node.work_units,
+            analysis_mode: node.analysis_mode,
+            detection_method: node.detection_method,
+            comparison_baseline: node.comparison_baseline,
+            ratio: 1.1,
+            robust_z: 1.0,
+            estimated_excess_ms: 0.1,
+            bad_windows: 0,
+            high_confidence: false,
+            microbatch_id: node.microbatch_id,
+            num_microbatches: node.num_microbatches,
+            vp_stage: node.vp_stage,
+            call_index: node.call_index,
+        };
+        let alert = IterationSlowdownAlert {
+            schema_version: 1,
+            event: "straggler_iteration_slowdown",
+            job_id: "job-123".into(),
+            iteration_id: 13,
+            actual_iteration_ms: 212.0,
+            expected_iteration_ms: 130.0,
+            overrun_ratio: 0.63,
+            overrun_threshold: 0.1,
+            high_confidence_candidates: 0,
+            candidates: vec![candidate],
+        };
+        let payload = build_payload(&DingTalkNotification::Iteration(Box::new(alert)));
+        assert!(payload.markdown.text.contains("定位结论: 根因未定位"));
+        assert!(payload.markdown.text.contains("仅为弱相关候选"));
+        assert!(payload
+            .markdown
+            .text
+            .contains("不代表慢迭代由这些 region 导致"));
+        assert!(payload.markdown.text.contains("弱相关候选: Top `1`"));
+        assert!(!payload.markdown.text.contains("定位结果: Top"));
     }
 }
