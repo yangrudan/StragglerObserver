@@ -386,7 +386,8 @@ HTTP 发送运行在独立 worker 中，Analyzer 检测主循环只做非阻塞 
 为 256 条；满时只丢弃通知，不影响 JSON 告警、指标接收或训练。单次请求超时 10 秒，
 失败后按 500 ms、1500 ms 退避重试。stats 的 `dingtalk` 对象会输出 `enabled`、
 `enqueued`、`sent`、`failed`、`suppressed_cooldown`、`dropped_queue_full` 和
-`dropped_queue_closed`。
+`dropped_queue_closed`。三次请求最终仍失败时会释放该通知的 cooldown reservation，
+同一告警 key 的后续通知可以立即重新入队；发送成功时才保留正常的 cooldown 抑制。
 
 ## 性能与失效边界
 

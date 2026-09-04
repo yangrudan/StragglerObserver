@@ -43,10 +43,10 @@ pub(crate) struct DingTalkCountersSnapshot {
 }
 
 pub(crate) struct DingTalkNotifier {
-    sender: Option<mpsc::Sender<DingTalkNotification>>,
+    sender: Option<mpsc::Sender<QueuedNotification>>,
     counters: Arc<DingTalkCounters>,
     cooldown: Duration,
-    cooldown_state: Mutex<CooldownState>,
+    cooldown_state: Arc<Mutex<CooldownState>>,
 }
 
 impl DingTalkNotifier {
@@ -75,8 +75,15 @@ impl DingTalkNotifier {
             .build()
             .context("build DingTalk HTTP client")?;
         let counters = Arc::new(DingTalkCounters::default());
+        let cooldown_state = Arc::new(Mutex::new(CooldownState::new()));
         let (sender, receiver) = mpsc::channel(QUEUE_CAPACITY);
-        tokio::spawn(run_worker(client, webhook, receiver, Arc::clone(&counters)));
+        tokio::spawn(run_worker(
+            client,
+            webhook,
+            receiver,
+            Arc::clone(&counters),
+            Arc::clone(&cooldown_state),
+        ));
         eprintln!(
             "straggler-analyzer dingtalk_enabled=true cooldown_seconds={} queue_capacity={}",
             cooldown.as_secs(),
@@ -86,7 +93,7 @@ impl DingTalkNotifier {
             sender: Some(sender),
             counters,
             cooldown,
-            cooldown_state: Mutex::new(CooldownState::new()),
+            cooldown_state,
         })
     }
 
@@ -95,7 +102,7 @@ impl DingTalkNotifier {
             sender: None,
             counters: Arc::new(DingTalkCounters::default()),
             cooldown: Duration::ZERO,
-            cooldown_state: Mutex::new(CooldownState::new()),
+            cooldown_state: Arc::new(Mutex::new(CooldownState::new())),
         }
     }
 
@@ -152,32 +159,26 @@ impl DingTalkNotifier {
                 reserved_at = Some(now);
             }
         }
-        match sender.try_send(notification) {
+        let queued = QueuedNotification {
+            notification,
+            cooldown_key: key.clone(),
+            cooldown_reserved_at: reserved_at,
+        };
+        match sender.try_send(queued) {
             Ok(()) => {
                 self.counters.enqueued.fetch_add(1, Ordering::Relaxed);
             }
             Err(mpsc::error::TrySendError::Full(_)) => {
-                self.release_cooldown_reservation(&key, reserved_at);
+                release_cooldown_reservation(&self.cooldown_state, &key, reserved_at);
                 self.counters
                     .dropped_queue_full
                     .fetch_add(1, Ordering::Relaxed);
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
-                self.release_cooldown_reservation(&key, reserved_at);
+                release_cooldown_reservation(&self.cooldown_state, &key, reserved_at);
                 self.counters
                     .dropped_queue_closed
                     .fetch_add(1, Ordering::Relaxed);
-            }
-        }
-    }
-
-    fn release_cooldown_reservation(&self, key: &AlertKey, reserved_at: Option<Instant>) {
-        let Some(reserved_at) = reserved_at else {
-            return;
-        };
-        if let Ok(mut state) = self.cooldown_state.lock() {
-            if state.last_enqueued.get(key) == Some(&reserved_at) {
-                state.last_enqueued.remove(key);
             }
         }
     }
@@ -199,6 +200,13 @@ impl DingTalkNotifier {
 enum DingTalkNotification {
     Node(Box<NodeAlert>),
     Iteration(Box<IterationSlowdownAlert>),
+}
+
+#[derive(Clone, Debug)]
+struct QueuedNotification {
+    notification: DingTalkNotification,
+    cooldown_key: AlertKey,
+    cooldown_reserved_at: Option<Instant>,
 }
 
 impl DingTalkNotification {
@@ -264,23 +272,44 @@ impl CooldownState {
     }
 }
 
+fn release_cooldown_reservation(
+    cooldown_state: &Mutex<CooldownState>,
+    key: &AlertKey,
+    reserved_at: Option<Instant>,
+) {
+    let Some(reserved_at) = reserved_at else {
+        return;
+    };
+    if let Ok(mut state) = cooldown_state.lock() {
+        if state.last_enqueued.get(key) == Some(&reserved_at) {
+            state.last_enqueued.remove(key);
+        }
+    }
+}
+
 async fn run_worker(
     client: Client,
     webhook: Url,
-    mut receiver: mpsc::Receiver<DingTalkNotification>,
+    mut receiver: mpsc::Receiver<QueuedNotification>,
     counters: Arc<DingTalkCounters>,
+    cooldown_state: Arc<Mutex<CooldownState>>,
 ) {
-    while let Some(notification) = receiver.recv().await {
-        let payload = build_payload(&notification);
+    while let Some(queued) = receiver.recv().await {
+        let payload = build_payload(&queued.notification);
         match send_notification(&client, &webhook, &payload).await {
             Ok(()) => {
                 counters.sent.fetch_add(1, Ordering::Relaxed);
             }
             Err(reason) => {
+                release_cooldown_reservation(
+                    &cooldown_state,
+                    &queued.cooldown_key,
+                    queued.cooldown_reserved_at,
+                );
                 counters.failed.fetch_add(1, Ordering::Relaxed);
                 eprintln!(
                     "straggler-analyzer dingtalk_notification_failed {} reason={}",
-                    notification.failure_context(),
+                    queued.notification.failure_context(),
                     reason
                 );
             }
@@ -550,14 +579,14 @@ mod tests {
     fn notifier_with_capacity(
         capacity: usize,
         cooldown: Duration,
-    ) -> (DingTalkNotifier, mpsc::Receiver<DingTalkNotification>) {
+    ) -> (DingTalkNotifier, mpsc::Receiver<QueuedNotification>) {
         let (sender, receiver) = mpsc::channel(capacity);
         (
             DingTalkNotifier {
                 sender: Some(sender),
                 counters: Arc::new(DingTalkCounters::default()),
                 cooldown,
-                cooldown_state: Mutex::new(CooldownState::new()),
+                cooldown_state: Arc::new(Mutex::new(CooldownState::new())),
             },
             receiver,
         )
@@ -592,10 +621,30 @@ mod tests {
         assert_eq!(counters.enqueued, 2);
         assert_eq!(counters.dropped_queue_full, 1);
         assert_eq!(counters.suppressed_cooldown, 0);
-        let DingTalkNotification::Node(received) = receiver.try_recv().unwrap() else {
+        let DingTalkNotification::Node(received) = receiver.try_recv().unwrap().notification else {
             panic!("expected node alert");
         };
         assert_eq!(received.global_rank, second.global_rank);
+    }
+
+    #[test]
+    fn failed_send_releases_cooldown_reservation_for_next_alert() {
+        let (notifier, mut receiver) = notifier_with_capacity(2, Duration::from_secs(300));
+        let alert = alert();
+        notifier.enqueue(&alert);
+
+        let failed = receiver.try_recv().unwrap();
+        release_cooldown_reservation(
+            &notifier.cooldown_state,
+            &failed.cooldown_key,
+            failed.cooldown_reserved_at,
+        );
+        notifier.enqueue(&alert);
+
+        let counters = notifier.snapshot();
+        assert_eq!(counters.enqueued, 2);
+        assert_eq!(counters.suppressed_cooldown, 0);
+        assert!(receiver.try_recv().is_ok());
     }
 
     #[test]

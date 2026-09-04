@@ -54,6 +54,10 @@ Logs default to `$OUTPUT_DIR/straggler-logs/$JOB_ID`, or to
 - `STRAGGLER_DINGTALK_WEBHOOK` (optional; inject the robot URL through a Secret)
 - `STRAGGLER_DINGTALK_COOLDOWN_SECONDS` (default 300; 0 disables cooldown)
 
+DingTalk delivery runs in an asynchronous worker and makes at most three HTTP attempts. If all
+attempts fail, the worker releases that notification's cooldown reservation so a later alert with
+the same key can be enqueued immediately. Successful delivery keeps the normal cooldown behavior.
+
 To make rank-level detection auxiliary evidence for a job-level slowdown, set the
 following variables in the training container before sourcing the installer:
 

@@ -843,7 +843,9 @@ export STRAGGLER_DINGTALK_COOLDOWN_SECONDS=300
 `straggler_analyzer_stats.dingtalk` 提供 `enabled`、`enqueued`、`sent`、`failed`、
 `suppressed_cooldown`、`dropped_queue_full`、`dropped_queue_closed`。应重点监控
 `failed` 和两个 `dropped_*` 是否增长；`enqueued - sent - failed` 可近似观察队列中及
-正在发送的数量，`suppressed_cooldown` 是入队前单独统计的抑制量。
+正在发送的数量，`suppressed_cooldown` 是入队前单独统计的抑制量。若初次发送及两次
+退避重试全部失败，worker 会释放该通知的 cooldown reservation，使相同告警 key 的
+下一条通知可立即入队；发送成功时 reservation 才会继续承担正常的 cooldown 抑制。
 
 告警解释顺序：
 
