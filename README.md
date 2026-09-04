@@ -331,6 +331,25 @@ export MCORE_STRAGGLER_EXTRA_HOOKS='[
 `h2d_slow_node`，其余输出 `compute_slow_node`。后续可由日志采集系统消费 stdout，再关联 MUSA 频率、温度、
 ECC、PCIe/NUMA 等硬件遥测。
 
+需要比较异常 rank 与同 cohort 的全部正常 peer 时，可临时为 Analyzer 增加
+`--debug-records`；默认关闭。发布安装脚本可在 source 前设置：
+
+```bash
+export STRAGGLER_DEBUG_RECORDS=1
+```
+
+打开后，每条通过协议校验的输入记录都会额外输出一行原始 JSON：
+
+```json
+{"schema_version":1,"event":"straggler_raw_metric","agent_hostname":"train-02","batch_sent_at_ns":123456,"record":{"job_id":"123","window_id":19,"hostname":"train-02","global_rank":10,"region":"batch_h2d","elapsed_ms":0.0635,"work_units":32768,"iteration_id":1901,"microbatch_id":3}}
+```
+
+完整 `MetricRecord` 位于 `record` 对象中，可按告警携带的 job、window、region、
+PP/EP、iteration、microbatch、VP stage、call index 和 layout signature 找出同 cohort
+所有 rank。该模式会把日志量从“stats/告警级”扩大到“每条采集记录级”，并在 Analyzer
+接收循环中执行 JSON 序列化和 stdout 写入，只应用于短时诊断；采集完应取消变量或设为
+`0`。`timestamp_ns` 来自各 rank，跨节点统计不要假定其时钟完全同步。
+
 设置 `MCORE_STRAGGLER_EXPECTED_ITERATION_MS` 后，Analyzer 每轮额外输出一条
 job 级计时记录。变量单位是毫秒，例如 7 秒必须填写 `7000`，不能填写 `7`：
 

@@ -88,6 +88,14 @@ if (( _straggler_rank == 0 )); then
       --history-windows "${STRAGGLER_HISTORY_WINDOWS:-5}"
       --required-bad-windows "${STRAGGLER_REQUIRED_BAD_WINDOWS:-3}"
     )
+    case "${STRAGGLER_DEBUG_RECORDS:-0}" in
+      1|true|TRUE|yes|YES|on|ON) _straggler_analyzer_args+=(--debug-records) ;;
+      0|false|FALSE|no|NO|off|OFF|"") ;;
+      *)
+        _straggler_fail "STRAGGLER_DEBUG_RECORDS must be a boolean (0/1, false/true, no/yes, off/on)"
+        return 1
+        ;;
+    esac
     nohup "$_straggler_analyzer" "${_straggler_analyzer_args[@]}" >"$_straggler_log_base/analyzer.log" 2>&1 &
     echo $! >"$_straggler_analyzer_pid"
   fi

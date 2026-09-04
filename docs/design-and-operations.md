@@ -366,6 +366,26 @@ Analyzer 将告警输出为一行 JSON，包含原始 rank 信息、原始耗时
 判定；单位工作量模式还会输出 `normalized_ms_per_work_unit` 与
 `cohort_median_normalized_ms_per_work_unit`。stdout 应由日志采集系统接管。
 
+### 9.4 原始 rank 记录调试
+
+Analyzer 的 `--debug-records` 默认关闭。打开后，每条通过 `MetricRecord::is_valid()`
+校验的输入都会在进入 iteration/cohort/history 处理前，以
+`event=straggler_raw_metric` 额外输出一行 JSON。原始协议对象保存在 `record` 字段中，
+外层同时保存 `agent_hostname` 和 `batch_sent_at_ns`。因此输出也会包含随后被判为重复、
+迟到或已 finalize 的有效输入，这正是线上的原始接收视图。
+
+分析同 cohort peer 时必须同时匹配 `job_id`、`window_id`、`pp_rank`、`ep_rank`、
+`region`、`model_layout_signature`、`iteration_id`、`microbatch_id`、
+`num_microbatches`、`vp_stage` 和 `call_index`；`work_units` 不属于 CohortKey。可先提取：
+
+```bash
+jq -c 'select(.event == "straggler_raw_metric") | .record' analyzer.log > raw-metrics.jsonl
+```
+
+该模式同步增加每条记录的 JSON 序列化与 stdout 写入。以 `(9).log` 对应规模估算，
+1619 个 iteration 会额外产生约 15.7 万行，因此只应短时启用，不应用作万卡任务的
+常态日志。跨节点分析不应使用 `timestamp_ns` 直接排序，因为各 rank 时钟未保证同步。
+
 ## 10. Node Agent 设计
 
 ### 10.1 UDS 接收
@@ -711,6 +731,7 @@ python -m megatron_straggler_patch.launcher \
 | `--robust-z-threshold` | 5.0 | Median+MAD 模式的 robust-z 阈值；DP2 pairwise 不应用 |
 | `--history-windows` | 5 | 每 rank/region 历史容量 |
 | `--required-bad-windows` | 3 | 连续坏观测阈值 |
+| `--debug-records` | false | 输出每条有效原始 rank 记录；仅用于短时诊断 |
 | `--max-pending-cohorts` | 50000 | 未完成 cohort 硬上限 |
 | `--max-finalized-tombstones` | 250000 | finalized 墓碑硬上限 |
 | `--max-rank-histories` | 50000 | rank history 键硬上限 |

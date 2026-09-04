@@ -53,6 +53,13 @@ Logs default to `$OUTPUT_DIR/straggler-logs/$JOB_ID`, or to
 - `STRAGGLER_ROBUST_Z_THRESHOLD`
 - `STRAGGLER_DINGTALK_WEBHOOK` (optional; inject the robot URL through a Secret)
 - `STRAGGLER_DINGTALK_COOLDOWN_SECONDS` (default 300; 0 disables cooldown)
+- `STRAGGLER_DEBUG_RECORDS` (default 0; set to 1 only for short raw-record diagnostics)
+
+With `STRAGGLER_DEBUG_RECORDS=1`, Analyzer adds one `straggler_raw_metric` JSON line for every
+valid incoming `MetricRecord`, including all normal peer ranks rather than only anomaly output.
+The complete wire record is nested under `record`, with `agent_hostname` and `batch_sent_at_ns`
+on the outer object. This can multiply `analyzer.log` volume and adds serialization/stdout work to
+the receive loop, so disable it after collecting a short diagnostic interval.
 
 DingTalk delivery runs in an asynchronous worker and makes at most three HTTP attempts. If all
 attempts fail, the worker releases that notification's cooldown reservation so a later alert with

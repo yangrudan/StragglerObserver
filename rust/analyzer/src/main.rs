@@ -43,6 +43,10 @@ struct Args {
     #[arg(long, default_value_t = 5_000)]
     stats_interval_ms: u64,
 
+    /// Emit every valid incoming MetricRecord as a straggler_raw_metric JSON line.
+    #[arg(long)]
+    debug_records: bool,
+
     #[arg(long, default_value_t = 50_000)]
     max_pending_cohorts: usize,
     #[arg(long, default_value_t = 250_000)]
@@ -242,6 +246,29 @@ struct IterationTimingReport<'a> {
     overrun_ratio: f64,
     overrun_threshold: f64,
     slow: bool,
+}
+
+#[derive(Serialize)]
+struct RawMetricDebugReport<'a> {
+    schema_version: u16,
+    event: &'static str,
+    agent_hostname: &'a str,
+    batch_sent_at_ns: u64,
+    record: &'a MetricRecord,
+}
+
+fn raw_metric_debug_line(
+    agent_hostname: &str,
+    batch_sent_at_ns: u64,
+    record: &MetricRecord,
+) -> serde_json::Result<String> {
+    serde_json::to_string(&RawMetricDebugReport {
+        schema_version: 1,
+        event: "straggler_raw_metric",
+        agent_hostname,
+        batch_sent_at_ns,
+        record,
+    })
 }
 
 #[derive(Default)]
@@ -1111,13 +1138,13 @@ async fn main() -> Result<()> {
     let timeout = Duration::from_millis(args.window_timeout_ms);
 
     eprintln!(
-        "straggler-analyzer bind={} pending_limit={} finalized_limit={} history_limit={} job_limit={} iteration_state_limit={} window_timeout_ms={} finalized_ttl_ms={} history_ttl_ms={} job_idle_ttl_ms={} iteration_state_ttl_ms={} iteration_correlation_wait_ms={} iteration_top_k={} ratio_threshold={} robust_z_threshold={} history_windows={} required_bad_windows={} dingtalk_enabled={}",
+        "straggler-analyzer bind={} pending_limit={} finalized_limit={} history_limit={} job_limit={} iteration_state_limit={} window_timeout_ms={} finalized_ttl_ms={} history_ttl_ms={} job_idle_ttl_ms={} iteration_state_ttl_ms={} iteration_correlation_wait_ms={} iteration_top_k={} ratio_threshold={} robust_z_threshold={} history_windows={} required_bad_windows={} debug_records={} dingtalk_enabled={}",
         args.bind, args.max_pending_cohorts, args.max_finalized_tombstones,
         args.max_rank_histories, args.max_active_jobs, args.max_iteration_states, args.window_timeout_ms,
         args.finalized_ttl().as_millis(), args.rank_history_ttl_ms, args.job_idle_ttl_ms,
         args.iteration_state_ttl_ms, args.iteration_correlation_wait_ms, args.iteration_top_k,
         args.ratio_threshold, args.robust_z_threshold, args.history_windows, args.required_bad_windows,
-        dingtalk.enabled(),
+        args.debug_records, dingtalk.enabled(),
     );
 
     loop {
@@ -1179,7 +1206,13 @@ async fn main() -> Result<()> {
             received = socket.recv_from(&mut buffer) => {
                 let Ok((size, _peer)) = received else { continue; };
                 let Ok(batch) = serde_json::from_slice::<MetricBatch>(&buffer[..size]) else { continue; };
-                for record in batch.records.into_iter().filter(MetricRecord::is_valid) {
+                let MetricBatch { agent_hostname, sent_at_ns, records } = batch;
+                for record in records.into_iter().filter(MetricRecord::is_valid) {
+                    if args.debug_records {
+                        if let Ok(line) = raw_metric_debug_line(&agent_hostname, sent_at_ns, &record) {
+                            println!("{line}");
+                        }
+                    }
                     let now = Instant::now();
                     if record.is_iteration_timing() {
                         touch_job(
@@ -1270,6 +1303,7 @@ mod tests {
             history_windows: 5,
             required_bad_windows: 1,
             stats_interval_ms: 5_000,
+            debug_records: false,
             max_pending_cohorts: 50_000,
             max_finalized_tombstones: 250_000,
             max_rank_histories: 50_000,
@@ -1298,6 +1332,36 @@ mod tests {
         record.iteration_overrun_ratio = Some(0.8);
         record.iteration_warmup = Some(5);
         record
+    }
+
+    #[test]
+    fn debug_records_default_off_and_flag_enables_it() {
+        assert!(
+            !Args::try_parse_from(["straggler-analyzer"])
+                .unwrap()
+                .debug_records
+        );
+        assert!(
+            Args::try_parse_from(["straggler-analyzer", "--debug-records"])
+                .unwrap()
+                .debug_records
+        );
+    }
+
+    #[test]
+    fn raw_metric_debug_json_preserves_batch_and_rank_fields() {
+        let record = metric(12.5);
+        let line = raw_metric_debug_line("agent-node", 99, &record).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&line).unwrap();
+
+        assert_eq!(value["schema_version"], 1);
+        assert_eq!(value["event"], "straggler_raw_metric");
+        assert_eq!(value["agent_hostname"], "agent-node");
+        assert_eq!(value["batch_sent_at_ns"], 99);
+        assert_eq!(value["record"]["global_rank"], 1);
+        assert_eq!(value["record"]["region"], "mlp_compute");
+        assert_eq!(value["record"]["elapsed_ms"], 12.5);
+        assert_eq!(value["record"]["work_units"], 10);
     }
 
     fn iteration_candidate(rank: i64, excess_ms: f64, high_confidence: bool) -> IterationCandidate {
