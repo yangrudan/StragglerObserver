@@ -61,7 +61,7 @@ class FakeDetector:
 
 
 class TestScopedTransferHooks(unittest.TestCase):
-    def test_batch_scope_covers_current_and_legacy_megatron_paths(self):
+    def test_batch_scope_covers_forward_callback_and_megatron_helper_paths(self):
         paths = {
             spec.path
             for spec in SCOPED_TRANSFER_HOOKS
@@ -70,9 +70,95 @@ class TestScopedTransferHooks(unittest.TestCase):
         self.assertEqual(
             paths,
             {
+                "megatron.core.pipeline_parallel.schedules:forward_step",
                 "megatron.core.utils:get_batch_on_this_tp_rank",
                 "megatron.training.utils:get_batch_on_this_tp_rank",
             },
+        )
+
+    def test_forward_step_scope_captures_callback_local_batch_cuda(self):
+        import megatron_straggler_patch.hooks as hooks
+        from megatron_straggler_patch.execution import current_execution
+
+        module = types.ModuleType("_straggler_forward_batch_fixture")
+
+        def forward_step(
+            forward_step_func,
+            data_iterator,
+            model,
+            num_microbatches,
+            current_microbatch=None,
+            vp_stage=None,
+        ):
+            return forward_step_func(data_iterator, model)
+
+        class CallbackTensor:
+            device = types.SimpleNamespace(type="cpu")
+
+            def numel(self):
+                return 8
+
+            def element_size(self):
+                return 4
+
+            def cuda(self, non_blocking=False):
+                return "cuda-result", non_blocking
+
+        module.forward_step = forward_step
+        sys.modules[module.__name__] = module
+        detector = FakeDetector()
+        seen_execution = []
+        production_spec = next(
+            spec
+            for spec in SCOPED_TRANSFER_HOOKS
+            if spec.path == "megatron.core.pipeline_parallel.schedules:forward_step"
+        )
+        spec = ScopedTransferHook(
+            f"{module.__name__}:forward_step",
+            production_spec.region,
+            production_spec.operations,
+            production_spec.require_execution_context,
+        )
+        try:
+            with patch.object(
+                hooks,
+                "EXECUTION_HOOK_PATH",
+                f"{module.__name__}:forward_step",
+            ), patch.object(hooks, "_current_iteration", return_value=7), patch(
+                "megatron_straggler_patch.transfer_hooks.get_detector",
+                return_value=detector,
+            ):
+                self.assertTrue(hooks.install_execution_context_hook())
+                self.assertTrue(wrap_scoped_transfer_target(spec))
+                self.assertTrue(wrap_tensor_transfer_primitive(CallbackTensor, "cuda"))
+
+                def get_batch(_iterator, _model):
+                    seen_execution.append(current_execution())
+                    return CallbackTensor().cuda(non_blocking=True)
+
+                result = module.forward_step(
+                    get_batch,
+                    object(),
+                    object(),
+                    num_microbatches=2,
+                    current_microbatch=1,
+                    vp_stage=0,
+                )
+        finally:
+            sys.modules.pop(module.__name__, None)
+
+        self.assertEqual(result, ("cuda-result", True))
+        self.assertEqual(len(seen_execution), 1)
+        self.assertIsNotNone(seen_execution[0])
+        self.assertEqual(seen_execution[0].iteration_id, 7)
+        self.assertEqual(seen_execution[0].microbatch_id, 1)
+        self.assertEqual(
+            detector.calls,
+            [
+                ("claim", "batch_h2d", True),
+                ("start", "ticket", 32),
+                ("finish", "ticket", 32),
+            ],
         )
 
     def test_batch_scope_measures_cpu_tensor_cuda_only_inside_target(self):

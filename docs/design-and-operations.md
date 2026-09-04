@@ -162,7 +162,7 @@ call_index       = 0
 | --- | --- | ---: | --- | --- |
 | `MLP.forward` | `mlp_compute` | 输入 tensor numel | 是 | 普通 MLP 计算 |
 | `TEGroupedMLP.forward` | `local_expert_compute` | 输入 token tensor numel | 是 | 本地 Expert 计算 |
-| 新版 `megatron.core.utils` 或旧版 `megatron.training.utils` 的 `get_batch_on_this_tp_rank` 内 `Tensor.cuda/musa` | `batch_h2d` | 单次源 tensor bytes | 否；存在时沿用 | 输入 batch H2D |
+| `schedules.forward_step` 用户回调，或新版 `megatron.core.utils`/旧版 `megatron.training.utils` 的 `get_batch_on_this_tp_rank` 内 CPU `Tensor.cuda/musa` | `batch_h2d` | 单次源 tensor bytes | 是；旧 helper scope 可无 context | 输入 batch H2D |
 | `_DeepepManager.get_permuted_hidden_states_by_experts` 内的 `Tensor.item` | `deepep_metadata_d2h` | scalar tensor bytes | 是 | DeepEP token-count D2H/同步 |
 | `TEGroupedMLP/SequentialMLP.forward` 内的 `Tensor.tolist` | `expert_metadata_d2h` | token-count tensor bytes | 是 | Expert metadata D2H/同步 |
 | `ChunkOffloadHandler.offload` | `activation_d2h` | 输入 tensor bytes | 是 | 激活 D2H |

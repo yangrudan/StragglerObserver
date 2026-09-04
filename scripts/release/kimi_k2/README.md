@@ -18,8 +18,9 @@ contain it. Set `MCORE_STRAGGLER_AUTO_ENABLE=0` to suppress this behavior.
 For current Kimi-K2/DeepEP jobs the patch samples these production transfer
 paths in addition to compute regions:
 
-- `batch_h2d`: CPU batch tensor `.cuda()`/`.musa()` calls inside the current
-  `megatron.core.utils` or legacy `megatron.training.utils`
+- `batch_h2d`: CPU batch tensor `.cuda()`/`.musa()` calls inside the user batch
+  callback invoked by `schedules.forward_step()`, or inside the current
+  `megatron.core.utils`/legacy `megatron.training.utils`
   `get_batch_on_this_tp_rank()`;
 - `deepep_metadata_d2h`: DeepEP token-count `.item()`;
 - `expert_metadata_d2h`: Grouped/Sequential Expert token-count `.tolist()`;

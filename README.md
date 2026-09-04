@@ -8,8 +8,9 @@ world collective、world barrier、设备同步或 rank 0 汇总，也不依赖 
 
 - `MLP.forward`：`mlp_compute`
 - `TEGroupedMLP.forward`：`local_expert_compute`
-- `megatron.core.utils`（新版）或 `megatron.training.utils`（旧版）的
-  `get_batch_on_this_tp_rank()` 内 `Tensor.cuda()/musa()`：`batch_h2d`
+- `schedules.forward_step()` 内用户 batch 回调，或 `megatron.core.utils`（新版）/
+  `megatron.training.utils`（旧版）的 `get_batch_on_this_tp_rank()` 内
+  `Tensor.cuda()/musa()`：`batch_h2d`
 - DeepEP `.item()`：`deepep_metadata_d2h`
 - Expert token-count `.tolist()`：`expert_metadata_d2h`
 - `ChunkOffloadHandler.offload`：`activation_d2h`
@@ -241,7 +242,8 @@ python -m megatron_straggler_patch.x1w_launcher \
 通用 hook 还会安装作用域传输探针。它不全局统计任意 `.cuda()`、`.item()` 或
 `.tolist()`；只有调用位于指定 Megatron 方法内时才尝试 claim：
 
-- 新版 `megatron.core.utils` 或旧版 `megatron.training.utils` 中
+- `schedules.forward_step()` 调用用户 forward 回调期间，以及新版
+  `megatron.core.utils` 或旧版 `megatron.training.utils` 中
   `get_batch_on_this_tp_rank()` 内的 CPU tensor `.cuda()/musa()` 记为 `batch_h2d`；
 - `_DeepepManager.get_permuted_hidden_states_by_experts()` 内的 `.item()` 记为
   `deepep_metadata_d2h`；
@@ -254,6 +256,13 @@ Event 直接包围实际 Tensor 原语，所以 `batch_h2d` 不包含 dataset `n
 执行一次 `ContextVar` 空值判断，不创建 Event、不计算字节数，也不改变返回值。CPU 与
 accelerator 的判定优先使用真实 `tensor.device.type`；不能依赖 X1W Transformer Engine
 重写后对 CPU tensor 也返回 `True` 的 `Tensor.is_cuda`。
+
+现代 Megatron 的 `pretrain_gpt.get_batch()` 会在调用
+`get_batch_on_this_tp_rank()` 之前执行 `.cuda()`。入口脚本通过 `runpy` 以
+`__main__` 执行，安装阶段无法直接包装这个尚未定义的函数，因此兼容 scope 放在稳定的
+`megatron.core.pipeline_parallel.schedules.forward_step()` 外层。它只捕获该 forward
+回调内以 CPU tensor 为源的 `.cuda()/musa()`，设备 tensor、broadcast 和普通计算不会
+被计为 `batch_h2d`；每个采样窗口仍只接受第一个成功 claim 的 batch copy。
 
 `checkpoint_d2h` 同时尝试当前 Megatron 的
 `megatron.core.dist_checkpointing.strategies.filesystem_async.FileSystemWriterAsync`
