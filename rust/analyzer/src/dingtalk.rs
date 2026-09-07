@@ -387,6 +387,14 @@ fn build_node_payload(alert: &NodeAlert) -> DingTalkPayload {
             alert.ratio, alert.comparison_baseline, robust_z
         ),
         format!(
+            "- 去噪: 估算额外耗时=`{:.4} ms`, 动态门槛=`{:.4} ms`, temporal_self_z=`{}`, temporal_peer_z=`{}`, baseline_samples=`{}`",
+            alert.estimated_excess_ms,
+            alert.dynamic_excess_threshold_ms,
+            optional_score(alert.temporal_self_z),
+            optional_score(alert.temporal_peer_z),
+            alert.temporal_samples,
+        ),
+        format!(
             "- 连续异常窗口: `{}/{}`, cohort 覆盖=`{}/{}`",
             alert.bad_windows, alert.history_windows, alert.cohort_received, alert.cohort_expected
         ),
@@ -430,42 +438,51 @@ fn build_iteration_payload(alert: &IterationSlowdownAlert) -> DingTalkPayload {
             "- 定位结论: 根因未定位；未发现可关联的已采样 region，请继续检查通信、数据加载、传输和 optimizer"
                 .to_string(),
         );
-    } else if alert.high_confidence_candidates == 0 {
-        lines.push(
-            "- 定位结论: 根因未定位（高置信度候选=`0`）；以下仅为弱相关候选，不代表慢迭代由这些 region 导致"
-                .to_string(),
-        );
+    } else if alert.causal_confidence_candidates == 0 {
+        lines.push(format!(
+            "- 定位结论: 根因未定位（因果高置信度=`0`, 统计信号高置信度=`{}`, 最大解释度=`{:.2}%`）；以下候选不足以解释本次慢迭代",
+            alert.signal_confidence_candidates,
+            alert.max_candidate_explanation_ratio * 100.0,
+        ));
         lines.push(format!("- 弱相关候选: Top `{}`", alert.candidates.len()));
         for (index, candidate) in alert.candidates.iter().enumerate() {
             lines.push(format!(
-                "  {}. 节点=`{}`, global_rank=`{}`, region=`{}`, ratio=`{:.3}`, 估算额外耗时=`{:.3} ms`, 连续坏窗口=`{}`, high_confidence=`{}`",
+                "  {}. 节点=`{}`, global_rank=`{}`, region=`{}`, ratio=`{:.3}`, 单次额外=`{:.3} ms`, 投影迭代额外=`{:.3} ms`, 解释度=`{:.2}%`, 连续坏窗口=`{}`, signal_confidence=`{}`, causal_confidence=`{}`",
                 index + 1,
                 markdown_inline(&candidate.hostname),
                 candidate.global_rank,
                 markdown_inline(&candidate.region),
                 candidate.ratio,
                 candidate.estimated_excess_ms,
+                candidate.projected_iteration_excess_ms,
+                candidate.explanation_ratio * 100.0,
                 candidate.bad_windows,
                 candidate.high_confidence,
+                candidate.causal_confidence,
             ));
         }
     } else {
         lines.push(format!(
-            "- 定位结果: Top `{}` 候选，高置信度=`{}`",
+            "- 定位结果: Top `{}` 候选，因果高置信度=`{}`, 统计信号高置信度=`{}`, 最大解释度=`{:.2}%`",
             alert.candidates.len(),
-            alert.high_confidence_candidates
+            alert.causal_confidence_candidates,
+            alert.signal_confidence_candidates,
+            alert.max_candidate_explanation_ratio * 100.0,
         ));
         for (index, candidate) in alert.candidates.iter().enumerate() {
             lines.push(format!(
-                "  {}. 节点=`{}`, global_rank=`{}`, region=`{}`, ratio=`{:.3}`, 估算额外耗时=`{:.3} ms`, 连续坏窗口=`{}`, high_confidence=`{}`",
+                "  {}. 节点=`{}`, global_rank=`{}`, region=`{}`, ratio=`{:.3}`, 单次额外=`{:.3} ms`, 投影迭代额外=`{:.3} ms`, 解释度=`{:.2}%`, 连续坏窗口=`{}`, signal_confidence=`{}`, causal_confidence=`{}`",
                 index + 1,
                 markdown_inline(&candidate.hostname),
                 candidate.global_rank,
                 markdown_inline(&candidate.region),
                 candidate.ratio,
                 candidate.estimated_excess_ms,
+                candidate.projected_iteration_excess_ms,
+                candidate.explanation_ratio * 100.0,
                 candidate.bad_windows,
                 candidate.high_confidence,
+                candidate.causal_confidence,
             ));
         }
     }
@@ -476,6 +493,12 @@ fn build_iteration_payload(alert: &IterationSlowdownAlert) -> DingTalkPayload {
             text: lines.join("\n\n"),
         },
     }
+}
+
+fn optional_score(value: Option<f64>) -> String {
+    value
+        .map(|score| format!("{score:.3}"))
+        .unwrap_or_else(|| "warming".to_string())
 }
 
 fn markdown_inline(value: &str) -> String {
@@ -561,6 +584,11 @@ mod tests {
             cohort_median_ms: 10.1,
             ratio: 1.25,
             robust_z: 8.4,
+            estimated_excess_ms: 2.7,
+            dynamic_excess_threshold_ms: 0.1,
+            temporal_self_z: Some(7.1),
+            temporal_peer_z: Some(8.2),
+            temporal_samples: 16,
             bad_windows: 3,
             history_windows: 5,
             cohort_received: 30,
@@ -686,8 +714,15 @@ mod tests {
             ratio: node.ratio,
             robust_z: node.robust_z,
             estimated_excess_ms: 2.7,
+            dynamic_excess_threshold_ms: 0.1,
+            temporal_self_z: Some(7.0),
+            temporal_peer_z: Some(8.0),
+            temporal_samples: 16,
             bad_windows: node.bad_windows,
             high_confidence: true,
+            projected_iteration_excess_ms: 10_800.0,
+            explanation_ratio: 0.49,
+            causal_confidence: true,
             microbatch_id: node.microbatch_id,
             num_microbatches: node.num_microbatches,
             vp_stage: node.vp_stage,
@@ -702,14 +737,19 @@ mod tests {
             expected_iteration_ms: 26_000.0,
             overrun_ratio: 0.8538,
             overrun_threshold: 0.8,
+            signal_confidence_candidates: 1,
             high_confidence_candidates: 1,
+            causal_confidence_candidates: 1,
+            max_candidate_explanation_ratio: 0.49,
             candidates: vec![candidate],
         };
         let payload = build_payload(&DingTalkNotification::Iteration(Box::new(alert)));
         assert!(payload.markdown.title.contains("发现"));
         assert!(payload.markdown.text.contains("实际=`48200.000 ms`"));
         assert!(payload.markdown.text.contains("global_rank=`10`"));
-        assert!(payload.markdown.text.contains("high_confidence=`true`"));
+        assert!(payload.markdown.text.contains("signal_confidence=`true`"));
+        assert!(payload.markdown.text.contains("causal_confidence=`true`"));
+        assert!(payload.markdown.text.contains("解释度=`49.00%`"));
     }
 
     #[test]
@@ -731,8 +771,15 @@ mod tests {
             ratio: 1.1,
             robust_z: 1.0,
             estimated_excess_ms: 0.1,
+            dynamic_excess_threshold_ms: 0.1,
+            temporal_self_z: Some(1.0),
+            temporal_peer_z: Some(1.0),
+            temporal_samples: 16,
             bad_windows: 0,
             high_confidence: false,
+            projected_iteration_excess_ms: 0.4,
+            explanation_ratio: 0.000_004_878,
+            causal_confidence: false,
             microbatch_id: node.microbatch_id,
             num_microbatches: node.num_microbatches,
             vp_stage: node.vp_stage,
@@ -747,16 +794,17 @@ mod tests {
             expected_iteration_ms: 130.0,
             overrun_ratio: 0.63,
             overrun_threshold: 0.1,
+            signal_confidence_candidates: 0,
             high_confidence_candidates: 0,
+            causal_confidence_candidates: 0,
+            max_candidate_explanation_ratio: 0.000_004_878,
             candidates: vec![candidate],
         };
         let payload = build_payload(&DingTalkNotification::Iteration(Box::new(alert)));
         assert!(payload.markdown.text.contains("定位结论: 根因未定位"));
-        assert!(payload.markdown.text.contains("仅为弱相关候选"));
-        assert!(payload
-            .markdown
-            .text
-            .contains("不代表慢迭代由这些 region 导致"));
+        assert!(payload.markdown.text.contains("因果高置信度=`0`"));
+        assert!(payload.markdown.text.contains("统计信号高置信度=`0`"));
+        assert!(payload.markdown.text.contains("候选不足以解释本次慢迭代"));
         assert!(payload.markdown.text.contains("弱相关候选: Top `1`"));
         assert!(!payload.markdown.text.contains("定位结果: Top"));
     }

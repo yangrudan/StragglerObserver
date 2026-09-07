@@ -40,6 +40,30 @@ struct Args {
     #[arg(long, default_value_t = 3)]
     required_bad_windows: usize,
 
+    /// Minimum transfer excess above its peer baseline before it can be anomalous.
+    #[arg(long, default_value_t = 0.10)]
+    transfer_min_excess_ms: f64,
+
+    /// Number of healthy/context-local observations retained for temporal baselines.
+    #[arg(long, default_value_t = 32)]
+    temporal_baseline_windows: usize,
+
+    /// Observations required before transfer temporal z-scores become authoritative.
+    #[arg(long, default_value_t = 8)]
+    temporal_min_samples: usize,
+
+    /// Robust temporal z threshold applied to both self time and peer log-ratio.
+    #[arg(long, default_value_t = 5.0)]
+    temporal_z_threshold: f64,
+
+    /// Consecutive clean observations required to close an active alert episode.
+    #[arg(long, default_value_t = 3)]
+    episode_recovery_windows: usize,
+
+    /// Minimum projected fraction of iteration excess required for causal confidence.
+    #[arg(long, default_value_t = 0.05)]
+    min_explanation_ratio: f64,
+
     #[arg(long, default_value_t = 5_000)]
     stats_interval_ms: u64,
 
@@ -80,6 +104,9 @@ impl Args {
             ("min-samples", self.min_samples),
             ("history-windows", self.history_windows),
             ("required-bad-windows", self.required_bad_windows),
+            ("temporal-baseline-windows", self.temporal_baseline_windows),
+            ("temporal-min-samples", self.temporal_min_samples),
+            ("episode-recovery-windows", self.episode_recovery_windows),
             ("max-pending-cohorts", self.max_pending_cohorts),
             ("max-finalized-tombstones", self.max_finalized_tombstones),
             ("max-rank-histories", self.max_rank_histories),
@@ -113,6 +140,26 @@ impl Args {
         if self.required_bad_windows > self.history_windows {
             bail!("--required-bad-windows must not exceed --history-windows");
         }
+        if self.temporal_min_samples > self.temporal_baseline_windows {
+            bail!("--temporal-min-samples must not exceed --temporal-baseline-windows");
+        }
+        if !self.ratio_threshold.is_finite() || self.ratio_threshold <= 1.0 {
+            bail!("--ratio-threshold must be finite and greater than 1");
+        }
+        if !self.robust_z_threshold.is_finite() || self.robust_z_threshold < 0.0 {
+            bail!("--robust-z-threshold must be finite and non-negative");
+        }
+        if !self.transfer_min_excess_ms.is_finite() || self.transfer_min_excess_ms < 0.0 {
+            bail!("--transfer-min-excess-ms must be finite and non-negative");
+        }
+        if !self.temporal_z_threshold.is_finite() || self.temporal_z_threshold < 0.0 {
+            bail!("--temporal-z-threshold must be finite and non-negative");
+        }
+        if !self.min_explanation_ratio.is_finite()
+            || !(0.0..=1.0).contains(&self.min_explanation_ratio)
+        {
+            bail!("--min-explanation-ratio must be finite and between 0 and 1");
+        }
         if self.iteration_correlation_wait_ms > self.iteration_state_ttl_ms {
             bail!("--iteration-correlation-wait-ms must not exceed --iteration-state-ttl-ms");
         }
@@ -139,8 +186,13 @@ struct RegionStats {
     decisions_median_nonpositive: u64,
     decisions_ratio_below_threshold: u64,
     decisions_robust_z_below_threshold: u64,
+    decisions_transfer_excess_below_threshold: u64,
+    decisions_temporal_baseline_warming: u64,
+    decisions_temporal_z_below_threshold: u64,
     decisions_streak_below_required: u64,
     alerts_emitted: u64,
+    alerts_suppressed_active_episode: u64,
+    alert_episodes_recovered: u64,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -175,8 +227,15 @@ pub(crate) struct IterationCandidate {
     ratio: f64,
     robust_z: f64,
     estimated_excess_ms: f64,
+    dynamic_excess_threshold_ms: f64,
+    temporal_self_z: Option<f64>,
+    temporal_peer_z: Option<f64>,
+    temporal_samples: usize,
     bad_windows: usize,
     high_confidence: bool,
+    projected_iteration_excess_ms: f64,
+    explanation_ratio: f64,
+    causal_confidence: bool,
     microbatch_id: i32,
     num_microbatches: i32,
     vp_stage: i32,
@@ -193,7 +252,10 @@ pub(crate) struct IterationSlowdownAlert {
     expected_iteration_ms: f64,
     overrun_ratio: f64,
     overrun_threshold: f64,
+    signal_confidence_candidates: usize,
     high_confidence_candidates: usize,
+    causal_confidence_candidates: usize,
+    max_candidate_explanation_ratio: f64,
     pub(crate) candidates: Vec<IterationCandidate>,
 }
 
@@ -210,6 +272,8 @@ struct IterationGateStats {
     notifications_emitted: u64,
     notifications_with_high_confidence: u64,
     notifications_without_high_confidence: u64,
+    notifications_with_causal_confidence: u64,
+    notifications_without_causal_confidence: u64,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -448,11 +512,37 @@ impl IterationGate {
             let Some(timing) = state.timing.as_ref() else {
                 continue;
             };
-            let high_confidence_candidates = state
-                .candidates
+            let iteration_excess_ms = (timing.actual_ms - timing.expected_ms).max(f64::EPSILON);
+            let mut candidates = state.candidates.clone();
+            for candidate in &mut candidates {
+                let projected_repetitions = candidate.num_microbatches.max(1) as f64;
+                candidate.projected_iteration_excess_ms =
+                    candidate.estimated_excess_ms * projected_repetitions;
+                candidate.explanation_ratio =
+                    candidate.projected_iteration_excess_ms / iteration_excess_ms;
+                candidate.causal_confidence = candidate.high_confidence
+                    && candidate.explanation_ratio >= args.min_explanation_ratio;
+            }
+            candidates.sort_by(|left, right| {
+                right
+                    .causal_confidence
+                    .cmp(&left.causal_confidence)
+                    .then_with(|| right.explanation_ratio.total_cmp(&left.explanation_ratio))
+                    .then_with(|| right.ratio.total_cmp(&left.ratio))
+            });
+            let signal_confidence_candidates = candidates
                 .iter()
                 .filter(|candidate| candidate.high_confidence)
                 .count();
+            let causal_confidence_candidates = candidates
+                .iter()
+                .filter(|candidate| candidate.causal_confidence)
+                .count();
+            let max_candidate_explanation_ratio = candidates
+                .iter()
+                .map(|candidate| candidate.explanation_ratio)
+                .max_by(f64::total_cmp)
+                .unwrap_or(0.0);
             let alert = IterationSlowdownAlert {
                 schema_version: 1,
                 event: "straggler_iteration_slowdown",
@@ -462,8 +552,11 @@ impl IterationGate {
                 expected_iteration_ms: timing.expected_ms,
                 overrun_ratio: timing.overrun_ratio,
                 overrun_threshold: timing.threshold,
-                high_confidence_candidates,
-                candidates: state.candidates.clone(),
+                signal_confidence_candidates,
+                high_confidence_candidates: signal_confidence_candidates,
+                causal_confidence_candidates,
+                max_candidate_explanation_ratio,
+                candidates,
             };
             if let Ok(line) = serde_json::to_string(&alert) {
                 println!("{line}");
@@ -471,10 +564,15 @@ impl IterationGate {
             dingtalk.enqueue_iteration(&alert);
             state.notified = true;
             self.stats.notifications_emitted += 1;
-            if high_confidence_candidates > 0 {
+            if signal_confidence_candidates > 0 {
                 self.stats.notifications_with_high_confidence += 1;
             } else {
                 self.stats.notifications_without_high_confidence += 1;
+            }
+            if causal_confidence_candidates > 0 {
+                self.stats.notifications_with_causal_confidence += 1;
+            } else {
+                self.stats.notifications_without_causal_confidence += 1;
             }
         }
     }
@@ -681,12 +779,66 @@ struct RankHistoryKey {
     hostname: String,
     global_rank: i64,
     region: String,
+    context: HistoryContext,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct HistoryContext {
+    provider: String,
+    model_layout_signature: String,
+    vp_stage: i32,
+    call_index: i32,
+    work_units_bucket: u8,
+}
+
+impl HistoryContext {
+    fn from_record(record: &MetricRecord) -> Self {
+        if !is_transfer_region(&record.region) {
+            return Self {
+                provider: String::new(),
+                model_layout_signature: String::new(),
+                vp_stage: 0,
+                call_index: 0,
+                work_units_bucket: 0,
+            };
+        }
+        Self {
+            provider: record.provider.clone(),
+            model_layout_signature: record.model_layout_signature.clone(),
+            vp_stage: record.vp_stage,
+            call_index: record.call_index,
+            work_units_bucket: work_units_bucket(record.work_units),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TemporalAssessment {
+    ready: bool,
+    samples: usize,
+    self_z: Option<f64>,
+    peer_z: Option<f64>,
+    dynamic_excess_threshold_ms: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct HistoryDecision {
+    bad_windows: usize,
+    history_windows: usize,
+    emit_episode: bool,
+    suppressed_active_episode: bool,
+    recovered_episode: bool,
 }
 
 struct RankHistory {
     last_window_id: Option<u64>,
     last_seen: Instant,
-    values: VecDeque<bool>,
+    decisions: VecDeque<bool>,
+    log_values: VecDeque<f64>,
+    log_peer_ratios: VecDeque<f64>,
+    excess_values_ms: VecDeque<f64>,
+    episode_active: bool,
+    recovery_good_windows: usize,
 }
 
 impl RankHistory {
@@ -694,33 +846,139 @@ impl RankHistory {
         Self {
             last_window_id: None,
             last_seen: now,
-            values: VecDeque::new(),
+            decisions: VecDeque::new(),
+            log_values: VecDeque::new(),
+            log_peer_ratios: VecDeque::new(),
+            excess_values_ms: VecDeque::new(),
+            episode_active: false,
+            recovery_good_windows: 0,
         }
     }
 
-    fn observe(
-        &mut self,
-        window_id: u64,
-        bad: bool,
-        history_windows: usize,
-        now: Instant,
-    ) -> (usize, usize) {
-        let is_forward = self
-            .last_window_id
-            .map(|last| window_id > last)
-            .unwrap_or(true);
-        if !is_forward {
-            self.values.clear();
+    fn prepare_window(&mut self, window_id: u64, now: Instant) {
+        let reordered = self.last_window_id.is_some_and(|last| window_id <= last);
+        if reordered {
+            self.decisions.clear();
+            self.log_values.clear();
+            self.log_peer_ratios.clear();
+            self.excess_values_ms.clear();
+            self.episode_active = false;
+            self.recovery_good_windows = 0;
         }
         self.last_window_id = Some(window_id);
         self.last_seen = now;
-        self.values.push_back(bad);
-        while self.values.len() > history_windows.max(1) {
-            self.values.pop_front();
-        }
-        let consecutive_bad = self.values.iter().rev().take_while(|value| **value).count();
-        (consecutive_bad, self.values.len())
     }
+
+    fn temporal_assessment(
+        &self,
+        log_value: f64,
+        log_peer_ratio: f64,
+        args: &Args,
+    ) -> TemporalAssessment {
+        let samples = self
+            .log_values
+            .len()
+            .min(self.log_peer_ratios.len())
+            .min(self.excess_values_ms.len());
+        if samples < args.temporal_min_samples {
+            return TemporalAssessment {
+                ready: false,
+                samples,
+                self_z: None,
+                peer_z: None,
+                dynamic_excess_threshold_ms: args.transfer_min_excess_ms,
+            };
+        }
+
+        let self_z = historical_robust_z(log_value, &self.log_values);
+        let peer_z = historical_robust_z(log_peer_ratio, &self.log_peer_ratios);
+        let excess_values: Vec<_> = self.excess_values_ms.iter().copied().collect();
+        let (excess_median, excess_mad) = stats(&excess_values).unwrap_or((0.0, 0.0));
+        let dynamic_excess_threshold_ms = args
+            .transfer_min_excess_ms
+            .max(excess_median + args.temporal_z_threshold * 1.4826 * excess_mad);
+        TemporalAssessment {
+            ready: true,
+            samples,
+            self_z: Some(self_z),
+            peer_z: Some(peer_z),
+            dynamic_excess_threshold_ms,
+        }
+    }
+
+    fn record_temporal_baseline(
+        &mut self,
+        log_value: f64,
+        log_peer_ratio: f64,
+        excess_ms: f64,
+        limit: usize,
+    ) {
+        self.log_values.push_back(log_value);
+        self.log_peer_ratios.push_back(log_peer_ratio);
+        self.excess_values_ms.push_back(excess_ms);
+        while self.log_values.len() > limit.max(1) {
+            self.log_values.pop_front();
+            self.log_peer_ratios.pop_front();
+            self.excess_values_ms.pop_front();
+        }
+    }
+
+    fn observe_decision(&mut self, bad: bool, args: &Args) -> HistoryDecision {
+        self.decisions.push_back(bad);
+        while self.decisions.len() > args.history_windows.max(1) {
+            self.decisions.pop_front();
+        }
+        let bad_windows = self
+            .decisions
+            .iter()
+            .rev()
+            .take_while(|value| **value)
+            .count();
+        let high_confidence = bad && bad_windows >= args.required_bad_windows.max(1);
+        let mut recovered_episode = false;
+        if self.episode_active {
+            if bad {
+                self.recovery_good_windows = 0;
+            } else {
+                self.recovery_good_windows += 1;
+                if self.recovery_good_windows >= args.episode_recovery_windows {
+                    self.episode_active = false;
+                    self.recovery_good_windows = 0;
+                    recovered_episode = true;
+                }
+            }
+        }
+        let emit_episode = high_confidence && !self.episode_active;
+        let suppressed_active_episode = high_confidence && self.episode_active;
+        if emit_episode {
+            self.episode_active = true;
+            self.recovery_good_windows = 0;
+        }
+        HistoryDecision {
+            bad_windows,
+            history_windows: self.decisions.len(),
+            emit_episode,
+            suppressed_active_episode,
+            recovered_episode,
+        }
+    }
+}
+
+fn work_units_bucket(work_units: u64) -> u8 {
+    if work_units == 0 {
+        0
+    } else {
+        (u64::BITS - (work_units - 1).leading_zeros()) as u8
+    }
+}
+
+fn historical_robust_z(current: f64, history: &VecDeque<f64>) -> f64 {
+    const LOG_SCALE_FLOOR: f64 = 0.009_950_330_853_168_092; // ln(1.01)
+    let values: Vec<_> = history.iter().copied().collect();
+    let Some((median, mad)) = stats(&values) else {
+        return 0.0;
+    };
+    (current - median) / (1.4826 * mad).max(LOG_SCALE_FLOOR)
 }
 
 fn low_watermark(limit: usize) -> usize {
@@ -913,9 +1171,13 @@ fn detection_method(args: &Args, cohort_received: usize) -> DetectionMethod {
     }
 }
 
-fn prefers_work_unit_normalization(region: &str) -> bool {
+fn is_transfer_region(region: &str) -> bool {
     let region = region.to_ascii_lowercase();
-    region == "local_expert_compute" || region.contains("d2h") || region.contains("h2d")
+    region.contains("d2h") || region.contains("h2d")
+}
+
+fn prefers_work_unit_normalization(region: &str) -> bool {
+    region.eq_ignore_ascii_case("local_expert_compute") || is_transfer_region(region)
 }
 
 fn analysis_mode(region: &str, records: &[MetricRecord]) -> AnalysisMode {
@@ -997,6 +1259,12 @@ fn analyze_window(
         let robust_z_applied = detection.robust_z_applied();
         let z_bad = !robust_z_applied || robust_z >= args.robust_z_threshold;
         let bad = ratio_bad && z_bad;
+        let estimated_baseline_ms = match mode {
+            AnalysisMode::ElapsedMs => comparison_baseline,
+            AnalysisMode::ElapsedMsPerWorkUnit => comparison_baseline * record.work_units as f64,
+        };
+        let estimated_excess_ms = (record.elapsed_ms - estimated_baseline_ms).max(0.0);
+        let transfer = is_transfer_region(&record.region);
         let region_stats = observability.entry(record.region.clone()).or_default();
         if !ratio_bad {
             region_stats.decisions_ratio_below_threshold += 1;
@@ -1008,22 +1276,65 @@ fn analyze_window(
             hostname: record.hostname.clone(),
             global_rank: record.global_rank,
             region: record.region.clone(),
+            context: HistoryContext::from_record(&record),
         };
         if !histories.contains_key(&history_key) {
             ensure_history_capacity(histories, resources, args);
             histories.insert(history_key.clone(), RankHistory::new(now));
         }
         let history = histories.get_mut(&history_key).expect("history exists");
-        let (bad_windows, history_windows) =
-            history.observe(key.window_id, bad, args.history_windows, now);
-        let high_confidence = bad && bad_windows >= args.required_bad_windows.max(1);
+        history.prepare_window(key.window_id, now);
+        let log_value = value.ln();
+        let log_peer_ratio = ratio.ln();
+        let temporal = if transfer {
+            history.temporal_assessment(log_value, log_peer_ratio, args)
+        } else {
+            TemporalAssessment {
+                ready: true,
+                samples: 0,
+                self_z: None,
+                peer_z: None,
+                dynamic_excess_threshold_ms: 0.0,
+            }
+        };
+        let absolute_excess_bad =
+            !transfer || estimated_excess_ms >= temporal.dynamic_excess_threshold_ms;
+        let temporal_bad = !transfer
+            || (temporal.ready
+                && temporal
+                    .self_z
+                    .is_some_and(|z| z >= args.temporal_z_threshold)
+                && temporal
+                    .peer_z
+                    .is_some_and(|z| z >= args.temporal_z_threshold));
+        let signal_bad = bad && absolute_excess_bad && temporal_bad;
+        if bad && transfer {
+            if !absolute_excess_bad {
+                region_stats.decisions_transfer_excess_below_threshold += 1;
+            } else if !temporal.ready {
+                region_stats.decisions_temporal_baseline_warming += 1;
+            } else if !temporal_bad {
+                region_stats.decisions_temporal_z_below_threshold += 1;
+            }
+        }
+        let decision = history.observe_decision(signal_bad, args);
+        if transfer && (!temporal.ready || !signal_bad) {
+            history.record_temporal_baseline(
+                log_value,
+                log_peer_ratio,
+                estimated_excess_ms,
+                args.temporal_baseline_windows,
+            );
+        }
+        if decision.recovered_episode {
+            region_stats.alert_episodes_recovered += 1;
+        }
+        if decision.suppressed_active_episode {
+            region_stats.alerts_suppressed_active_episode += 1;
+        }
+        let high_confidence =
+            signal_bad && decision.bad_windows >= args.required_bad_windows.max(1);
         if record.expected_iteration_ms.is_some() && record.iteration_overrun_ratio.is_some() {
-            let estimated_baseline_ms = match mode {
-                AnalysisMode::ElapsedMs => comparison_baseline,
-                AnalysisMode::ElapsedMsPerWorkUnit => {
-                    comparison_baseline * record.work_units as f64
-                }
-            };
             iteration_gate.observe_candidate(
                 IterationKey {
                     job_id: record.job_id.clone(),
@@ -1044,9 +1355,16 @@ fn analyze_window(
                     comparison_baseline,
                     ratio,
                     robust_z,
-                    estimated_excess_ms: (record.elapsed_ms - estimated_baseline_ms).max(0.0),
-                    bad_windows,
+                    estimated_excess_ms,
+                    dynamic_excess_threshold_ms: temporal.dynamic_excess_threshold_ms,
+                    temporal_self_z: temporal.self_z,
+                    temporal_peer_z: temporal.peer_z,
+                    temporal_samples: temporal.samples,
+                    bad_windows: decision.bad_windows,
                     high_confidence,
+                    projected_iteration_excess_ms: 0.0,
+                    explanation_ratio: 0.0,
+                    causal_confidence: false,
                     microbatch_id: record.microbatch_id,
                     num_microbatches: record.num_microbatches,
                     vp_stage: record.vp_stage,
@@ -1058,7 +1376,7 @@ fn analyze_window(
                 args,
             );
         }
-        if high_confidence {
+        if decision.emit_episode {
             region_stats.alerts_emitted += 1;
             let alert = NodeAlert {
                 schema_version: 1,
@@ -1085,8 +1403,13 @@ fn analyze_window(
                 cohort_median_ms: raw_med,
                 ratio,
                 robust_z,
-                bad_windows,
-                history_windows,
+                estimated_excess_ms,
+                dynamic_excess_threshold_ms: temporal.dynamic_excess_threshold_ms,
+                temporal_self_z: temporal.self_z,
+                temporal_peer_z: temporal.peer_z,
+                temporal_samples: temporal.samples,
+                bad_windows: decision.bad_windows,
+                history_windows: decision.history_windows,
                 cohort_received,
                 cohort_expected: args.expected_per_cohort,
                 iteration_id: record.iteration_id,
@@ -1107,7 +1430,7 @@ fn analyze_window(
                 dingtalk.enqueue(&alert);
                 iteration_gate.stats.candidate_alerts_legacy_notified += 1;
             }
-        } else if bad {
+        } else if signal_bad && !high_confidence {
             region_stats.decisions_streak_below_required += 1;
         }
     }
@@ -1138,12 +1461,14 @@ async fn main() -> Result<()> {
     let timeout = Duration::from_millis(args.window_timeout_ms);
 
     eprintln!(
-        "straggler-analyzer bind={} pending_limit={} finalized_limit={} history_limit={} job_limit={} iteration_state_limit={} window_timeout_ms={} finalized_ttl_ms={} history_ttl_ms={} job_idle_ttl_ms={} iteration_state_ttl_ms={} iteration_correlation_wait_ms={} iteration_top_k={} ratio_threshold={} robust_z_threshold={} history_windows={} required_bad_windows={} debug_records={} dingtalk_enabled={}",
+        "straggler-analyzer bind={} pending_limit={} finalized_limit={} history_limit={} job_limit={} iteration_state_limit={} window_timeout_ms={} finalized_ttl_ms={} history_ttl_ms={} job_idle_ttl_ms={} iteration_state_ttl_ms={} iteration_correlation_wait_ms={} iteration_top_k={} ratio_threshold={} robust_z_threshold={} history_windows={} required_bad_windows={} transfer_min_excess_ms={} temporal_baseline_windows={} temporal_min_samples={} temporal_z_threshold={} episode_recovery_windows={} min_explanation_ratio={} debug_records={} dingtalk_enabled={}",
         args.bind, args.max_pending_cohorts, args.max_finalized_tombstones,
         args.max_rank_histories, args.max_active_jobs, args.max_iteration_states, args.window_timeout_ms,
         args.finalized_ttl().as_millis(), args.rank_history_ttl_ms, args.job_idle_ttl_ms,
         args.iteration_state_ttl_ms, args.iteration_correlation_wait_ms, args.iteration_top_k,
         args.ratio_threshold, args.robust_z_threshold, args.history_windows, args.required_bad_windows,
+        args.transfer_min_excess_ms, args.temporal_baseline_windows, args.temporal_min_samples,
+        args.temporal_z_threshold, args.episode_recovery_windows, args.min_explanation_ratio,
         args.debug_records, dingtalk.enabled(),
     );
 
@@ -1292,6 +1617,48 @@ mod tests {
             .collect()
     }
 
+    fn analyze_h2d_pair(
+        window_id: u64,
+        call_index: i32,
+        elapsed_ms: [f64; 2],
+        args: &Args,
+        histories: &mut HashMap<RankHistoryKey, RankHistory>,
+        observability: &mut BTreeMap<String, RegionStats>,
+    ) {
+        let records: HashMap<i64, MetricRecord> = elapsed_ms
+            .into_iter()
+            .enumerate()
+            .map(|(rank, elapsed_ms)| {
+                let mut record = metric(elapsed_ms);
+                record.window_id = window_id;
+                record.iteration_id = window_id as i64;
+                record.global_rank = rank as i64;
+                record.local_rank = rank as i32;
+                record.expert_dp_rank = rank as i32;
+                record.region = "batch_h2d".into();
+                record.work_units = 32_768;
+                record.call_index = call_index;
+                (record.global_rank, record)
+            })
+            .collect();
+        let key = CohortKey::from(records.values().next().unwrap());
+        let now = Instant::now() + Duration::from_millis(window_id);
+        analyze_window(
+            &key,
+            WindowState {
+                first_seen: now,
+                records,
+            },
+            args,
+            histories,
+            observability,
+            &mut ResourceCounters::default(),
+            &mut IterationGate::default(),
+            None,
+            now,
+        );
+    }
+
     fn args() -> Args {
         Args {
             bind: "127.0.0.1:0".parse().unwrap(),
@@ -1302,6 +1669,12 @@ mod tests {
             robust_z_threshold: 5.0,
             history_windows: 5,
             required_bad_windows: 1,
+            transfer_min_excess_ms: 0.10,
+            temporal_baseline_windows: 32,
+            temporal_min_samples: 8,
+            temporal_z_threshold: 5.0,
+            episode_recovery_windows: 3,
+            min_explanation_ratio: 0.05,
             stats_interval_ms: 5_000,
             debug_records: false,
             max_pending_cohorts: 50_000,
@@ -1381,8 +1754,15 @@ mod tests {
             ratio: (12.0 + excess_ms) / 12.0,
             robust_z: 8.0,
             estimated_excess_ms: excess_ms,
+            dynamic_excess_threshold_ms: 0.1,
+            temporal_self_z: Some(8.0),
+            temporal_peer_z: Some(8.0),
+            temporal_samples: 16,
             bad_windows: usize::from(high_confidence) * 3,
             high_confidence,
+            projected_iteration_excess_ms: 0.0,
+            explanation_ratio: 0.0,
+            causal_confidence: false,
             microbatch_id: 1,
             num_microbatches: 4,
             vp_stage: 0,
@@ -1433,6 +1813,7 @@ mod tests {
         let mut args = args();
         args.iteration_correlation_wait_ms = 0;
         args.iteration_top_k = 2;
+        args.min_explanation_ratio = 0.001;
         let now = Instant::now();
         let key = IterationKey {
             job_id: "job".into(),
@@ -1460,7 +1841,36 @@ mod tests {
         assert_eq!(gate.stats.slow_iterations, 1);
         assert_eq!(gate.stats.notifications_emitted, 1);
         assert_eq!(gate.stats.notifications_with_high_confidence, 1);
+        assert_eq!(gate.stats.notifications_with_causal_confidence, 1);
         assert!(gate.states[&key].notified);
+    }
+
+    #[test]
+    fn statistical_signal_without_iteration_impact_is_not_causal() {
+        let mut args = args();
+        args.iteration_correlation_wait_ms = 0;
+        let now = Instant::now();
+        let key = IterationKey {
+            job_id: "job".into(),
+            iteration_id: 7,
+        };
+        let mut gate = IterationGate::default();
+        let mut resources = ResourceCounters::default();
+        gate.observe_timing(iteration_record(7, 48_000.0), now, &mut resources, &args);
+        gate.observe_candidate(
+            key,
+            iteration_candidate(2, 0.1, true),
+            5,
+            now,
+            &mut resources,
+            &args,
+        );
+        gate.flush_due(now, &DingTalkNotifier::disabled(), &args);
+
+        assert_eq!(gate.stats.notifications_with_high_confidence, 1);
+        assert_eq!(gate.stats.notifications_without_high_confidence, 0);
+        assert_eq!(gate.stats.notifications_with_causal_confidence, 0);
+        assert_eq!(gate.stats.notifications_without_causal_confidence, 1);
     }
 
     #[test]
@@ -1475,6 +1885,7 @@ mod tests {
 
         assert_eq!(gate.stats.notifications_emitted, 1);
         assert_eq!(gate.stats.notifications_without_high_confidence, 1);
+        assert_eq!(gate.stats.notifications_without_causal_confidence, 1);
     }
 
     #[test]
@@ -1507,6 +1918,21 @@ mod tests {
         assert_eq!(alert_type("optimizer_d2h"), "d2h_slow_node");
         assert_eq!(alert_type("optimizer_h2d"), "h2d_slow_node");
         assert_eq!(alert_type("mlp_compute"), "compute_slow_node");
+    }
+
+    #[test]
+    fn compute_history_does_not_split_by_transfer_context_fields() {
+        let mut left = metric(10.0);
+        left.call_index = 1;
+        left.work_units = 1_024;
+        let mut right = left.clone();
+        right.call_index = 9;
+        right.work_units = 1_048_576;
+
+        assert_eq!(
+            HistoryContext::from_record(&left),
+            HistoryContext::from_record(&right)
+        );
     }
 
     #[test]
@@ -1608,6 +2034,158 @@ mod tests {
     }
 
     #[test]
+    fn stable_dp2_transfer_asymmetry_becomes_temporal_baseline_not_alert() {
+        let mut args = args();
+        args.expected_per_cohort = 2;
+        args.min_samples = 2;
+        args.required_bad_windows = 3;
+        args.temporal_min_samples = 4;
+        args.temporal_baseline_windows = 8;
+        args.transfer_min_excess_ms = 0.05;
+        let mut histories = HashMap::new();
+        let mut observability = BTreeMap::new();
+
+        for window_id in 0..10 {
+            analyze_h2d_pair(
+                window_id,
+                0,
+                [0.10, 0.20],
+                &args,
+                &mut histories,
+                &mut observability,
+            );
+        }
+
+        let stats = &observability["batch_h2d"];
+        assert_eq!(stats.alerts_emitted, 0);
+        assert!(stats.decisions_temporal_baseline_warming >= 4);
+        assert!(stats.decisions_temporal_z_below_threshold >= 1);
+    }
+
+    #[test]
+    fn dp2_transfer_regression_alerts_once_after_temporal_confirmation() {
+        let mut args = args();
+        args.expected_per_cohort = 2;
+        args.min_samples = 2;
+        args.required_bad_windows = 3;
+        args.temporal_min_samples = 4;
+        args.temporal_baseline_windows = 16;
+        args.transfer_min_excess_ms = 0.05;
+        let mut histories = HashMap::new();
+        let mut observability = BTreeMap::new();
+
+        for window_id in 0..4 {
+            analyze_h2d_pair(
+                window_id,
+                0,
+                [0.10, 0.10],
+                &args,
+                &mut histories,
+                &mut observability,
+            );
+        }
+        for window_id in 4..8 {
+            analyze_h2d_pair(
+                window_id,
+                0,
+                [0.10, 0.50],
+                &args,
+                &mut histories,
+                &mut observability,
+            );
+        }
+
+        let stats = &observability["batch_h2d"];
+        assert_eq!(stats.alerts_emitted, 1);
+        assert_eq!(stats.alerts_suppressed_active_episode, 1);
+        assert_eq!(stats.decisions_streak_below_required, 2);
+    }
+
+    #[test]
+    fn transfer_absolute_floor_filters_large_ratio_with_tiny_excess() {
+        let mut args = args();
+        args.expected_per_cohort = 2;
+        args.min_samples = 2;
+        args.required_bad_windows = 1;
+        args.temporal_min_samples = 1;
+        args.temporal_baseline_windows = 8;
+        args.transfer_min_excess_ms = 0.10;
+        let mut histories = HashMap::new();
+        let mut observability = BTreeMap::new();
+
+        analyze_h2d_pair(
+            0,
+            0,
+            [0.01, 0.01],
+            &args,
+            &mut histories,
+            &mut observability,
+        );
+        analyze_h2d_pair(
+            1,
+            0,
+            [0.01, 0.05],
+            &args,
+            &mut histories,
+            &mut observability,
+        );
+
+        let stats = &observability["batch_h2d"];
+        assert_eq!(stats.alerts_emitted, 0);
+        assert_eq!(stats.decisions_transfer_excess_below_threshold, 1);
+    }
+
+    #[test]
+    fn transfer_call_sites_keep_independent_temporal_baselines() {
+        let mut args = args();
+        args.expected_per_cohort = 2;
+        args.min_samples = 2;
+        args.required_bad_windows = 1;
+        args.temporal_min_samples = 2;
+        args.temporal_baseline_windows = 8;
+        args.transfer_min_excess_ms = 0.05;
+        let mut histories = HashMap::new();
+        let mut observability = BTreeMap::new();
+
+        analyze_h2d_pair(
+            0,
+            0,
+            [0.10, 0.10],
+            &args,
+            &mut histories,
+            &mut observability,
+        );
+        analyze_h2d_pair(
+            1,
+            0,
+            [0.10, 0.10],
+            &args,
+            &mut histories,
+            &mut observability,
+        );
+        analyze_h2d_pair(
+            2,
+            1,
+            [0.10, 0.50],
+            &args,
+            &mut histories,
+            &mut observability,
+        );
+        analyze_h2d_pair(
+            3,
+            0,
+            [0.10, 0.50],
+            &args,
+            &mut histories,
+            &mut observability,
+        );
+
+        let stats = &observability["batch_h2d"];
+        assert_eq!(stats.alerts_emitted, 1);
+        assert_eq!(stats.decisions_temporal_baseline_warming, 1);
+    }
+
+    #[test]
     fn pairwise_is_only_selected_for_an_expected_two_rank_cohort() {
         let mut args = args();
         args.expected_per_cohort = 2;
@@ -1632,12 +2210,44 @@ mod tests {
     #[test]
     fn history_requires_consecutive_observations_and_rejects_reordering() {
         let now = Instant::now();
+        let args = args();
         let mut history = RankHistory::new(now);
-        assert_eq!(history.observe(1, true, 5, now).0, 1);
-        assert_eq!(history.observe(2, false, 5, now).0, 0);
-        assert_eq!(history.observe(4, true, 5, now).0, 1);
-        assert_eq!(history.observe(6, true, 5, now).0, 2);
-        assert_eq!(history.observe(5, true, 5, now).0, 1);
+        history.prepare_window(1, now);
+        assert_eq!(history.observe_decision(true, &args).bad_windows, 1);
+        history.prepare_window(2, now);
+        assert_eq!(history.observe_decision(false, &args).bad_windows, 0);
+        history.prepare_window(4, now);
+        assert_eq!(history.observe_decision(true, &args).bad_windows, 1);
+        history.prepare_window(6, now);
+        assert_eq!(history.observe_decision(true, &args).bad_windows, 2);
+        history.prepare_window(5, now);
+        assert_eq!(history.observe_decision(true, &args).bad_windows, 1);
+    }
+
+    #[test]
+    fn alert_episode_recovers_after_configured_clean_windows() {
+        let now = Instant::now();
+        let mut args = args();
+        args.required_bad_windows = 1;
+        args.episode_recovery_windows = 2;
+        let mut history = RankHistory::new(now);
+
+        let first = history.observe_decision(true, &args);
+        assert!(first.emit_episode);
+        assert!(!first.suppressed_active_episode);
+
+        let repeated = history.observe_decision(true, &args);
+        assert!(!repeated.emit_episode);
+        assert!(repeated.suppressed_active_episode);
+
+        let first_clean = history.observe_decision(false, &args);
+        assert!(!first_clean.recovered_episode);
+        let recovered = history.observe_decision(false, &args);
+        assert!(recovered.recovered_episode);
+
+        let new_episode = history.observe_decision(true, &args);
+        assert!(new_episode.emit_episode);
+        assert!(!new_episode.suppressed_active_episode);
     }
 
     #[test]
@@ -1763,6 +2373,7 @@ mod tests {
                 hostname: "node".into(),
                 global_rank: window_id as i64,
                 region: "mlp_compute".into(),
+                context: HistoryContext::from_record(&record),
             };
             ensure_history_capacity(&mut histories, &mut resources, &args);
             histories.insert(
@@ -1788,5 +2399,13 @@ mod tests {
         pairwise_args.expected_per_cohort = 2;
         pairwise_args.min_samples = 1;
         assert!(pairwise_args.validate().is_err());
+
+        let mut temporal_args = args();
+        temporal_args.temporal_min_samples = temporal_args.temporal_baseline_windows + 1;
+        assert!(temporal_args.validate().is_err());
+
+        let mut explanation_args = args();
+        explanation_args.min_explanation_ratio = 1.01;
+        assert!(explanation_args.validate().is_err());
     }
 }

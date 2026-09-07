@@ -1,5 +1,27 @@
 # Kimi-K2 K8S deployment
 
+## Build the release archive
+
+Run from any working directory:
+
+```bash
+/path/to/straggler-observer/scripts/release/kimi_k2/package_release.sh
+```
+
+The script builds both Rust release binaries, writes the archive and its SHA-256 file under
+`dist/`, verifies required package entries, and validates the checksum. A dirty worktree is named
+`<git-revision>-dirty` by default so an older package is not silently overwritten. Use a label or
+an explicit version when preparing a named test release:
+
+```bash
+RELEASE_LABEL=stat-denoise ./scripts/release/kimi_k2/package_release.sh
+VERSION=2f9452a-stat-denoise ./scripts/release/kimi_k2/package_release.sh
+```
+
+`SKIP_BUILD=1` reuses existing release binaries. Existing output is refused by default;
+`FORCE=1` explicitly allows replacement. The archive contains `RELEASE-METADATA` with the Git
+revision and clean/dirty state, but it never copies logs, `.env` files, or webhook configuration.
+
 Extract this release into a shared directory mounted at the same path on every
 training node. The platform command can then remain a single shell command:
 
@@ -51,6 +73,12 @@ Logs default to `$OUTPUT_DIR/straggler-logs/$JOB_ID`, or to
 - `STRAGGLER_MIN_SAMPLES`
 - `STRAGGLER_RATIO_THRESHOLD` (default 1.30)
 - `STRAGGLER_ROBUST_Z_THRESHOLD`
+- `STRAGGLER_TRANSFER_MIN_EXCESS_MS` (default 0.10; H2D/D2H measurement-noise floor)
+- `STRAGGLER_TEMPORAL_BASELINE_WINDOWS` (default 32)
+- `STRAGGLER_TEMPORAL_MIN_SAMPLES` (default 8)
+- `STRAGGLER_TEMPORAL_Z_THRESHOLD` (default 5.0)
+- `STRAGGLER_EPISODE_RECOVERY_WINDOWS` (default 3)
+- `STRAGGLER_MIN_EXPLANATION_RATIO` (default 0.05)
 - `STRAGGLER_DINGTALK_WEBHOOK` (optional; inject the robot URL through a Secret)
 - `STRAGGLER_DINGTALK_COOLDOWN_SECONDS` (default 300; 0 disables cooldown)
 - `STRAGGLER_DEBUG_RECORDS` (default 0; set to 1 only for short raw-record diagnostics)
@@ -80,6 +108,19 @@ reported as an unlocalized job-level slowdown. Normal iterations and rank candid
 continue to appear in Analyzer JSON output without producing DingTalk notifications.
 When no candidate is high confidence, the notification explicitly says the root cause
 is unlocalized and labels Top-K entries as weak correlations rather than causes.
+
+Transfer candidates use a context-local temporal baseline in addition to the cohort peer test.
+The context separates provider, model layout, VP stage, call index, and transfer-size bucket.
+Context histories survive sampling rotation and remain bounded by the global history capacity/TTL.
+After at least eight baseline samples, an H2D/D2H signal must exceed the configured absolute
+floor, its dynamic median/MAD excess threshold, its own historical robust-z threshold, and its
+historical peer log-ratio threshold. A confirmed episode is emitted once and must observe three
+clean samples before it can alert again.
+
+Slow-iteration candidates report both statistical signal confidence and causal confidence. The
+single-sample excess is projected by `num_microbatches`; only a candidate explaining at least
+`STRAGGLER_MIN_EXPLANATION_RATIO` of the iteration excess is treated as a causal high-confidence
+candidate. A statistically unusual but operationally tiny transfer remains diagnostic evidence.
 
 The X1W adapter instruments the module-local `musa_patch.training.train_step()` used
 by the real training loop. It finishes timing after that loop's existing post-step

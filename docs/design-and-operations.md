@@ -364,7 +364,10 @@ Analyzer 将告警输出为一行 JSON，包含原始 rank 信息、原始耗时
 `analysis_mode`、`detection_method`、`comparison_baseline`、ratio、robust-z、
 连续坏次数和 cohort 覆盖率。`robust_z_applied` 表示 robust-z 是否参与本次
 判定；单位工作量模式还会输出 `normalized_ms_per_work_unit` 与
-`cohort_median_normalized_ms_per_work_unit`。stdout 应由日志采集系统接管。
+`cohort_median_normalized_ms_per_work_unit`。传输告警还包含
+`estimated_excess_ms`、`dynamic_excess_threshold_ms`、`temporal_self_z`、
+`temporal_peer_z` 和 `temporal_samples`，用于解释各层去噪结果。stdout 应由
+日志采集系统接管。
 
 ### 9.4 原始 rank 记录调试
 
@@ -520,6 +523,36 @@ pairwise 分支直接比较慢值/快值，并继续依靠 `required_bad_windows
 只有明确配置 `expected_per_cohort=2` 才会启用该分支；大 cohort 因丢包只收到
 两个样本时不会误切换为 DP2 策略。
 
+对于名称包含 H2D/D2H 的传输 region，peer 判定之后还要通过时序去噪。先计算：
+
+```text
+estimated_baseline_ms = comparison_baseline * work_units
+excess_ms             = max(0, elapsed_ms - estimated_baseline_ms)
+self_log              = log(analysis_value)
+peer_log_ratio        = log(ratio)
+```
+
+每个 rank 保存健康的 `self_log`、`peer_log_ratio` 和 `excess_ms` 基线。基线达到
+`temporal_min_samples` 后计算历史 median/MAD：
+
+```text
+self_z = (self_log - historical_median(self_log)) /
+         max(1.4826 * historical_MAD(self_log), log(1.01))
+
+peer_z = (peer_log_ratio - historical_median(peer_log_ratio)) /
+         max(1.4826 * historical_MAD(peer_log_ratio), log(1.01))
+
+dynamic_excess_threshold_ms = max(
+    transfer_min_excess_ms,
+    historical_median(excess_ms)
+      + temporal_z_threshold * 1.4826 * historical_MAD(excess_ms)
+)
+```
+
+传输信号必须同时满足 peer ratio/robust-z、动态绝对门槛、self-z 和 peer-z。
+未完成时序基线预热时仍可作为弱候选进入 iteration correlation，但不会形成传输
+高置信度 NodeAlert。确认异常的样本不写回健康基线，避免故障把阈值逐步抬高。
+
 `comparison_baseline` 小于等于 0 时不分析该 cohort。告警里的
 `cohort_median_ms` 始终是原始 `elapsed_ms` 中位数；单位工作量模式额外输出
 `normalized_ms_per_work_unit` 和
@@ -530,21 +563,31 @@ Analyzer stats 使用 `cohorts_analyzed_raw`、
 `cohorts_analyzed_median_mad` 和 `cohorts_analyzed_pairwise_ratio` 说明实际
 采用的归一化与检测路径。
 
-### 11.5 连续坏观测
+### 11.5 上下文历史、连续证据与 episode
 
-历史按以下键维护：
+传输 region 的状态容量按以下完整上下文键维护：
 
 ```text
 job_id + hostname + global_rank + region
++ provider + model_layout_signature + vp_stage + call_index + transfer_work_units_bucket
 ```
+
+`work_units_bucket` 是向上取整的二进制数量级，仅对传输 region 生效。不同调用点和
+明显不同传输大小的历史分别保留，因此采样轮转离开某个调用点再返回时无需重新预热；
+这些状态仍统一受 `max_rank_histories` 和 rank-history TTL 约束。某个上下文自身收到
+乱序窗口时，才会清空该上下文的统计基线、连续证据和 episode 状态。
+非传输 compute region 继续使用 `job_id + hostname + global_rank + region`，不会因为
+本地层调用点数量扩大 history 基数。
 
 每次观测：
 
 1. 要求 `window_id` 严格大于该 rank/region 上一次已处理窗口；
-2. 重复或乱序窗口会清空旧历史；
-3. 将当前 `bad` 放入长度不超过 `history_windows` 的队列；
+2. 重复或乱序会清空该上下文的旧历史；
+3. 将完成全部去噪后的 `signal_bad` 放入长度不超过 `history_windows` 的队列；
 4. 从队尾向前统计连续 `true` 数量；
-5. 只有当前为坏且连续数量达到 `required_bad_windows` 才告警。
+5. 当前为坏且连续数量达到 `required_bad_windows` 时开启一个告警 episode；
+6. episode 激活期间不重复输出 NodeAlert；连续
+   `episode_recovery_windows` 个干净观测后关闭，之后的新异常才能再次告警。
 
 例如 `坏、好、坏、好、坏` 不会告警；`好、好、坏、坏、坏` 在阈值为 3 时告警。
 
@@ -579,13 +622,27 @@ rank 相对检测与作业影响采用以下组合：
 | 迭代影响 | rank 证据 | 动作 |
 | --- | --- | --- |
 | 正常 | 有或无 | 输出 timing/NodeAlert JSON，不发送迭代钉钉通知 |
-| 严重变慢 | 有 | 输出 slowdown，附按估算额外耗时排序的 Top-K |
+| 严重变慢 | 有 | 输出 slowdown，附按投影解释度排序的 Top-K |
 | 严重变慢 | 无 | 输出 slowdown，标记未定位并提示排查通信、数据和 optimizer |
 
 Analyzer 会为同一 `JOB_ID + iteration_id` 暂存 timing 和候选，允许两类 UDP 记录乱序
 到达。收到慢 iteration 后默认等待 5 秒再通知，使对应 cohort 有时间 finalize。
 候选不要求已经形成 NodeAlert；所有 ratio 大于 1 的样本都可进入 Top-K。
-`high_confidence=true` 才表示它同时满足 ratio、robust-z 和连续坏窗口门槛。
+`high_confidence=true` 表示统计信号通过 peer/temporal/absolute/streak 门槛，但不再
+直接等同于慢迭代根因。Analyzer 将采样点的单次额外耗时乘以
+`max(num_microbatches, 1)` 得到 `projected_iteration_excess_ms`，并计算：
+
+```text
+explanation_ratio = projected_iteration_excess_ms /
+                    max(actual_iteration_ms - expected_iteration_ms, epsilon)
+causal_confidence  = high_confidence &&
+                     explanation_ratio >= min_explanation_ratio
+```
+
+slowdown JSON 同时输出 `signal_confidence_candidates`、
+`causal_confidence_candidates` 和最大解释度。为兼容既有消费者，原有
+`high_confidence_candidates` 继续等于统计信号高置信度数量；钉钉定位结论只把
+`causal_confidence=true` 视为有解释力的根因候选。
 单位工作量候选的估算额外耗时为
 `elapsed_ms - comparison_baseline * work_units`，原始耗时模式为
 `elapsed_ms - comparison_baseline`。
@@ -731,6 +788,12 @@ python -m megatron_straggler_patch.launcher \
 | `--robust-z-threshold` | 5.0 | Median+MAD 模式的 robust-z 阈值；DP2 pairwise 不应用 |
 | `--history-windows` | 5 | 每 rank/region 历史容量 |
 | `--required-bad-windows` | 3 | 连续坏观测阈值 |
+| `--transfer-min-excess-ms` | 0.10 | H2D/D2H 相对 peer 的最小绝对额外耗时地板 |
+| `--temporal-baseline-windows` | 32 | 每 rank 当前传输上下文的健康基线容量 |
+| `--temporal-min-samples` | 8 | 启用传输 self/peer 时序判定所需基线样本数 |
+| `--temporal-z-threshold` | 5.0 | 传输 self 和 peer log-ratio 历史 robust-z 门槛，同时用于动态 excess MAD 倍数 |
+| `--episode-recovery-windows` | 3 | 激活 episode 关闭前所需连续干净观测数 |
+| `--min-explanation-ratio` | 0.05 | 候选成为慢迭代因果高置信度所需最低解释比例 |
 | `--debug-records` | false | 输出每条有效原始 rank 记录；仅用于短时诊断 |
 | `--max-pending-cohorts` | 50000 | 未完成 cohort 硬上限 |
 | `--max-finalized-tombstones` | 250000 | finalized 墓碑硬上限 |
@@ -745,18 +808,24 @@ python -m megatron_straggler_patch.launcher \
 | `--iteration-correlation-wait-ms` | 5000 | 慢 iteration 等待候选乱序到达的时间 |
 | `--iteration-top-k` | 3 | slowdown 告警最多携带的候选数 |
 
-应保证 `required_bad_windows <= history_windows`，否则告警条件永远无法满足。
+应保证 `required_bad_windows <= history_windows`、
+`temporal_min_samples <= temporal_baseline_windows`，否则 Analyzer 启动失败。
 当 `expected-per-cohort=2` 时，`min-samples` 必须为 2，防止单条残缺
 cohort 被分析并重置 rank 的连续坏历史。
+
+传输 history 的基数大致随“活跃 rank × 传输 region × 已采样上下文”增长。生产部署应
+观察 stats 中的 `rank_histories` 与 `rank_histories_evicted_capacity`；后者持续增长表示
+基线在容量淘汰后反复预热，需要在可接受 RSS 范围内提高 `--max-rank-histories`。
 
 ### 15.4 生产阈值与自动校准
 
 生产环境不应要求使用者在作业启动前人工找到一组通用的 `ratio_threshold`、
 `robust_z_threshold` 和 `required_bad_windows`。这些低层统计参数会随 cohort
 大小、模型结构、micro-batch 数、采样区域、调用点轮转周期和硬件代际变化。
-期望大小为 2 的 cohort 已自动使用 pairwise ratio，不应用 robust-z；更大的 cohort
-使用 Median+MAD。两样本方法的统计证据仍弱于 DP30 等大 cohort，必须依靠连续
-窗口、注入演练和误报预算验证，不能把小规模验收参数直接外推到数千卡训练。
+期望大小为 2 的 cohort 自动使用 pairwise ratio，不应用 cohort robust-z；传输
+region 再用有方向的 peer log-ratio 历史和 rank 自身历史补充时序统计。更大的 cohort
+使用 Median+MAD。两样本方法的横截面证据仍弱于 DP30 等大 cohort，必须依靠动态
+绝对门槛、时间基线、注入演练和误报预算验证，不能把小规模验收参数直接外推到数千卡训练。
 
 当前实现已有作业级理论 iteration 影响门控，但 rank 定位仍使用固定阈值和严格连续
 坏观测，因此必须注意以下耦合：

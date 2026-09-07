@@ -113,6 +113,16 @@ pub struct NodeAlert {
     pub cohort_median_ms: f64,
     pub ratio: f64,
     pub robust_z: f64,
+    #[serde(default)]
+    pub estimated_excess_ms: f64,
+    #[serde(default)]
+    pub dynamic_excess_threshold_ms: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temporal_self_z: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temporal_peer_z: Option<f64>,
+    #[serde(default)]
+    pub temporal_samples: usize,
     pub bad_windows: usize,
     pub history_windows: usize,
     pub cohort_received: usize,
@@ -233,6 +243,11 @@ mod tests {
         assert_eq!(decoded.detection_method, "median_mad");
         assert!(decoded.robust_z_applied);
         assert_eq!(decoded.comparison_baseline, 0.0);
+        assert_eq!(decoded.estimated_excess_ms, 0.0);
+        assert_eq!(decoded.dynamic_excess_threshold_ms, 0.0);
+        assert_eq!(decoded.temporal_self_z, None);
+        assert_eq!(decoded.temporal_peer_z, None);
+        assert_eq!(decoded.temporal_samples, 0);
         assert_eq!(decoded.expected_iteration_ms, None);
         assert_eq!(decoded.iteration_overrun_ratio, None);
         assert_eq!(decoded.iteration_warmup, None);

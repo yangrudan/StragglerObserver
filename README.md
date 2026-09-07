@@ -60,6 +60,16 @@ python -m pip install --no-deps -e .
 
 也可以不安装 Python 包，直接把 `python/src` 加入 `PYTHONPATH`。
 
+制作 Kimi-K2/X1W 可分发包时运行：
+
+```bash
+RELEASE_LABEL=stat-denoise ./scripts/release/kimi_k2/package_release.sh
+```
+
+脚本会构建 release 二进制，在 `dist/` 生成 `.tar.gz` 和 `.sha256`，并校验归档内容与
+checksum。工作区有未提交改动时默认在版本末尾增加 `-dirty`；也可以通过 `VERSION`
+指定完整包版本。详细选项可运行脚本的 `--help`。
+
 ## 11904 卡部署参数
 
 `tp1-pp31-ep8-cp1` 下，训练数据并行大小是
@@ -320,7 +330,8 @@ export MCORE_STRAGGLER_EXTRA_HOOKS='[
 ```
 
 大于两个样本的 cohort 需同时满足相对中位数倍率、MAD robust-z 和连续窗口
-次数；DP2 则满足 peer ratio 和连续窗口次数，避免把一次抖动直接判为慢节点。
+次数。DP2 使用 peer ratio；对于 H2D/D2H，还必须通过绝对额外耗时、rank 自身
+历史和配对 log-ratio 历史三层门槛，避免小基线把微秒抖动放大成慢节点。
 `local_expert_compute` 和 D2H/H2D region 在 cohort 内所有
 `work_units > 0` 时输出 `analysis_mode=elapsed_ms_per_work_unit`，并附带
 `normalized_ms_per_work_unit` 与 cohort 对应中位数；`ratio`、`robust_z`
@@ -330,6 +341,23 @@ export MCORE_STRAGGLER_EXTRA_HOOKS='[
 `d2h_slow_node`，H2D region 输出
 `h2d_slow_node`，其余输出 `compute_slow_node`。后续可由日志采集系统消费 stdout，再关联 MUSA 频率、温度、
 ECC、PCIe/NUMA 等硬件遥测。
+
+传输去噪默认参数为：
+
+```bash
+export STRAGGLER_TRANSFER_MIN_EXCESS_MS=0.10
+export STRAGGLER_TEMPORAL_BASELINE_WINDOWS=32
+export STRAGGLER_TEMPORAL_MIN_SAMPLES=8
+export STRAGGLER_TEMPORAL_Z_THRESHOLD=5.0
+export STRAGGLER_EPISODE_RECOVERY_WINDOWS=3
+export STRAGGLER_MIN_EXPLANATION_RATIO=0.05
+```
+
+时间基线按 provider、layout、VP stage、call index 和传输 work-unit 数量级隔离；
+各上下文独立保留，采样轮转后返回原调用点不需要重新预热。基线就绪后，传输异常必须同时满足 peer 判定、动态绝对
+门槛、self robust-z 和 peer log-ratio robust-z。动态绝对门槛为固定噪声地板与
+历史 `median(excess)+k*MAD(excess)` 的较大者。持续异常只在 episode 首次确认时
+输出，连续 3 个干净观测后才允许下一次告警。
 
 需要比较异常 rank 与同 cohort 的全部正常 peer 时，可临时为 Analyzer 增加
 `--debug-records`；默认关闭。发布安装脚本可在 source 前设置：
@@ -370,9 +398,11 @@ slow = overrun_ratio >= configured_overrun_ratio
 实现包含已提交的设备工作，但不会新增一次同步。
 
 慢迭代会等待默认 5 秒关联乱序到达的计算样本，然后输出
-`straggler_iteration_slowdown`。其中 `candidates` 是按估算额外耗时排序的 Top-K，
-`high_confidence=true` 表示该候选还满足原有 ratio、robust-z 和连续坏窗口条件。
-没有候选时仍输出慢迭代告警，并明确提示检查通信、数据加载和 optimizer。
+`straggler_iteration_slowdown`。候选的单次额外耗时按 `num_microbatches` 投影到整轮，
+并除以迭代相对理论值的总额外耗时得到 `explanation_ratio`。`high_confidence=true`
+表示统计信号已确认；只有解释度达到 `STRAGGLER_MIN_EXPLANATION_RATIO` 时，新增的
+`causal_confidence=true` 才表示它有资格作为慢迭代根因。没有因果高置信度候选时，
+通知明确显示“根因未定位”。
 
 ### 钉钉机器人通知
 
