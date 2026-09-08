@@ -104,7 +104,7 @@ struct Args {
     #[arg(long, default_value_t = 5_000)]
     iteration_correlation_wait_ms: u64,
     /// Strictly consecutive slow iterations required before slowdown notification.
-    #[arg(long, default_value_t = 3)]
+    #[arg(long, default_value_t = 5)]
     required_slow_iterations: usize,
     #[arg(long, default_value_t = 3)]
     iteration_top_k: usize,
@@ -1848,7 +1848,7 @@ mod tests {
 
         assert_eq!(args.transfer_min_bytes, 16_777_216);
         assert_eq!(args.transfer_ratio_threshold, 2.0);
-        assert_eq!(args.required_slow_iterations, 3);
+        assert_eq!(args.required_slow_iterations, 5);
         assert!(args.validate().is_ok());
     }
 

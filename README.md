@@ -95,7 +95,7 @@ Analyzer cohort 不是 248，而是 48 个 Expert-DP 副本。
   --transfer-min-bytes 16777216 \
   --history-windows 5 \
   --required-bad-windows 3 \
-  --required-slow-iterations 3
+  --required-slow-iterations 5
 ```
 
 Analyzer 最好运行在训练作业之外的可观测/管理节点。若只能放在训练节点，
@@ -359,7 +359,7 @@ export STRAGGLER_TEMPORAL_MIN_SAMPLES=8
 export STRAGGLER_TEMPORAL_Z_THRESHOLD=5.0
 export STRAGGLER_EPISODE_RECOVERY_WINDOWS=3
 export STRAGGLER_MIN_EXPLANATION_RATIO=0.05
-export STRAGGLER_REQUIRED_SLOW_ITERATIONS=3
+export STRAGGLER_REQUIRED_SLOW_ITERATIONS=5
 ```
 
 时间基线按 provider、layout、VP stage、call index 和传输 work-unit 数量级隔离；
@@ -394,7 +394,7 @@ PP/EP、iteration、microbatch、VP stage、call index 和 layout signature 找�
 job 级计时记录。变量单位是毫秒，例如 7 秒必须填写 `7000`，不能填写 `7`：
 
 ```json
-{"schema_version":1,"event":"straggler_iteration_timing","job_id":"123","iteration_id":1901,"actual_iteration_ms":48200.0,"expected_iteration_ms":26000.0,"overrun_ratio":0.8538,"overrun_threshold":0.8,"slow":true,"consecutive_slow_iterations":3,"required_slow_iterations":3}
+{"schema_version":1,"event":"straggler_iteration_timing","job_id":"123","iteration_id":1901,"actual_iteration_ms":48200.0,"expected_iteration_ms":26000.0,"overrun_ratio":0.8538,"overrun_threshold":0.8,"slow":true,"consecutive_slow_iterations":5,"required_slow_iterations":5}
 ```
 
 判定公式为：
@@ -409,8 +409,8 @@ slow = overrun_ratio >= configured_overrun_ratio
 在训练循环本来就会执行的 post-step `torch.musa.synchronize()` 返回后结束计时。这个
 实现包含已提交的设备工作，但不会新增一次同步。
 
-Analyzer 默认要求同一 JOB 的 iteration ID 严格连续慢 3 轮，才在第 3 轮打开告警门控。
-单个 checkpoint 等偶发长迭代仍输出 `straggler_iteration_timing`，但前两轮不会输出
+Analyzer 默认要求同一 JOB 的 iteration ID 严格连续慢 5 轮，才在第 5 轮打开告警门控。
+单个 checkpoint 等偶发长迭代仍输出 `straggler_iteration_timing`，但前四轮不会输出
 `straggler_iteration_slowdown` 或发送钉钉。正常 iteration 或 iteration ID 跳变会重置
 连续计数；重复、乱序 timing 不推进计数。阈值由
 `--required-slow-iterations`（Kimi 发布脚本环境变量

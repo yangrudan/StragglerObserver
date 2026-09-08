@@ -95,7 +95,7 @@ if (( _straggler_rank == 0 )); then
       --temporal-z-threshold "${STRAGGLER_TEMPORAL_Z_THRESHOLD:-5.0}"
       --episode-recovery-windows "${STRAGGLER_EPISODE_RECOVERY_WINDOWS:-3}"
       --min-explanation-ratio "${STRAGGLER_MIN_EXPLANATION_RATIO:-0.05}"
-      --required-slow-iterations "${STRAGGLER_REQUIRED_SLOW_ITERATIONS:-3}"
+      --required-slow-iterations "${STRAGGLER_REQUIRED_SLOW_ITERATIONS:-5}"
     )
     case "${STRAGGLER_DEBUG_RECORDS:-0}" in
       1|true|TRUE|yes|YES|on|ON) _straggler_analyzer_args+=(--debug-records) ;;

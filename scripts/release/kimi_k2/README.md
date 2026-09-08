@@ -81,7 +81,7 @@ Logs default to `$OUTPUT_DIR/straggler-logs/$JOB_ID`, or to
 - `STRAGGLER_TEMPORAL_Z_THRESHOLD` (default 5.0)
 - `STRAGGLER_EPISODE_RECOVERY_WINDOWS` (default 3)
 - `STRAGGLER_MIN_EXPLANATION_RATIO` (default 0.05)
-- `STRAGGLER_REQUIRED_SLOW_ITERATIONS` (default 3; Analyzer alert gate)
+- `STRAGGLER_REQUIRED_SLOW_ITERATIONS` (default 5; Analyzer alert gate)
 - `STRAGGLER_DINGTALK_WEBHOOK` (optional; inject the robot URL through a Secret)
 - `STRAGGLER_DINGTALK_COOLDOWN_SECONDS` (default 300; 0 disables cooldown)
 - `STRAGGLER_DEBUG_RECORDS` (default 0; set to 1 only for short raw-record diagnostics)
@@ -111,7 +111,7 @@ reported as an unlocalized job-level slowdown. Normal iterations and rank candid
 continue to appear in Analyzer JSON output without producing DingTalk notifications.
 When no candidate is high confidence, the notification explicitly says the root cause
 is unlocalized and labels Top-K entries as weak correlations rather than causes.
-By default, a slowdown notification requires three strictly consecutive slow iteration IDs for
+By default, a slowdown notification requires five strictly consecutive slow iteration IDs for
 the same job. A normal iteration or an iteration-ID gap resets the streak; duplicate and
 out-of-order timing records do not advance it. Set `STRAGGLER_REQUIRED_SLOW_ITERATIONS` to tune
 this Analyzer-side gate.

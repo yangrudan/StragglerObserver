@@ -626,7 +626,7 @@ slow          = overrun_ratio >= configured_overrun_ratio
 不同模型和 JOB_ID。
 
 Analyzer 还按 JOB 维护 iteration 慢速 streak；默认
-`required_slow_iterations=3`，只有 iteration ID 严格连续且每轮都满足 slow 判定时才累加。
+`required_slow_iterations=5`，只有 iteration ID 严格连续且每轮都满足 slow 判定时才累加。
 正常轮或 ID 跳变重置计数，重复/乱序 timing 被忽略且不推进 streak。这是 Analyzer
 告警门控，不改变训练侧和 Node Agent 的采样。
 
@@ -724,7 +724,7 @@ export PYTHONPATH=/path/to/straggler-observer/python/src:$PYTHONPATH
   --robust-z-threshold 5.0 \
   --history-windows 5 \
   --required-bad-windows 3 \
-  --required-slow-iterations 3 \
+  --required-slow-iterations 5 \
   --transfer-min-bytes 16777216
 ```
 
@@ -826,7 +826,7 @@ python -m megatron_straggler_patch.launcher \
 | `--max-iteration-states` | 50000 | `JOB_ID + iteration_id` 门控状态硬上限 |
 | `--iteration-state-ttl-ms` | 300000 | timing/候选关联状态 TTL |
 | `--iteration-correlation-wait-ms` | 5000 | 慢 iteration 等待候选乱序到达的时间 |
-| `--required-slow-iterations` | 3 | 同一 JOB 严格连续慢 iteration 的告警门槛 |
+| `--required-slow-iterations` | 5 | 同一 JOB 严格连续慢 iteration 的告警门槛 |
 | `--iteration-top-k` | 3 | slowdown 告警最多携带的候选数 |
 
 应保证 `required_bad_windows <= history_windows`、
