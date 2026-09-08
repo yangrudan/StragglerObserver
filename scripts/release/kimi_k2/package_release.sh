@@ -88,9 +88,11 @@ trap 'rm -rf -- "$stage"' EXIT
 release_root="$stage/straggler-observer"
 mkdir -p -- "$release_root/python" "$release_root/rust" "$release_root/scripts/bin"
 
-cp -a -- "$ROOT/python/src" "$release_root/python/"
+# Some shared /tmp filesystems reject preserving source metadata. Package
+# contents do not depend on Python source modes, ownership, or timestamps.
+cp -r --no-preserve=mode,ownership,timestamps -- "$ROOT/python/src" "$release_root/python/"
 find "$release_root/python" -type d -name __pycache__ -prune -exec rm -rf -- {} +
-cp -a -- "$ROOT/python/pyproject.toml" "$release_root/python/"
+install -m 0644 -- "$ROOT/python/pyproject.toml" "$release_root/python/"
 install -m 0755 -- "$ROOT/rust/target/release/straggler-analyzer" "$release_root/rust/"
 install -m 0755 -- "$ROOT/rust/target/release/straggler-node-agent" "$release_root/rust/"
 install -m 0755 -- \
