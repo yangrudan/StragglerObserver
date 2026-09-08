@@ -13,6 +13,8 @@ mod dingtalk;
 
 use dingtalk::{DingTalkCountersSnapshot, DingTalkNotifier};
 
+const DEFAULT_TRANSFER_MIN_BYTES: u64 = 16 * 1024 * 1024;
+
 #[derive(Debug, Parser)]
 #[command(about = "Node-level analyzer for Megatron compute and D2H stragglers")]
 struct Args {
@@ -31,6 +33,10 @@ struct Args {
     #[arg(long, default_value_t = 1.30)]
     ratio_threshold: f64,
 
+    /// Relative slowdown threshold for H2D/D2H records that pass the size filter.
+    #[arg(long, default_value_t = 2.0)]
+    transfer_ratio_threshold: f64,
+
     #[arg(long, default_value_t = 5.0)]
     robust_z_threshold: f64,
 
@@ -43,6 +49,10 @@ struct Args {
     /// Minimum transfer excess above its peer baseline before it can be anomalous.
     #[arg(long, default_value_t = 0.10)]
     transfer_min_excess_ms: f64,
+
+    /// Ignore H2D/D2H records smaller than this many bytes during analysis.
+    #[arg(long, default_value_t = DEFAULT_TRANSFER_MIN_BYTES)]
+    transfer_min_bytes: u64,
 
     /// Number of healthy/context-local observations retained for temporal baselines.
     #[arg(long, default_value_t = 32)]
@@ -146,6 +156,9 @@ impl Args {
         if !self.ratio_threshold.is_finite() || self.ratio_threshold <= 1.0 {
             bail!("--ratio-threshold must be finite and greater than 1");
         }
+        if !self.transfer_ratio_threshold.is_finite() || self.transfer_ratio_threshold <= 1.0 {
+            bail!("--transfer-ratio-threshold must be finite and greater than 1");
+        }
         if !self.robust_z_threshold.is_finite() || self.robust_z_threshold < 0.0 {
             bail!("--robust-z-threshold must be finite and non-negative");
         }
@@ -175,6 +188,7 @@ impl Args {
 #[derive(Clone, Debug, Default, Serialize)]
 struct RegionStats {
     records_received: u64,
+    records_filtered_below_min_bytes: u64,
     cohorts_complete: u64,
     cohorts_partial: u64,
     cohorts_insufficient: u64,
@@ -1176,6 +1190,28 @@ fn is_transfer_region(region: &str) -> bool {
     region.contains("d2h") || region.contains("h2d")
 }
 
+fn ratio_threshold_for_region(region: &str, args: &Args) -> f64 {
+    if is_transfer_region(region) {
+        args.transfer_ratio_threshold
+    } else {
+        args.ratio_threshold
+    }
+}
+
+fn admit_record_for_analysis(
+    observability: &mut BTreeMap<String, RegionStats>,
+    record: &MetricRecord,
+    args: &Args,
+) -> bool {
+    let region_stats = observability.entry(record.region.clone()).or_default();
+    region_stats.records_received += 1;
+    if is_transfer_region(&record.region) && record.work_units < args.transfer_min_bytes {
+        region_stats.records_filtered_below_min_bytes += 1;
+        return false;
+    }
+    true
+}
+
 fn prefers_work_unit_normalization(region: &str) -> bool {
     region.eq_ignore_ascii_case("local_expert_compute") || is_transfer_region(region)
 }
@@ -1224,6 +1260,7 @@ fn analyze_window(
         return;
     };
     let detection = detection_method(args, cohort_received);
+    let ratio_threshold = ratio_threshold_for_region(&key.region, args);
     let region_stats = observability.entry(key.region.clone()).or_default();
     match mode {
         AnalysisMode::ElapsedMsPerWorkUnit => region_stats.cohorts_analyzed_per_work_unit += 1,
@@ -1255,7 +1292,7 @@ fn analyze_window(
         let value = mode.value(&record);
         let ratio = value / comparison_baseline;
         let robust_z = (value - med) / (1.4826 * mad + epsilon);
-        let ratio_bad = ratio >= args.ratio_threshold;
+        let ratio_bad = ratio >= ratio_threshold;
         let robust_z_applied = detection.robust_z_applied();
         let z_bad = !robust_z_applied || robust_z >= args.robust_z_threshold;
         let bad = ratio_bad && z_bad;
@@ -1461,12 +1498,13 @@ async fn main() -> Result<()> {
     let timeout = Duration::from_millis(args.window_timeout_ms);
 
     eprintln!(
-        "straggler-analyzer bind={} pending_limit={} finalized_limit={} history_limit={} job_limit={} iteration_state_limit={} window_timeout_ms={} finalized_ttl_ms={} history_ttl_ms={} job_idle_ttl_ms={} iteration_state_ttl_ms={} iteration_correlation_wait_ms={} iteration_top_k={} ratio_threshold={} robust_z_threshold={} history_windows={} required_bad_windows={} transfer_min_excess_ms={} temporal_baseline_windows={} temporal_min_samples={} temporal_z_threshold={} episode_recovery_windows={} min_explanation_ratio={} debug_records={} dingtalk_enabled={}",
+        "straggler-analyzer bind={} pending_limit={} finalized_limit={} history_limit={} job_limit={} iteration_state_limit={} window_timeout_ms={} finalized_ttl_ms={} history_ttl_ms={} job_idle_ttl_ms={} iteration_state_ttl_ms={} iteration_correlation_wait_ms={} iteration_top_k={} ratio_threshold={} transfer_ratio_threshold={} robust_z_threshold={} history_windows={} required_bad_windows={} transfer_min_bytes={} transfer_min_excess_ms={} temporal_baseline_windows={} temporal_min_samples={} temporal_z_threshold={} episode_recovery_windows={} min_explanation_ratio={} debug_records={} dingtalk_enabled={}",
         args.bind, args.max_pending_cohorts, args.max_finalized_tombstones,
         args.max_rank_histories, args.max_active_jobs, args.max_iteration_states, args.window_timeout_ms,
         args.finalized_ttl().as_millis(), args.rank_history_ttl_ms, args.job_idle_ttl_ms,
         args.iteration_state_ttl_ms, args.iteration_correlation_wait_ms, args.iteration_top_k,
-        args.ratio_threshold, args.robust_z_threshold, args.history_windows, args.required_bad_windows,
+        args.ratio_threshold, args.transfer_ratio_threshold, args.robust_z_threshold,
+        args.history_windows, args.required_bad_windows, args.transfer_min_bytes,
         args.transfer_min_excess_ms, args.temporal_baseline_windows, args.temporal_min_samples,
         args.temporal_z_threshold, args.episode_recovery_windows, args.min_explanation_ratio,
         args.debug_records, dingtalk.enabled(),
@@ -1546,7 +1584,9 @@ async fn main() -> Result<()> {
                         );
                         iteration_gate.observe_timing(record, now, &mut resources, &args);
                     } else {
-                        observability.entry(record.region.clone()).or_default().records_received += 1;
+                        if !admit_record_for_analysis(&mut observability, &record, &args) {
+                            continue;
+                        }
                         insert_record(
                             &mut windows, &mut finalized, &mut histories, &mut jobs,
                             &mut resources, record, now, &args,
@@ -1666,10 +1706,12 @@ mod tests {
             min_samples: 4,
             window_timeout_ms: 5_000,
             ratio_threshold: 1.10,
+            transfer_ratio_threshold: 2.0,
             robust_z_threshold: 5.0,
             history_windows: 5,
             required_bad_windows: 1,
             transfer_min_excess_ms: 0.10,
+            transfer_min_bytes: DEFAULT_TRANSFER_MIN_BYTES,
             temporal_baseline_windows: 32,
             temporal_min_samples: 8,
             temporal_z_threshold: 5.0,
@@ -1705,6 +1747,89 @@ mod tests {
         record.iteration_overrun_ratio = Some(0.8);
         record.iteration_warmup = Some(5);
         record
+    }
+
+    #[test]
+    fn transfer_threshold_defaults_are_production_values() {
+        let args = Args::try_parse_from(["straggler-analyzer"]).unwrap();
+
+        assert_eq!(args.transfer_min_bytes, 16_777_216);
+        assert_eq!(args.transfer_ratio_threshold, 2.0);
+        assert!(args.validate().is_ok());
+    }
+
+    #[test]
+    fn transfer_ratio_threshold_must_be_finite_and_greater_than_one() {
+        for threshold in [1.0, 0.5, f64::INFINITY, f64::NAN] {
+            let mut args = args();
+            args.transfer_ratio_threshold = threshold;
+            assert!(args.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn transfer_size_filter_is_inclusive_and_does_not_filter_compute() {
+        let args = args();
+        let mut observability = BTreeMap::new();
+
+        let mut small_h2d = metric(1.0);
+        small_h2d.region = "batch_h2d".into();
+        small_h2d.work_units = DEFAULT_TRANSFER_MIN_BYTES - 1;
+        assert!(!admit_record_for_analysis(
+            &mut observability,
+            &small_h2d,
+            &args
+        ));
+
+        let mut boundary_h2d = small_h2d.clone();
+        boundary_h2d.work_units = DEFAULT_TRANSFER_MIN_BYTES;
+        assert!(admit_record_for_analysis(
+            &mut observability,
+            &boundary_h2d,
+            &args
+        ));
+
+        let mut small_d2h = metric(1.0);
+        small_d2h.region = "expert_metadata_d2h".into();
+        small_d2h.work_units = 32_768;
+        assert!(!admit_record_for_analysis(
+            &mut observability,
+            &small_d2h,
+            &args
+        ));
+
+        let mut small_compute = metric(1.0);
+        small_compute.work_units = 1;
+        assert!(admit_record_for_analysis(
+            &mut observability,
+            &small_compute,
+            &args
+        ));
+
+        assert_eq!(observability["batch_h2d"].records_received, 2);
+        assert_eq!(
+            observability["batch_h2d"].records_filtered_below_min_bytes,
+            1
+        );
+        assert_eq!(observability["expert_metadata_d2h"].records_received, 1);
+        assert_eq!(
+            observability["expert_metadata_d2h"].records_filtered_below_min_bytes,
+            1
+        );
+        assert_eq!(observability["mlp_compute"].records_received, 1);
+        assert_eq!(
+            observability["mlp_compute"].records_filtered_below_min_bytes,
+            0
+        );
+    }
+
+    #[test]
+    fn transfer_and_compute_regions_use_separate_ratio_thresholds() {
+        let args = args();
+
+        assert_eq!(ratio_threshold_for_region("batch_h2d", &args), 2.0);
+        assert_eq!(ratio_threshold_for_region("offload_d2h", &args), 2.0);
+        assert_eq!(ratio_threshold_for_region("mlp_compute", &args), 1.10);
     }
 
     #[test]

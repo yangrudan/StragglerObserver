@@ -90,7 +90,9 @@ Analyzer cohort 不是 248，而是 48 个 Expert-DP 副本。
   --expected-per-cohort 48 \
   --min-samples 36 \
   --ratio-threshold 1.30 \
+  --transfer-ratio-threshold 2.0 \
   --robust-z-threshold 5.0 \
+  --transfer-min-bytes 16777216 \
   --history-windows 5 \
   --required-bad-windows 3
 ```
@@ -330,8 +332,11 @@ export MCORE_STRAGGLER_EXTRA_HOOKS='[
 ```
 
 大于两个样本的 cohort 需同时满足相对中位数倍率、MAD robust-z 和连续窗口
-次数。DP2 使用 peer ratio；对于 H2D/D2H，还必须通过绝对额外耗时、rank 自身
-历史和配对 log-ratio 历史三层门槛，避免小基线把微秒抖动放大成慢节点。
+次数。DP2 使用 peer ratio。H2D/D2H 默认只分析单次工作量不小于
+16 MiB（16777216 bytes）的记录，并使用独立的 2.0 倍 ratio 门槛；更小的传输不会
+创建 cohort 或 history。对于通过大小和 ratio 门槛的 H2D/D2H，还必须通过绝对
+额外耗时、rank 自身历史和配对 log-ratio 历史三层门槛，避免小基线把微秒抖动
+放大成慢节点。
 `local_expert_compute` 和 D2H/H2D region 在 cohort 内所有
 `work_units > 0` 时输出 `analysis_mode=elapsed_ms_per_work_unit`，并附带
 `normalized_ms_per_work_unit` 与 cohort 对应中位数；`ratio`、`robust_z`
@@ -345,6 +350,8 @@ ECC、PCIe/NUMA 等硬件遥测。
 传输去噪默认参数为：
 
 ```bash
+export STRAGGLER_TRANSFER_MIN_BYTES=16777216
+export STRAGGLER_TRANSFER_RATIO_THRESHOLD=2.0
 export STRAGGLER_TRANSFER_MIN_EXCESS_MS=0.10
 export STRAGGLER_TEMPORAL_BASELINE_WINDOWS=32
 export STRAGGLER_TEMPORAL_MIN_SAMPLES=8
@@ -365,6 +372,9 @@ export STRAGGLER_MIN_EXPLANATION_RATIO=0.05
 ```bash
 export STRAGGLER_DEBUG_RECORDS=1
 ```
+
+Debug 模式仍输出通过协议校验的小传输 raw record；stats 中的
+`records_filtered_below_min_bytes` 表示其中有多少条没有进入分析。
 
 打开后，每条通过协议校验的输入记录都会额外输出一行原始 JSON：
 
