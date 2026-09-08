@@ -84,15 +84,18 @@ if (( _straggler_rank == 0 )); then
       --min-samples "$_straggler_min"
       --window-timeout-ms "${STRAGGLER_WINDOW_TIMEOUT_MS:-5000}"
       --ratio-threshold "${STRAGGLER_RATIO_THRESHOLD:-1.30}"
+      --transfer-ratio-threshold "${STRAGGLER_TRANSFER_RATIO_THRESHOLD:-2.0}"
       --robust-z-threshold "${STRAGGLER_ROBUST_Z_THRESHOLD:-5.0}"
       --history-windows "${STRAGGLER_HISTORY_WINDOWS:-5}"
       --required-bad-windows "${STRAGGLER_REQUIRED_BAD_WINDOWS:-3}"
+      --transfer-min-bytes "${STRAGGLER_TRANSFER_MIN_BYTES:-16777216}"
       --transfer-min-excess-ms "${STRAGGLER_TRANSFER_MIN_EXCESS_MS:-0.10}"
       --temporal-baseline-windows "${STRAGGLER_TEMPORAL_BASELINE_WINDOWS:-32}"
       --temporal-min-samples "${STRAGGLER_TEMPORAL_MIN_SAMPLES:-8}"
       --temporal-z-threshold "${STRAGGLER_TEMPORAL_Z_THRESHOLD:-5.0}"
       --episode-recovery-windows "${STRAGGLER_EPISODE_RECOVERY_WINDOWS:-3}"
       --min-explanation-ratio "${STRAGGLER_MIN_EXPLANATION_RATIO:-0.05}"
+      --required-slow-iterations "${STRAGGLER_REQUIRED_SLOW_ITERATIONS:-5}"
     )
     case "${STRAGGLER_DEBUG_RECORDS:-0}" in
       1|true|TRUE|yes|YES|on|ON) _straggler_analyzer_args+=(--debug-records) ;;

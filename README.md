@@ -90,9 +90,12 @@ Analyzer cohort 不是 248，而是 48 个 Expert-DP 副本。
   --expected-per-cohort 48 \
   --min-samples 36 \
   --ratio-threshold 1.30 \
+  --transfer-ratio-threshold 2.0 \
   --robust-z-threshold 5.0 \
+  --transfer-min-bytes 16777216 \
   --history-windows 5 \
-  --required-bad-windows 3
+  --required-bad-windows 3 \
+  --required-slow-iterations 5
 ```
 
 Analyzer 最好运行在训练作业之外的可观测/管理节点。若只能放在训练节点，
@@ -330,8 +333,11 @@ export MCORE_STRAGGLER_EXTRA_HOOKS='[
 ```
 
 大于两个样本的 cohort 需同时满足相对中位数倍率、MAD robust-z 和连续窗口
-次数。DP2 使用 peer ratio；对于 H2D/D2H，还必须通过绝对额外耗时、rank 自身
-历史和配对 log-ratio 历史三层门槛，避免小基线把微秒抖动放大成慢节点。
+次数。DP2 使用 peer ratio。H2D/D2H 默认只分析单次工作量不小于
+16 MiB（16777216 bytes）的记录，并使用独立的 2.0 倍 ratio 门槛；更小的传输不会
+创建 cohort 或 history。对于通过大小和 ratio 门槛的 H2D/D2H，还必须通过绝对
+额外耗时、rank 自身历史和配对 log-ratio 历史三层门槛，避免小基线把微秒抖动
+放大成慢节点。
 `local_expert_compute` 和 D2H/H2D region 在 cohort 内所有
 `work_units > 0` 时输出 `analysis_mode=elapsed_ms_per_work_unit`，并附带
 `normalized_ms_per_work_unit` 与 cohort 对应中位数；`ratio`、`robust_z`
@@ -345,12 +351,15 @@ ECC、PCIe/NUMA 等硬件遥测。
 传输去噪默认参数为：
 
 ```bash
+export STRAGGLER_TRANSFER_MIN_BYTES=16777216
+export STRAGGLER_TRANSFER_RATIO_THRESHOLD=2.0
 export STRAGGLER_TRANSFER_MIN_EXCESS_MS=0.10
 export STRAGGLER_TEMPORAL_BASELINE_WINDOWS=32
 export STRAGGLER_TEMPORAL_MIN_SAMPLES=8
 export STRAGGLER_TEMPORAL_Z_THRESHOLD=5.0
 export STRAGGLER_EPISODE_RECOVERY_WINDOWS=3
 export STRAGGLER_MIN_EXPLANATION_RATIO=0.05
+export STRAGGLER_REQUIRED_SLOW_ITERATIONS=5
 ```
 
 时间基线按 provider、layout、VP stage、call index 和传输 work-unit 数量级隔离；
@@ -365,6 +374,9 @@ export STRAGGLER_MIN_EXPLANATION_RATIO=0.05
 ```bash
 export STRAGGLER_DEBUG_RECORDS=1
 ```
+
+Debug 模式仍输出通过协议校验的小传输 raw record；stats 中的
+`records_filtered_below_min_bytes` 表示其中有多少条没有进入分析。
 
 打开后，每条通过协议校验的输入记录都会额外输出一行原始 JSON：
 
@@ -382,7 +394,7 @@ PP/EP、iteration、microbatch、VP stage、call index 和 layout signature 找�
 job 级计时记录。变量单位是毫秒，例如 7 秒必须填写 `7000`，不能填写 `7`：
 
 ```json
-{"schema_version":1,"event":"straggler_iteration_timing","job_id":"123","iteration_id":1901,"actual_iteration_ms":48200.0,"expected_iteration_ms":26000.0,"overrun_ratio":0.8538,"overrun_threshold":0.8,"slow":true}
+{"schema_version":1,"event":"straggler_iteration_timing","job_id":"123","iteration_id":1901,"actual_iteration_ms":48200.0,"expected_iteration_ms":26000.0,"overrun_ratio":0.8538,"overrun_threshold":0.8,"slow":true,"consecutive_slow_iterations":5,"required_slow_iterations":5}
 ```
 
 判定公式为：
@@ -397,9 +409,16 @@ slow = overrun_ratio >= configured_overrun_ratio
 在训练循环本来就会执行的 post-step `torch.musa.synchronize()` 返回后结束计时。这个
 实现包含已提交的设备工作，但不会新增一次同步。
 
-慢迭代会等待默认 5 秒关联乱序到达的计算样本，然后输出
-`straggler_iteration_slowdown`。候选的单次额外耗时按 `num_microbatches` 投影到整轮，
-并除以迭代相对理论值的总额外耗时得到 `explanation_ratio`。`high_confidence=true`
+Analyzer 默认要求同一 JOB 的 iteration ID 严格连续慢 5 轮，才在第 5 轮打开告警门控。
+单个 checkpoint 等偶发长迭代仍输出 `straggler_iteration_timing`，但前四轮不会输出
+`straggler_iteration_slowdown` 或发送钉钉。正常 iteration 或 iteration ID 跳变会重置
+连续计数；重复、乱序 timing 不推进计数。阈值由
+`--required-slow-iterations`（Kimi 发布脚本环境变量
+`STRAGGLER_REQUIRED_SLOW_ITERATIONS`）配置。
+
+达到连续阈值的慢迭代会等待默认 5 秒关联乱序到达的计算样本，然后输出 slowdown。
+候选的单次额外耗时按 `num_microbatches` 投影到整轮，并除以迭代相对理论值的总额外耗时得到
+`explanation_ratio`。`high_confidence=true`
 表示统计信号已确认；只有解释度达到 `STRAGGLER_MIN_EXPLANATION_RATIO` 时，新增的
 `causal_confidence=true` 才表示它有资格作为慢迭代根因。没有因果高置信度候选时，
 通知明确显示“根因未定位”。
@@ -422,8 +441,9 @@ export STRAGGLER_DINGTALK_COOLDOWN_SECONDS=300
 rank 检测条件的 `NodeAlert` 直接通知。配置理论迭代时间后，rank 检测变为辅助定位：
 
 - iteration 正常：保留 JSON 候选，不发钉钉；
-- iteration 严重变慢且有候选：发送实际/理论耗时并附 Top-K hostname/rank/region；
-- iteration 严重变慢但无候选：仍发送 job 级告警，提示检查通信、数据或 optimizer。
+- iteration 超阈值但连续数不足：只输出 timing，不发 slowdown/钉钉；
+- iteration 连续严重变慢且有候选：发送实际/理论耗时并附 Top-K hostname/rank/region；
+- iteration 连续严重变慢但无候选：仍发送 job 级告警，提示检查通信、数据或 optimizer。
 
 当慢迭代只有低置信度候选时，通知明确显示“根因未定位”，并把 Top-K 标为弱相关
 候选；这些候选仅用于后续排查，不表示对应 region 是慢迭代根因。

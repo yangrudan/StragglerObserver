@@ -1,0 +1,202 @@
+{
+  "cases": [
+    {
+      "cuda_events_per_iteration": 0,
+      "event_pairs_per_iteration": 0,
+      "name": "no_events",
+      "repeats": [
+        {
+          "cleanup_ms_total": 38.55002298951149,
+          "enqueue_ms_per_iteration": 7.045762240886688,
+          "gpu_ms_per_iteration": 8.698060607910156,
+          "query_calls": 0,
+          "query_ms_total": 0.0005513429641723633,
+          "query_ready": 0,
+          "wall_ms_per_iteration": 12.567021884024143
+        },
+        {
+          "cleanup_ms_total": 21.071594208478928,
+          "enqueue_ms_per_iteration": 7.04233581200242,
+          "gpu_ms_per_iteration": 7.977574157714844,
+          "query_calls": 0,
+          "query_ms_total": 0.00038277357816696167,
+          "query_ready": 0,
+          "wall_ms_per_iteration": 10.091512091457844
+        },
+        {
+          "cleanup_ms_total": 23.24491459876299,
+          "enqueue_ms_per_iteration": 7.417874131351709,
+          "gpu_ms_per_iteration": 7.9590400695800785,
+          "query_calls": 0,
+          "query_ms_total": 0.00026635825634002686,
+          "query_ready": 0,
+          "wall_ms_per_iteration": 10.290992073714733
+        },
+        {
+          "cleanup_ms_total": 20.99802903831005,
+          "enqueue_ms_per_iteration": 7.043866068124771,
+          "gpu_ms_per_iteration": 7.301734161376953,
+          "query_calls": 0,
+          "query_ms_total": 0.00029616057872772217,
+          "query_ready": 0,
+          "wall_ms_per_iteration": 9.40805496647954
+        },
+        {
+          "cleanup_ms_total": 22.900891490280628,
+          "enqueue_ms_per_iteration": 7.058765273541212,
+          "gpu_ms_per_iteration": 7.301119995117188,
+          "query_calls": 0,
+          "query_ms_total": 0.00025890767574310303,
+          "query_ready": 0,
+          "wall_ms_per_iteration": 9.598005097359419
+        }
+      ]
+    },
+    {
+      "cuda_events_per_iteration": 2,
+      "event_pairs_per_iteration": 1,
+      "name": "rotating_1x",
+      "repeats": [
+        {
+          "cleanup_ms_total": 18.959947861731052,
+          "enqueue_ms_per_iteration": 7.035527192056179,
+          "gpu_ms_per_iteration": 7.308185577392578,
+          "query_calls": 18,
+          "query_ms_total": 0.07810164242982864,
+          "query_ready": 10,
+          "wall_ms_per_iteration": 9.211722668260336
+        },
+        {
+          "cleanup_ms_total": 18.20993982255459,
+          "enqueue_ms_per_iteration": 7.028618268668652,
+          "gpu_ms_per_iteration": 7.307878112792968,
+          "query_calls": 18,
+          "query_ms_total": 0.07041636854410172,
+          "query_ready": 10,
+          "wall_ms_per_iteration": 9.135554172098637
+        },
+        {
+          "cleanup_ms_total": 18.124384805560112,
+          "enqueue_ms_per_iteration": 7.056046184152365,
+          "gpu_ms_per_iteration": 7.3092094421386715,
+          "query_calls": 18,
+          "query_ms_total": 0.06950926035642624,
+          "query_ready": 10,
+          "wall_ms_per_iteration": 9.127879049628973
+        },
+        {
+          "cleanup_ms_total": 21.281887777149677,
+          "enqueue_ms_per_iteration": 7.1182528510689735,
+          "gpu_ms_per_iteration": 7.308083343505859,
+          "query_calls": 18,
+          "query_ms_total": 0.07294584065675735,
+          "query_ready": 10,
+          "wall_ms_per_iteration": 9.44218821823597
+        },
+        {
+          "cleanup_ms_total": 21.586631424725056,
+          "enqueue_ms_per_iteration": 7.080459780991077,
+          "gpu_ms_per_iteration": 7.325081634521484,
+          "query_calls": 18,
+          "query_ms_total": 0.07634703069925308,
+          "query_ready": 10,
+          "wall_ms_per_iteration": 9.48989512398839
+        }
+      ]
+    },
+    {
+      "cuda_events_per_iteration": 1000,
+      "event_pairs_per_iteration": 500,
+      "name": "amplified_500x",
+      "repeats": [
+        {
+          "cleanup_ms_total": 22.30960875749588,
+          "enqueue_ms_per_iteration": 19.420138001441956,
+          "gpu_ms_per_iteration": 19.421286010742186,
+          "query_calls": 5000,
+          "query_ms_total": 17.74655282497406,
+          "query_ready": 5000,
+          "wall_ms_per_iteration": 21.890686079859734
+        },
+        {
+          "cleanup_ms_total": 24.091986939311028,
+          "enqueue_ms_per_iteration": 19.38210353255272,
+          "gpu_ms_per_iteration": 19.38329620361328,
+          "query_calls": 5000,
+          "query_ms_total": 17.539306543767452,
+          "query_ready": 5000,
+          "wall_ms_per_iteration": 22.02921900898218
+        },
+        {
+          "cleanup_ms_total": 25.979463942348957,
+          "enqueue_ms_per_iteration": 19.345901161432266,
+          "gpu_ms_per_iteration": 19.347148132324218,
+          "query_calls": 5000,
+          "query_ms_total": 17.683611251413822,
+          "query_ready": 5000,
+          "wall_ms_per_iteration": 22.22842536866665
+        },
+        {
+          "cleanup_ms_total": 21.414835937321186,
+          "enqueue_ms_per_iteration": 20.952721871435642,
+          "gpu_ms_per_iteration": 20.955136108398438,
+          "query_calls": 5000,
+          "query_ms_total": 18.005541525781155,
+          "query_ready": 5000,
+          "wall_ms_per_iteration": 23.334216699004173
+        },
+        {
+          "cleanup_ms_total": 27.18485239893198,
+          "enqueue_ms_per_iteration": 20.35563075914979,
+          "gpu_ms_per_iteration": 20.357017517089844,
+          "query_calls": 5000,
+          "query_ms_total": 17.73590687662363,
+          "query_ready": 5000,
+          "wall_ms_per_iteration": 23.302331566810608
+        }
+      ]
+    }
+  ],
+  "config": {
+    "data_parallel_size": 32,
+    "device": 0,
+    "dtype": "float16",
+    "event_multiplier": 500,
+    "global_batch_size": 15360,
+    "iterations": 10,
+    "matrix_size": 1024,
+    "micro_batch_size": 1,
+    "microbatches_per_iteration": 480,
+    "repeats": 5,
+    "warmup_iterations": 3
+  },
+  "environment": {
+    "cuda_version": "12.1",
+    "device_capability": [
+      8,
+      0
+    ],
+    "device_name": "NVIDIA A100-SXM4-80GB",
+    "torch_version": "2.5.1+cu121"
+  },
+  "summary": {
+    "amplified_500x": {
+      "enqueue_ms_per_iteration": 19.420138001441956,
+      "gpu_ms_per_iteration": 19.421286010742186,
+      "gpu_slowdown_vs_rotating_percent": 165.74702852128902,
+      "wall_ms_per_iteration": 22.22842536866665
+    },
+    "no_events": {
+      "enqueue_ms_per_iteration": 7.045762240886688,
+      "gpu_ms_per_iteration": 7.9590400695800785,
+      "gpu_slowdown_vs_rotating_percent": 8.905828749079369,
+      "wall_ms_per_iteration": 10.091512091457844
+    },
+    "rotating_1x": {
+      "enqueue_ms_per_iteration": 7.056046184152365,
+      "gpu_ms_per_iteration": 7.308185577392578,
+      "gpu_slowdown_vs_rotating_percent": 0.0,
+      "wall_ms_per_iteration": 9.211722668260336
+    }
+  }
+}

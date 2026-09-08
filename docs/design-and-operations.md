@@ -489,6 +489,10 @@ local_expert_compute 或 region 名包含 d2h/h2d
 cohort 中混合不同量纲；该情况累计到
 `cohorts_zero_work_units_fallback`。
 
+名称包含 H2D/D2H 且 `work_units < transfer_min_bytes` 的记录在接收计数后直接
+过滤，不创建 cohort 或 history。默认边界为 16 MiB（16777216 bytes）且包含
+边界；debug 模式仍输出这些有效 raw record。
+
 对一个 cohort 始终计算 `analysis_value` 的 median、MAD 和 robust-z，随后根据
 配置的期望 cohort 大小自动选择判定方法：
 
@@ -497,16 +501,19 @@ expected_per_cohort == 2 且收到 2 条记录：
     detection_method   = pairwise_ratio
     comparison_baseline = min(analysis_value)
     ratio               = analysis_value / comparison_baseline
-    bad                 = ratio >= ratio_threshold
+    bad                 = ratio >= effective_ratio_threshold
     robust_z_applied    = false
 
 其他 cohort：
     detection_method   = median_mad
     comparison_baseline = median(analysis_value)
     ratio               = analysis_value / comparison_baseline
-    bad                 = ratio >= ratio_threshold
+    bad                 = ratio >= effective_ratio_threshold
                           AND robust_z >= robust_z_threshold
     robust_z_applied    = true
+
+H2D/D2H：effective_ratio_threshold = transfer_ratio_threshold（默认 2.0）
+其他区域：effective_ratio_threshold = ratio_threshold（默认 1.30）
 ```
 
 其中 robust-z 始终按以下公式计算并输出，便于诊断：
@@ -560,8 +567,9 @@ dynamic_excess_threshold_ms = max(
 `comparison_baseline`，是否应用 robust-z 由 `robust_z_applied` 明确表示。
 Analyzer stats 使用 `cohorts_analyzed_raw`、
 `cohorts_analyzed_per_work_unit`、`cohorts_zero_work_units_fallback`、
-`cohorts_analyzed_median_mad` 和 `cohorts_analyzed_pairwise_ratio` 说明实际
-采用的归一化与检测路径。
+`cohorts_analyzed_median_mad` 和 `cohorts_analyzed_pairwise_ratio` 说明实际采用的
+归一化与检测路径；`records_received` 包含全部有效非 timing 记录，
+`records_filtered_below_min_bytes` 统计未进入传输分析的小记录。
 
 ### 11.5 上下文历史、连续证据与 episode
 
@@ -617,16 +625,23 @@ slow          = overrun_ratio >= configured_overrun_ratio
 状态。理论值配置在训练任务而不是 Analyzer 上，因此同一个 Analyzer 能同时接收
 不同模型和 JOB_ID。
 
+Analyzer 还按 JOB 维护 iteration 慢速 streak；默认
+`required_slow_iterations=5`，只有 iteration ID 严格连续且每轮都满足 slow 判定时才累加。
+正常轮或 ID 跳变重置计数，重复/乱序 timing 被忽略且不推进 streak。这是 Analyzer
+告警门控，不改变训练侧和 Node Agent 的采样。
+
 rank 相对检测与作业影响采用以下组合：
 
 | 迭代影响 | rank 证据 | 动作 |
 | --- | --- | --- |
 | 正常 | 有或无 | 输出 timing/NodeAlert JSON，不发送迭代钉钉通知 |
-| 严重变慢 | 有 | 输出 slowdown，附按投影解释度排序的 Top-K |
-| 严重变慢 | 无 | 输出 slowdown，标记未定位并提示排查通信、数据和 optimizer |
+| 超阈值但 streak 未满 | 有或无 | 输出 timing，不输出 slowdown/钉钉 |
+| 连续严重变慢且 streak 已满 | 有 | 输出 slowdown，附按投影解释度排序的 Top-K |
+| 连续严重变慢且 streak 已满 | 无 | 输出 slowdown，标记未定位并提示排查通信、数据和 optimizer |
 
 Analyzer 会为同一 `JOB_ID + iteration_id` 暂存 timing 和候选，允许两类 UDP 记录乱序
-到达。收到慢 iteration 后默认等待 5 秒再通知，使对应 cohort 有时间 finalize。
+到达。连续慢轮数达到门槛后，当前 iteration 默认等待 5 秒再通知，使对应 cohort 有时间
+finalize。timing/slowdown JSON 与钉钉正文都会携带当前连续数和要求值。
 候选不要求已经形成 NodeAlert；所有 ratio 大于 1 的样本都可进入 Top-K。
 `high_confidence=true` 表示统计信号通过 peer/temporal/absolute/streak 门槛，但不再
 直接等同于慢迭代根因。Analyzer 将采样点的单次额外耗时乘以
@@ -705,9 +720,12 @@ export PYTHONPATH=/path/to/straggler-observer/python/src:$PYTHONPATH
   --min-samples 36 \
   --window-timeout-ms 5000 \
   --ratio-threshold 1.30 \
+  --transfer-ratio-threshold 2.0 \
   --robust-z-threshold 5.0 \
   --history-windows 5 \
-  --required-bad-windows 3
+  --required-bad-windows 3 \
+  --required-slow-iterations 5 \
+  --transfer-min-bytes 16777216
 ```
 
 Analyzer 应运行在训练作业之外的管理节点。若必须共节点部署，应绑定专用 CPU 和内存，并避免与训练 rank 争用核心。
@@ -784,10 +802,12 @@ python -m megatron_straggler_patch.launcher \
 | `--expected-per-cohort` | 48 | 完整 cohort 样本数 |
 | `--min-samples` | 8 | 超时后允许分析的最少样本 |
 | `--window-timeout-ms` | 5000 | cohort 等待时间 |
-| `--ratio-threshold` | 1.30 | 相对基线倍率阈值；1.30 表示至少慢 30% |
+| `--ratio-threshold` | 1.30 | 非传输区域的相对基线倍率阈值；1.30 表示至少慢 30% |
+| `--transfer-ratio-threshold` | 2.0 | H2D/D2H 相对基线倍率阈值 |
 | `--robust-z-threshold` | 5.0 | Median+MAD 模式的 robust-z 阈值；DP2 pairwise 不应用 |
 | `--history-windows` | 5 | 每 rank/region 历史容量 |
 | `--required-bad-windows` | 3 | 连续坏观测阈值 |
+| `--transfer-min-bytes` | 16777216 | H2D/D2H 进入 cohort 分析的最小单次字节数 |
 | `--transfer-min-excess-ms` | 0.10 | H2D/D2H 相对 peer 的最小绝对额外耗时地板 |
 | `--temporal-baseline-windows` | 32 | 每 rank 当前传输上下文的健康基线容量 |
 | `--temporal-min-samples` | 8 | 启用传输 self/peer 时序判定所需基线样本数 |
@@ -806,6 +826,7 @@ python -m megatron_straggler_patch.launcher \
 | `--max-iteration-states` | 50000 | `JOB_ID + iteration_id` 门控状态硬上限 |
 | `--iteration-state-ttl-ms` | 300000 | timing/候选关联状态 TTL |
 | `--iteration-correlation-wait-ms` | 5000 | 慢 iteration 等待候选乱序到达的时间 |
+| `--required-slow-iterations` | 5 | 同一 JOB 严格连续慢 iteration 的告警门槛 |
 | `--iteration-top-k` | 3 | slowdown 告警最多携带的候选数 |
 
 应保证 `required_bad_windows <= history_windows`、
