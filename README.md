@@ -94,7 +94,8 @@ Analyzer cohort 不是 248，而是 48 个 Expert-DP 副本。
   --robust-z-threshold 5.0 \
   --transfer-min-bytes 16777216 \
   --history-windows 5 \
-  --required-bad-windows 3
+  --required-bad-windows 3 \
+  --required-slow-iterations 3
 ```
 
 Analyzer 最好运行在训练作业之外的可观测/管理节点。若只能放在训练节点，
@@ -358,6 +359,7 @@ export STRAGGLER_TEMPORAL_MIN_SAMPLES=8
 export STRAGGLER_TEMPORAL_Z_THRESHOLD=5.0
 export STRAGGLER_EPISODE_RECOVERY_WINDOWS=3
 export STRAGGLER_MIN_EXPLANATION_RATIO=0.05
+export STRAGGLER_REQUIRED_SLOW_ITERATIONS=3
 ```
 
 时间基线按 provider、layout、VP stage、call index 和传输 work-unit 数量级隔离；
@@ -392,7 +394,7 @@ PP/EP、iteration、microbatch、VP stage、call index 和 layout signature 找�
 job 级计时记录。变量单位是毫秒，例如 7 秒必须填写 `7000`，不能填写 `7`：
 
 ```json
-{"schema_version":1,"event":"straggler_iteration_timing","job_id":"123","iteration_id":1901,"actual_iteration_ms":48200.0,"expected_iteration_ms":26000.0,"overrun_ratio":0.8538,"overrun_threshold":0.8,"slow":true}
+{"schema_version":1,"event":"straggler_iteration_timing","job_id":"123","iteration_id":1901,"actual_iteration_ms":48200.0,"expected_iteration_ms":26000.0,"overrun_ratio":0.8538,"overrun_threshold":0.8,"slow":true,"consecutive_slow_iterations":3,"required_slow_iterations":3}
 ```
 
 判定公式为：
@@ -407,9 +409,16 @@ slow = overrun_ratio >= configured_overrun_ratio
 在训练循环本来就会执行的 post-step `torch.musa.synchronize()` 返回后结束计时。这个
 实现包含已提交的设备工作，但不会新增一次同步。
 
-慢迭代会等待默认 5 秒关联乱序到达的计算样本，然后输出
-`straggler_iteration_slowdown`。候选的单次额外耗时按 `num_microbatches` 投影到整轮，
-并除以迭代相对理论值的总额外耗时得到 `explanation_ratio`。`high_confidence=true`
+Analyzer 默认要求同一 JOB 的 iteration ID 严格连续慢 3 轮，才在第 3 轮打开告警门控。
+单个 checkpoint 等偶发长迭代仍输出 `straggler_iteration_timing`，但前两轮不会输出
+`straggler_iteration_slowdown` 或发送钉钉。正常 iteration 或 iteration ID 跳变会重置
+连续计数；重复、乱序 timing 不推进计数。阈值由
+`--required-slow-iterations`（Kimi 发布脚本环境变量
+`STRAGGLER_REQUIRED_SLOW_ITERATIONS`）配置。
+
+达到连续阈值的慢迭代会等待默认 5 秒关联乱序到达的计算样本，然后输出 slowdown。
+候选的单次额外耗时按 `num_microbatches` 投影到整轮，并除以迭代相对理论值的总额外耗时得到
+`explanation_ratio`。`high_confidence=true`
 表示统计信号已确认；只有解释度达到 `STRAGGLER_MIN_EXPLANATION_RATIO` 时，新增的
 `causal_confidence=true` 才表示它有资格作为慢迭代根因。没有因果高置信度候选时，
 通知明确显示“根因未定位”。
@@ -432,8 +441,9 @@ export STRAGGLER_DINGTALK_COOLDOWN_SECONDS=300
 rank 检测条件的 `NodeAlert` 直接通知。配置理论迭代时间后，rank 检测变为辅助定位：
 
 - iteration 正常：保留 JSON 候选，不发钉钉；
-- iteration 严重变慢且有候选：发送实际/理论耗时并附 Top-K hostname/rank/region；
-- iteration 严重变慢但无候选：仍发送 job 级告警，提示检查通信、数据或 optimizer。
+- iteration 超阈值但连续数不足：只输出 timing，不发 slowdown/钉钉；
+- iteration 连续严重变慢且有候选：发送实际/理论耗时并附 Top-K hostname/rank/region；
+- iteration 连续严重变慢但无候选：仍发送 job 级告警，提示检查通信、数据或 optimizer。
 
 当慢迭代只有低置信度候选时，通知明确显示“根因未定位”，并把 Top-K 标为弱相关
 候选；这些候选仅用于后续排查，不表示对应 region 是慢迭代根因。

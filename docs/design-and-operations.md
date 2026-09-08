@@ -625,16 +625,23 @@ slow          = overrun_ratio >= configured_overrun_ratio
 状态。理论值配置在训练任务而不是 Analyzer 上，因此同一个 Analyzer 能同时接收
 不同模型和 JOB_ID。
 
+Analyzer 还按 JOB 维护 iteration 慢速 streak；默认
+`required_slow_iterations=3`，只有 iteration ID 严格连续且每轮都满足 slow 判定时才累加。
+正常轮或 ID 跳变重置计数，重复/乱序 timing 被忽略且不推进 streak。这是 Analyzer
+告警门控，不改变训练侧和 Node Agent 的采样。
+
 rank 相对检测与作业影响采用以下组合：
 
 | 迭代影响 | rank 证据 | 动作 |
 | --- | --- | --- |
 | 正常 | 有或无 | 输出 timing/NodeAlert JSON，不发送迭代钉钉通知 |
-| 严重变慢 | 有 | 输出 slowdown，附按投影解释度排序的 Top-K |
-| 严重变慢 | 无 | 输出 slowdown，标记未定位并提示排查通信、数据和 optimizer |
+| 超阈值但 streak 未满 | 有或无 | 输出 timing，不输出 slowdown/钉钉 |
+| 连续严重变慢且 streak 已满 | 有 | 输出 slowdown，附按投影解释度排序的 Top-K |
+| 连续严重变慢且 streak 已满 | 无 | 输出 slowdown，标记未定位并提示排查通信、数据和 optimizer |
 
 Analyzer 会为同一 `JOB_ID + iteration_id` 暂存 timing 和候选，允许两类 UDP 记录乱序
-到达。收到慢 iteration 后默认等待 5 秒再通知，使对应 cohort 有时间 finalize。
+到达。连续慢轮数达到门槛后，当前 iteration 默认等待 5 秒再通知，使对应 cohort 有时间
+finalize。timing/slowdown JSON 与钉钉正文都会携带当前连续数和要求值。
 候选不要求已经形成 NodeAlert；所有 ratio 大于 1 的样本都可进入 Top-K。
 `high_confidence=true` 表示统计信号通过 peer/temporal/absolute/streak 门槛，但不再
 直接等同于慢迭代根因。Analyzer 将采样点的单次额外耗时乘以
@@ -717,6 +724,7 @@ export PYTHONPATH=/path/to/straggler-observer/python/src:$PYTHONPATH
   --robust-z-threshold 5.0 \
   --history-windows 5 \
   --required-bad-windows 3 \
+  --required-slow-iterations 3 \
   --transfer-min-bytes 16777216
 ```
 
@@ -818,6 +826,7 @@ python -m megatron_straggler_patch.launcher \
 | `--max-iteration-states` | 50000 | `JOB_ID + iteration_id` 门控状态硬上限 |
 | `--iteration-state-ttl-ms` | 300000 | timing/候选关联状态 TTL |
 | `--iteration-correlation-wait-ms` | 5000 | 慢 iteration 等待候选乱序到达的时间 |
+| `--required-slow-iterations` | 3 | 同一 JOB 严格连续慢 iteration 的告警门槛 |
 | `--iteration-top-k` | 3 | slowdown 告警最多携带的候选数 |
 
 应保证 `required_bad_windows <= history_windows`、

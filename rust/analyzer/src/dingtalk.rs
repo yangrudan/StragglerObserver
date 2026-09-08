@@ -432,6 +432,10 @@ fn build_iteration_payload(alert: &IterationSlowdownAlert) -> DingTalkPayload {
             alert.overrun_ratio * 100.0,
             alert.overrun_threshold * 100.0
         ),
+        format!(
+            "- 连续慢迭代: `{}/{}`",
+            alert.consecutive_slow_iterations, alert.required_slow_iterations
+        ),
     ];
     if alert.candidates.is_empty() {
         lines.push(
@@ -737,6 +741,8 @@ mod tests {
             expected_iteration_ms: 26_000.0,
             overrun_ratio: 0.8538,
             overrun_threshold: 0.8,
+            consecutive_slow_iterations: 3,
+            required_slow_iterations: 3,
             signal_confidence_candidates: 1,
             high_confidence_candidates: 1,
             causal_confidence_candidates: 1,
@@ -746,6 +752,7 @@ mod tests {
         let payload = build_payload(&DingTalkNotification::Iteration(Box::new(alert)));
         assert!(payload.markdown.title.contains("发现"));
         assert!(payload.markdown.text.contains("实际=`48200.000 ms`"));
+        assert!(payload.markdown.text.contains("连续慢迭代: `3/3`"));
         assert!(payload.markdown.text.contains("global_rank=`10`"));
         assert!(payload.markdown.text.contains("signal_confidence=`true`"));
         assert!(payload.markdown.text.contains("causal_confidence=`true`"));
@@ -794,6 +801,8 @@ mod tests {
             expected_iteration_ms: 130.0,
             overrun_ratio: 0.63,
             overrun_threshold: 0.1,
+            consecutive_slow_iterations: 3,
+            required_slow_iterations: 3,
             signal_confidence_candidates: 0,
             high_confidence_candidates: 0,
             causal_confidence_candidates: 0,

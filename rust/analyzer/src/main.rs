@@ -103,6 +103,9 @@ struct Args {
     iteration_state_ttl_ms: u64,
     #[arg(long, default_value_t = 5_000)]
     iteration_correlation_wait_ms: u64,
+    /// Strictly consecutive slow iterations required before slowdown notification.
+    #[arg(long, default_value_t = 3)]
+    required_slow_iterations: usize,
     #[arg(long, default_value_t = 3)]
     iteration_top_k: usize,
 }
@@ -122,6 +125,7 @@ impl Args {
             ("max-rank-histories", self.max_rank_histories),
             ("max-active-jobs", self.max_active_jobs),
             ("max-iteration-states", self.max_iteration_states),
+            ("required-slow-iterations", self.required_slow_iterations),
             ("iteration-top-k", self.iteration_top_k),
         ] {
             if value == 0 {
@@ -266,6 +270,8 @@ pub(crate) struct IterationSlowdownAlert {
     expected_iteration_ms: f64,
     overrun_ratio: f64,
     overrun_threshold: f64,
+    consecutive_slow_iterations: usize,
+    required_slow_iterations: usize,
     signal_confidence_candidates: usize,
     high_confidence_candidates: usize,
     causal_confidence_candidates: usize,
@@ -276,8 +282,11 @@ pub(crate) struct IterationSlowdownAlert {
 #[derive(Clone, Debug, Default, Serialize)]
 struct IterationGateStats {
     timing_records_received: u64,
+    timing_records_ignored_out_of_order: u64,
     normal_iterations: u64,
     slow_iterations: u64,
+    slow_iterations_below_required: u64,
+    slow_streaks_confirmed: u64,
     candidate_observations: u64,
     candidates_suppressed_normal_iteration: u64,
     candidate_alerts_gated: u64,
@@ -303,7 +312,15 @@ struct IterationTiming {
     overrun_ratio: f64,
     threshold: f64,
     slow: bool,
+    consecutive_slow_iterations: usize,
     received_at: Instant,
+}
+
+#[derive(Clone, Debug)]
+struct SlowIterationStreak {
+    last_iteration_id: i64,
+    consecutive_slow_iterations: usize,
+    last_seen: Instant,
 }
 
 struct IterationState {
@@ -324,6 +341,8 @@ struct IterationTimingReport<'a> {
     overrun_ratio: f64,
     overrun_threshold: f64,
     slow: bool,
+    consecutive_slow_iterations: usize,
+    required_slow_iterations: usize,
 }
 
 #[derive(Serialize)]
@@ -352,10 +371,63 @@ fn raw_metric_debug_line(
 #[derive(Default)]
 struct IterationGate {
     states: HashMap<IterationKey, IterationState>,
+    slow_streaks: HashMap<String, SlowIterationStreak>,
     stats: IterationGateStats,
 }
 
 impl IterationGate {
+    fn observe_slow_streak(
+        &mut self,
+        job_id: &str,
+        iteration_id: i64,
+        slow: bool,
+        now: Instant,
+        args: &Args,
+    ) -> Option<usize> {
+        if !self.slow_streaks.contains_key(job_id)
+            && self.slow_streaks.len() >= args.max_active_jobs
+        {
+            if let Some(oldest_job) = self
+                .slow_streaks
+                .iter()
+                .min_by_key(|(_, streak)| streak.last_seen)
+                .map(|(job_id, _)| job_id.clone())
+            {
+                self.slow_streaks.remove(&oldest_job);
+            }
+        }
+
+        let Some(streak) = self.slow_streaks.get_mut(job_id) else {
+            let consecutive_slow_iterations = usize::from(slow);
+            self.slow_streaks.insert(
+                job_id.to_string(),
+                SlowIterationStreak {
+                    last_iteration_id: iteration_id,
+                    consecutive_slow_iterations,
+                    last_seen: now,
+                },
+            );
+            return Some(consecutive_slow_iterations);
+        };
+
+        if iteration_id <= streak.last_iteration_id {
+            return None;
+        }
+        let is_next = streak.last_iteration_id.checked_add(1) == Some(iteration_id);
+        streak.last_iteration_id = iteration_id;
+        streak.last_seen = now;
+        streak.consecutive_slow_iterations = if slow {
+            if is_next {
+                streak.consecutive_slow_iterations.saturating_add(1)
+            } else {
+                1
+            }
+        } else {
+            0
+        };
+        Some(streak.consecutive_slow_iterations)
+    }
+
     fn ensure_capacity(&mut self, resources: &mut ResourceCounters, args: &Args) {
         if self.states.len() < args.max_iteration_states {
             return;
@@ -417,8 +489,19 @@ impl IterationGate {
         let overrun_ratio = record.elapsed_ms / expected_ms - 1.0;
         let slow = overrun_ratio >= threshold;
         self.stats.timing_records_received += 1;
+        let Some(consecutive_slow_iterations) =
+            self.observe_slow_streak(&record.job_id, record.iteration_id, slow, now, args)
+        else {
+            self.stats.timing_records_ignored_out_of_order += 1;
+            return;
+        };
         if slow {
             self.stats.slow_iterations += 1;
+            if consecutive_slow_iterations < args.required_slow_iterations {
+                self.stats.slow_iterations_below_required += 1;
+            } else if consecutive_slow_iterations == args.required_slow_iterations {
+                self.stats.slow_streaks_confirmed += 1;
+            }
         } else {
             self.stats.normal_iterations += 1;
         }
@@ -432,6 +515,8 @@ impl IterationGate {
             overrun_ratio,
             overrun_threshold: threshold,
             slow,
+            consecutive_slow_iterations,
+            required_slow_iterations: args.required_slow_iterations,
         };
         if let Ok(line) = serde_json::to_string(&report) {
             println!("{line}");
@@ -448,6 +533,7 @@ impl IterationGate {
                 overrun_ratio,
                 threshold,
                 slow,
+                consecutive_slow_iterations,
                 received_at: now,
             });
             if slow {
@@ -514,7 +600,9 @@ impl IterationGate {
             .filter(|(_, state)| {
                 !state.notified
                     && state.timing.as_ref().is_some_and(|timing| {
-                        timing.slow && now.saturating_duration_since(timing.received_at) >= wait
+                        timing.slow
+                            && timing.consecutive_slow_iterations >= args.required_slow_iterations
+                            && now.saturating_duration_since(timing.received_at) >= wait
                     })
             })
             .map(|(key, _)| key.clone())
@@ -566,6 +654,8 @@ impl IterationGate {
                 expected_iteration_ms: timing.expected_ms,
                 overrun_ratio: timing.overrun_ratio,
                 overrun_threshold: timing.threshold,
+                consecutive_slow_iterations: timing.consecutive_slow_iterations,
+                required_slow_iterations: args.required_slow_iterations,
                 signal_confidence_candidates,
                 high_confidence_candidates: signal_confidence_candidates,
                 causal_confidence_candidates,
@@ -604,6 +694,7 @@ impl IterationGate {
 
     fn remove_jobs(&mut self, jobs: &HashSet<String>) {
         self.states.retain(|key, _| !jobs.contains(&key.job_id));
+        self.slow_streaks.retain(|job_id, _| !jobs.contains(job_id));
     }
 }
 
@@ -1498,12 +1589,13 @@ async fn main() -> Result<()> {
     let timeout = Duration::from_millis(args.window_timeout_ms);
 
     eprintln!(
-        "straggler-analyzer bind={} pending_limit={} finalized_limit={} history_limit={} job_limit={} iteration_state_limit={} window_timeout_ms={} finalized_ttl_ms={} history_ttl_ms={} job_idle_ttl_ms={} iteration_state_ttl_ms={} iteration_correlation_wait_ms={} iteration_top_k={} ratio_threshold={} transfer_ratio_threshold={} robust_z_threshold={} history_windows={} required_bad_windows={} transfer_min_bytes={} transfer_min_excess_ms={} temporal_baseline_windows={} temporal_min_samples={} temporal_z_threshold={} episode_recovery_windows={} min_explanation_ratio={} debug_records={} dingtalk_enabled={}",
+        "straggler-analyzer bind={} pending_limit={} finalized_limit={} history_limit={} job_limit={} iteration_state_limit={} window_timeout_ms={} finalized_ttl_ms={} history_ttl_ms={} job_idle_ttl_ms={} iteration_state_ttl_ms={} iteration_correlation_wait_ms={} required_slow_iterations={} iteration_top_k={} ratio_threshold={} transfer_ratio_threshold={} robust_z_threshold={} history_windows={} required_bad_windows={} transfer_min_bytes={} transfer_min_excess_ms={} temporal_baseline_windows={} temporal_min_samples={} temporal_z_threshold={} episode_recovery_windows={} min_explanation_ratio={} debug_records={} dingtalk_enabled={}",
         args.bind, args.max_pending_cohorts, args.max_finalized_tombstones,
         args.max_rank_histories, args.max_active_jobs, args.max_iteration_states, args.window_timeout_ms,
         args.finalized_ttl().as_millis(), args.rank_history_ttl_ms, args.job_idle_ttl_ms,
-        args.iteration_state_ttl_ms, args.iteration_correlation_wait_ms, args.iteration_top_k,
-        args.ratio_threshold, args.transfer_ratio_threshold, args.robust_z_threshold,
+        args.iteration_state_ttl_ms, args.iteration_correlation_wait_ms,
+        args.required_slow_iterations, args.iteration_top_k, args.ratio_threshold,
+        args.transfer_ratio_threshold, args.robust_z_threshold,
         args.history_windows, args.required_bad_windows, args.transfer_min_bytes,
         args.transfer_min_excess_ms, args.temporal_baseline_windows, args.temporal_min_samples,
         args.temporal_z_threshold, args.episode_recovery_windows, args.min_explanation_ratio,
@@ -1730,6 +1822,7 @@ mod tests {
             max_iteration_states: 50_000,
             iteration_state_ttl_ms: 300_000,
             iteration_correlation_wait_ms: 5_000,
+            required_slow_iterations: 1,
             iteration_top_k: 3,
         }
     }
@@ -1755,6 +1848,7 @@ mod tests {
 
         assert_eq!(args.transfer_min_bytes, 16_777_216);
         assert_eq!(args.transfer_ratio_threshold, 2.0);
+        assert_eq!(args.required_slow_iterations, 3);
         assert!(args.validate().is_ok());
     }
 
@@ -1765,6 +1859,14 @@ mod tests {
             args.transfer_ratio_threshold = threshold;
             assert!(args.validate().is_err());
         }
+    }
+
+    #[test]
+    fn required_slow_iterations_must_be_positive() {
+        let mut args = args();
+        args.required_slow_iterations = 0;
+
+        assert!(args.validate().is_err());
     }
 
     #[test]
@@ -2011,6 +2113,107 @@ mod tests {
         assert_eq!(gate.stats.notifications_emitted, 1);
         assert_eq!(gate.stats.notifications_without_high_confidence, 1);
         assert_eq!(gate.stats.notifications_without_causal_confidence, 1);
+    }
+
+    #[test]
+    fn slowdown_notification_requires_three_consecutive_slow_iterations() {
+        let mut args = args();
+        args.required_slow_iterations = 3;
+        args.iteration_correlation_wait_ms = 0;
+        let now = Instant::now();
+        let mut gate = IterationGate::default();
+        let mut resources = ResourceCounters::default();
+
+        for iteration_id in 415..=416 {
+            gate.observe_timing(
+                iteration_record(iteration_id, 48_000.0),
+                now,
+                &mut resources,
+                &args,
+            );
+            gate.flush_due(now, &DingTalkNotifier::disabled(), &args);
+        }
+        assert_eq!(gate.stats.notifications_emitted, 0);
+
+        gate.observe_timing(iteration_record(417, 48_000.0), now, &mut resources, &args);
+        gate.flush_due(now, &DingTalkNotifier::disabled(), &args);
+
+        let key = IterationKey {
+            job_id: "job".into(),
+            iteration_id: 417,
+        };
+        assert_eq!(gate.stats.slow_iterations, 3);
+        assert_eq!(gate.stats.slow_iterations_below_required, 2);
+        assert_eq!(gate.stats.slow_streaks_confirmed, 1);
+        assert_eq!(gate.stats.notifications_emitted, 1);
+        assert_eq!(
+            gate.states[&key]
+                .timing
+                .as_ref()
+                .unwrap()
+                .consecutive_slow_iterations,
+            3
+        );
+        assert!(gate.states[&key].notified);
+    }
+
+    #[test]
+    fn normal_iteration_and_iteration_gap_reset_slow_streak() {
+        let mut args = args();
+        args.required_slow_iterations = 3;
+        args.iteration_correlation_wait_ms = 0;
+        let now = Instant::now();
+        let mut gate = IterationGate::default();
+        let mut resources = ResourceCounters::default();
+
+        for (iteration_id, elapsed_ms) in [
+            (5, 48_000.0),
+            (6, 40_000.0),
+            (7, 48_000.0),
+            (8, 48_000.0),
+            (10, 48_000.0),
+            (11, 48_000.0),
+        ] {
+            gate.observe_timing(
+                iteration_record(iteration_id, elapsed_ms),
+                now,
+                &mut resources,
+                &args,
+            );
+            gate.flush_due(now, &DingTalkNotifier::disabled(), &args);
+        }
+        assert_eq!(gate.stats.notifications_emitted, 0);
+
+        gate.observe_timing(iteration_record(12, 48_000.0), now, &mut resources, &args);
+        gate.flush_due(now, &DingTalkNotifier::disabled(), &args);
+
+        assert_eq!(gate.stats.notifications_emitted, 1);
+        assert_eq!(gate.slow_streaks["job"].consecutive_slow_iterations, 3);
+    }
+
+    #[test]
+    fn duplicate_and_out_of_order_timings_do_not_advance_slow_streak() {
+        let mut args = args();
+        args.required_slow_iterations = 3;
+        args.iteration_correlation_wait_ms = 0;
+        let now = Instant::now();
+        let mut gate = IterationGate::default();
+        let mut resources = ResourceCounters::default();
+
+        for iteration_id in [5, 5, 4, 6, 7] {
+            gate.observe_timing(
+                iteration_record(iteration_id, 48_000.0),
+                now,
+                &mut resources,
+                &args,
+            );
+        }
+        gate.flush_due(now, &DingTalkNotifier::disabled(), &args);
+
+        assert_eq!(gate.stats.timing_records_received, 5);
+        assert_eq!(gate.stats.timing_records_ignored_out_of_order, 2);
+        assert_eq!(gate.stats.slow_iterations, 3);
+        assert_eq!(gate.stats.notifications_emitted, 1);
     }
 
     #[test]
