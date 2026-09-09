@@ -29,6 +29,8 @@ class TestCompatibilityMatrix(unittest.TestCase):
             set(case["required_regions"]),
             {
                 "local_expert_compute",
+                "attention_core_compute",
+                "optimizer_update_compute",
                 "batch_h2d",
                 "deepep_metadata_d2h",
                 "expert_metadata_d2h",
@@ -45,11 +47,13 @@ class TestCompatibilityMatrix(unittest.TestCase):
         }
         rank_stats = {
             "event": "straggler_rank_stats",
-            "regions": {"mlp_compute": {"samples_exported": 7}},
+            "regions": {region: {"samples_exported": 7} for region in case["required_regions"]},
         }
         analyzer_stats = {
             "event": "straggler_analyzer_stats",
-            "regions": {"mlp_compute": {"records_received": 28, "cohorts_complete": 7}},
+            "regions": {
+                region: {"records_received": 28, "cohorts_complete": 7} for region in case["required_regions"]
+            },
         }
         with tempfile.TemporaryDirectory() as directory:
             training = Path(directory) / "training.log"

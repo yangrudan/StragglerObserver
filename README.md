@@ -8,6 +8,10 @@ world collective、world barrier、设备同步或 rank 0 汇总，也不依赖 
 
 - `MLP.forward`：`mlp_compute`
 - `TEGroupedMLP.forward`：`local_expert_compute`
+- attention core（外层 `_run_core_attention`，低层实现作兼容 fallback）：
+  `attention_core_compute`；当前仅 TP=1、CP=1 启用
+- `MixedPrecisionOptimizer/FP32Optimizer.step_with_ready_grads`：
+  `optimizer_update_compute`（仅作设备退化辅助证据）
 - `schedules.forward_step()` 内用户 batch 回调，或 `megatron.core.utils`（新版）/
   `megatron.training.utils`（旧版）的 `get_batch_on_this_tp_rank()` 内
   `Tensor.cuda()/musa()`：`batch_h2d`
@@ -34,6 +38,9 @@ PP/EP 通信。只有显式设置 `MCORE_STRAGGLER_COMPAT_CONTEXT_REGION` 才会
 不再定时轮询，也绝不调用 `synchronize()`。
 完成后的单条 JSON 指标通过非阻塞 Unix datagram 发给本机 Rust Agent。
 Agent 批量转发到独立 Rust Analyzer，Analyzer 按同构 cohort 比较并输出 JSON 告警。
+Analyzer 还会在同一设备、同一窗口融合 MLP/Expert、attention 两个以上独立主计算
+region；连续 3 个窗口满足“一处至少慢 30%，另一处至少慢 10%”时，输出
+`suspected_device_compute_degradation`。optimizer update 只能补充证据，不能独立确认。
 设置理论迭代时间后，global rank 0 还会使用主机单调时钟测量完整
 `train_step()`；它只作为作业影响门控，不执行设备同步。正常迭代中的 rank
 异常候选只写日志，只有实际迭代耗时超过配置门槛才发送钉钉通知。
@@ -347,6 +354,19 @@ export MCORE_STRAGGLER_EXTRA_HOOKS='[
 `d2h_slow_node`，H2D region 输出
 `h2d_slow_node`，其余输出 `compute_slow_node`。后续可由日志采集系统消费 stdout，再关联 MUSA 频率、温度、
 ECC、PCIe/NUMA 等硬件遥测。
+
+单个 compute region 的异常仍会输出上述 `NodeAlert` 供调试，但不会被当作设备故障
+直接通知。设备级融合与 iteration 80% 门控相互独立；默认要求两个主 region，最强
+`ratio >= 1.30`、第二证据 `ratio >= 1.10`，且适用时都通过 robust-z，连续 3 个
+已评估窗口才输出：
+
+```json
+{"schema_version":1,"event":"straggler_device_compute_degradation","alert_type":"suspected_device_compute_degradation","job_id":"123","hostname":"train-042","global_rank":337,"window_id":21,"consecutive_bad_windows":3,"required_bad_windows":3,"strongest_ratio":1.36,"corroborating_ratio":1.14,"evidence":[{"region":"mlp_compute","ratio":1.36},{"region":"attention_core_compute","ratio":1.14}]}
+```
+
+该结论只表示多个本地计算区段同步退化。项目不采集硬件遥测，因此不能据此确认
+GPU 已降频或断言具体硬件故障；需要与频率、温度、功耗限制、ECC 等外部数据关联。
+设备级告警当前只写本地结构化输出，不新增外部通知数据披露。
 
 传输去噪默认参数为：
 

@@ -33,6 +33,10 @@ struct Args {
     #[arg(long, default_value_t = 1.30)]
     ratio_threshold: f64,
 
+    /// Minimum slowdown ratio for the second primary compute-region witness.
+    #[arg(long, default_value_t = 1.10)]
+    device_corroborating_ratio_threshold: f64,
+
     /// Relative slowdown threshold for H2D/D2H records that pass the size filter.
     #[arg(long, default_value_t = 2.0)]
     transfer_ratio_threshold: f64,
@@ -160,6 +164,12 @@ impl Args {
         if !self.ratio_threshold.is_finite() || self.ratio_threshold <= 1.0 {
             bail!("--ratio-threshold must be finite and greater than 1");
         }
+        if !self.device_corroborating_ratio_threshold.is_finite()
+            || self.device_corroborating_ratio_threshold <= 1.0
+            || self.device_corroborating_ratio_threshold > self.ratio_threshold
+        {
+            bail!("--device-corroborating-ratio-threshold must be finite, greater than 1, and no greater than --ratio-threshold");
+        }
         if !self.transfer_ratio_threshold.is_finite() || self.transfer_ratio_threshold <= 1.0 {
             bail!("--transfer-ratio-threshold must be finite and greater than 1");
         }
@@ -226,6 +236,57 @@ struct ResourceCounters {
     records_ignored_cohort_full: u64,
     iteration_states_evicted_capacity: u64,
     iteration_states_expired: u64,
+    device_windows_evicted_capacity: u64,
+    device_windows_expired: u64,
+    device_rank_states_evicted_capacity: u64,
+    device_rank_states_expired: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct DeviceRegionEvidence {
+    pub(crate) region: String,
+    pub(crate) elapsed_ms: f64,
+    pub(crate) cohort_median_ms: f64,
+    pub(crate) ratio: f64,
+    pub(crate) robust_z: f64,
+    pub(crate) robust_z_applied: bool,
+    pub(crate) iteration_id: i64,
+    pub(crate) microbatch_id: i32,
+    pub(crate) vp_stage: i32,
+    pub(crate) call_index: i32,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct DeviceDegradationAlert {
+    schema_version: u16,
+    event: &'static str,
+    pub(crate) alert_type: &'static str,
+    pub(crate) job_id: String,
+    pub(crate) hostname: String,
+    pub(crate) global_rank: i64,
+    pub(crate) local_rank: i32,
+    pub(crate) pp_rank: i32,
+    pub(crate) ep_rank: i32,
+    pub(crate) window_id: u64,
+    pub(crate) iteration_id: i64,
+    pub(crate) consecutive_bad_windows: usize,
+    pub(crate) required_bad_windows: usize,
+    pub(crate) strongest_ratio: f64,
+    pub(crate) corroborating_ratio: f64,
+    pub(crate) evidence: Vec<DeviceRegionEvidence>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+struct DeviceGateStats {
+    evidence_observations: u64,
+    windows_evaluated: u64,
+    windows_inconclusive: u64,
+    windows_bad: u64,
+    windows_good: u64,
+    windows_ignored_out_of_order: u64,
+    alerts_emitted: u64,
+    alerts_suppressed_active_episode: u64,
+    alert_episodes_recovered: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -698,6 +759,269 @@ impl IterationGate {
     }
 }
 
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct DeviceWindowKey {
+    job_id: String,
+    hostname: String,
+    global_rank: i64,
+    window_id: u64,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct DeviceRankKey {
+    job_id: String,
+    hostname: String,
+    global_rank: i64,
+}
+
+struct DeviceWindowState {
+    first_seen: Instant,
+    last_seen: Instant,
+    local_rank: i32,
+    pp_rank: i32,
+    ep_rank: i32,
+    evidence: HashMap<String, DeviceRegionEvidence>,
+}
+
+struct DeviceRankState {
+    last_window_id: u64,
+    last_seen: Instant,
+    consecutive_bad_windows: usize,
+    episode_active: bool,
+    recovery_good_windows: usize,
+}
+
+#[derive(Default)]
+struct DeviceDegradationGate {
+    windows: HashMap<DeviceWindowKey, DeviceWindowState>,
+    ranks: HashMap<DeviceRankKey, DeviceRankState>,
+    stats: DeviceGateStats,
+}
+
+fn is_primary_compute_region(region: &str) -> bool {
+    matches!(
+        region,
+        "mlp_compute" | "local_expert_compute" | "attention_core_compute"
+    )
+}
+
+fn is_device_compute_region(region: &str) -> bool {
+    is_primary_compute_region(region) || region == "optimizer_update_compute"
+}
+
+impl DeviceDegradationGate {
+    fn observe(
+        &mut self,
+        record: &MetricRecord,
+        evidence: DeviceRegionEvidence,
+        now: Instant,
+        resources: &mut ResourceCounters,
+        args: &Args,
+    ) {
+        if !is_device_compute_region(&record.region) {
+            return;
+        }
+        self.stats.evidence_observations += 1;
+        let key = DeviceWindowKey {
+            job_id: record.job_id.clone(),
+            hostname: record.hostname.clone(),
+            global_rank: record.global_rank,
+            window_id: record.window_id,
+        };
+        if !self.windows.contains_key(&key) && self.windows.len() >= args.max_iteration_states {
+            if let Some(oldest) = self
+                .windows
+                .iter()
+                .min_by_key(|(_, state)| state.last_seen)
+                .map(|(key, _)| key.clone())
+            {
+                self.windows.remove(&oldest);
+                resources.device_windows_evicted_capacity += 1;
+            }
+        }
+        let state = self
+            .windows
+            .entry(key)
+            .or_insert_with(|| DeviceWindowState {
+                first_seen: now,
+                last_seen: now,
+                local_rank: record.local_rank,
+                pp_rank: record.pp_rank,
+                ep_rank: record.ep_rank,
+                evidence: HashMap::new(),
+            });
+        state.last_seen = now;
+        match state.evidence.get_mut(&record.region) {
+            Some(existing) if existing.ratio < evidence.ratio => *existing = evidence,
+            None => {
+                state.evidence.insert(record.region.clone(), evidence);
+            }
+            _ => {}
+        }
+    }
+
+    fn ensure_rank_capacity(&mut self, resources: &mut ResourceCounters, args: &Args) {
+        if self.ranks.len() < args.max_rank_histories {
+            return;
+        }
+        if let Some(oldest) = self
+            .ranks
+            .iter()
+            .min_by_key(|(_, state)| state.last_seen)
+            .map(|(key, _)| key.clone())
+        {
+            self.ranks.remove(&oldest);
+            resources.device_rank_states_evicted_capacity += 1;
+        }
+    }
+
+    fn flush_due(
+        &mut self,
+        now: Instant,
+        resources: &mut ResourceCounters,
+        args: &Args,
+    ) -> Vec<DeviceDegradationAlert> {
+        let wait = Duration::from_millis(args.iteration_correlation_wait_ms);
+        let mut ready: Vec<_> = self
+            .windows
+            .iter()
+            .filter(|(_, state)| now.saturating_duration_since(state.first_seen) >= wait)
+            .map(|(key, _)| key.clone())
+            .collect();
+        ready.sort_by_key(|key| key.window_id);
+        let mut alerts = Vec::new();
+        for key in ready {
+            let Some(state) = self.windows.remove(&key) else {
+                continue;
+            };
+            let primary_count = state
+                .evidence
+                .values()
+                .filter(|item| is_primary_compute_region(&item.region))
+                .count();
+            if primary_count < 2 {
+                self.stats.windows_inconclusive += 1;
+                continue;
+            }
+            let mut qualifying: Vec<_> = state
+                .evidence
+                .values()
+                .filter(|item| {
+                    is_primary_compute_region(&item.region)
+                        && item.ratio >= args.device_corroborating_ratio_threshold
+                        && (!item.robust_z_applied || item.robust_z >= args.robust_z_threshold)
+                })
+                .cloned()
+                .collect();
+            qualifying.sort_by(|left, right| right.ratio.total_cmp(&left.ratio));
+            let bad = qualifying.len() >= 2 && qualifying[0].ratio >= args.ratio_threshold;
+            self.stats.windows_evaluated += 1;
+            if bad {
+                self.stats.windows_bad += 1;
+            } else {
+                self.stats.windows_good += 1;
+            }
+
+            let rank_key = DeviceRankKey {
+                job_id: key.job_id.clone(),
+                hostname: key.hostname.clone(),
+                global_rank: key.global_rank,
+            };
+            if !self.ranks.contains_key(&rank_key) {
+                self.ensure_rank_capacity(resources, args);
+                self.ranks.insert(
+                    rank_key.clone(),
+                    DeviceRankState {
+                        last_window_id: key.window_id,
+                        last_seen: now,
+                        consecutive_bad_windows: 0,
+                        episode_active: false,
+                        recovery_good_windows: 0,
+                    },
+                );
+            }
+            let rank = self
+                .ranks
+                .get_mut(&rank_key)
+                .expect("device rank state exists");
+            if key.window_id < rank.last_window_id {
+                self.stats.windows_ignored_out_of_order += 1;
+                continue;
+            }
+            rank.last_window_id = key.window_id;
+            rank.last_seen = now;
+            if bad {
+                rank.consecutive_bad_windows = rank.consecutive_bad_windows.saturating_add(1);
+                rank.recovery_good_windows = 0;
+            } else {
+                rank.consecutive_bad_windows = 0;
+                if rank.episode_active {
+                    rank.recovery_good_windows = rank.recovery_good_windows.saturating_add(1);
+                    if rank.recovery_good_windows >= args.episode_recovery_windows {
+                        rank.episode_active = false;
+                        rank.recovery_good_windows = 0;
+                        self.stats.alert_episodes_recovered += 1;
+                    }
+                }
+            }
+            if !bad || rank.consecutive_bad_windows < args.required_bad_windows {
+                continue;
+            }
+            if rank.episode_active {
+                self.stats.alerts_suppressed_active_episode += 1;
+                continue;
+            }
+            rank.episode_active = true;
+            rank.recovery_good_windows = 0;
+            let mut evidence: Vec<_> = state.evidence.into_values().collect();
+            evidence.sort_by(|left, right| right.ratio.total_cmp(&left.ratio));
+            let strongest_ratio = qualifying[0].ratio;
+            let corroborating_ratio = qualifying[1].ratio;
+            let iteration_id = qualifying[0].iteration_id;
+            alerts.push(DeviceDegradationAlert {
+                schema_version: 1,
+                event: "straggler_device_compute_degradation",
+                alert_type: "suspected_device_compute_degradation",
+                job_id: key.job_id,
+                hostname: key.hostname,
+                global_rank: key.global_rank,
+                local_rank: state.local_rank,
+                pp_rank: state.pp_rank,
+                ep_rank: state.ep_rank,
+                window_id: key.window_id,
+                iteration_id,
+                consecutive_bad_windows: rank.consecutive_bad_windows,
+                required_bad_windows: args.required_bad_windows,
+                strongest_ratio,
+                corroborating_ratio,
+                evidence,
+            });
+            self.stats.alerts_emitted += 1;
+        }
+        alerts
+    }
+
+    fn gc(&mut self, now: Instant, resources: &mut ResourceCounters, args: &Args) {
+        let before = self.windows.len();
+        self.windows.retain(|_, state| {
+            now.saturating_duration_since(state.last_seen)
+                < Duration::from_millis(args.iteration_state_ttl_ms)
+        });
+        resources.device_windows_expired += before.saturating_sub(self.windows.len()) as u64;
+        let before = self.ranks.len();
+        self.ranks.retain(|_, state| {
+            now.saturating_duration_since(state.last_seen)
+                < Duration::from_millis(args.rank_history_ttl_ms)
+        });
+        resources.device_rank_states_expired += before.saturating_sub(self.ranks.len()) as u64;
+    }
+
+    fn remove_jobs(&mut self, jobs: &HashSet<String>) {
+        self.windows.retain(|key, _| !jobs.contains(&key.job_id));
+        self.ranks.retain(|key, _| !jobs.contains(&key.job_id));
+    }
+}
+
 #[derive(Serialize)]
 struct AnalyzerStateReport {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -712,6 +1036,8 @@ struct AnalyzerStateReport {
     max_active_jobs: usize,
     iteration_states: usize,
     max_iteration_states: usize,
+    device_windows: usize,
+    device_rank_states: usize,
 }
 
 #[derive(Serialize)]
@@ -722,6 +1048,7 @@ struct AnalyzerStatsReport<'a> {
     state: AnalyzerStateReport,
     resource_counters: &'a ResourceCounters,
     iteration_gate: &'a IterationGateStats,
+    device_gate: &'a DeviceGateStats,
     dingtalk: DingTalkCountersSnapshot,
 }
 
@@ -747,6 +1074,7 @@ fn emit_analyzer_stats(
     jobs: &HashMap<String, Instant>,
     resources: &ResourceCounters,
     iteration_gate: &IterationGate,
+    device_gate: &DeviceDegradationGate,
     dingtalk: &DingTalkNotifier,
     args: &Args,
 ) {
@@ -766,9 +1094,12 @@ fn emit_analyzer_stats(
             max_active_jobs: args.max_active_jobs,
             iteration_states: iteration_gate.states.len(),
             max_iteration_states: args.max_iteration_states,
+            device_windows: device_gate.windows.len(),
+            device_rank_states: device_gate.ranks.len(),
         },
         resource_counters: resources,
         iteration_gate: &iteration_gate.stats,
+        device_gate: &device_gate.stats,
         dingtalk: dingtalk.snapshot(),
     };
     if let Ok(line) = serde_json::to_string(&report) {
@@ -1336,6 +1667,7 @@ fn analyze_window(
     observability: &mut BTreeMap<String, RegionStats>,
     resources: &mut ResourceCounters,
     iteration_gate: &mut IterationGate,
+    device_gate: &mut DeviceDegradationGate,
     dingtalk: Option<&DingTalkNotifier>,
     now: Instant,
 ) {
@@ -1392,6 +1724,24 @@ fn analyze_window(
             AnalysisMode::ElapsedMsPerWorkUnit => comparison_baseline * record.work_units as f64,
         };
         let estimated_excess_ms = (record.elapsed_ms - estimated_baseline_ms).max(0.0);
+        device_gate.observe(
+            &record,
+            DeviceRegionEvidence {
+                region: record.region.clone(),
+                elapsed_ms: record.elapsed_ms,
+                cohort_median_ms: raw_med,
+                ratio,
+                robust_z,
+                robust_z_applied,
+                iteration_id: record.iteration_id,
+                microbatch_id: record.microbatch_id,
+                vp_stage: record.vp_stage,
+                call_index: record.call_index,
+            },
+            now,
+            resources,
+            args,
+        );
         let transfer = is_transfer_region(&record.region);
         let region_stats = observability.entry(record.region.clone()).or_default();
         if !ratio_bad {
@@ -1554,7 +1904,8 @@ fn analyze_window(
             }
             if alert.expected_iteration_ms.is_some() && alert.iteration_overrun_ratio.is_some() {
                 iteration_gate.stats.candidate_alerts_gated += 1;
-            } else if let Some(dingtalk) = dingtalk {
+            } else if !is_device_compute_region(&alert.region) {
+                let Some(dingtalk) = dingtalk else { continue };
                 dingtalk.enqueue(&alert);
                 iteration_gate.stats.candidate_alerts_legacy_notified += 1;
             }
@@ -1580,6 +1931,7 @@ async fn main() -> Result<()> {
     let mut observability: BTreeMap<String, RegionStats> = BTreeMap::new();
     let mut resources = ResourceCounters::default();
     let mut iteration_gate = IterationGate::default();
+    let mut device_gate = DeviceDegradationGate::default();
     let mut ticker = time::interval(Duration::from_millis(200));
     ticker.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let mut stats_ticker = time::interval(Duration::from_millis(args.stats_interval_ms));
@@ -1589,12 +1941,13 @@ async fn main() -> Result<()> {
     let timeout = Duration::from_millis(args.window_timeout_ms);
 
     eprintln!(
-        "straggler-analyzer bind={} pending_limit={} finalized_limit={} history_limit={} job_limit={} iteration_state_limit={} window_timeout_ms={} finalized_ttl_ms={} history_ttl_ms={} job_idle_ttl_ms={} iteration_state_ttl_ms={} iteration_correlation_wait_ms={} required_slow_iterations={} iteration_top_k={} ratio_threshold={} transfer_ratio_threshold={} robust_z_threshold={} history_windows={} required_bad_windows={} transfer_min_bytes={} transfer_min_excess_ms={} temporal_baseline_windows={} temporal_min_samples={} temporal_z_threshold={} episode_recovery_windows={} min_explanation_ratio={} debug_records={} dingtalk_enabled={}",
+        "straggler-analyzer bind={} pending_limit={} finalized_limit={} history_limit={} job_limit={} iteration_state_limit={} window_timeout_ms={} finalized_ttl_ms={} history_ttl_ms={} job_idle_ttl_ms={} iteration_state_ttl_ms={} iteration_correlation_wait_ms={} required_slow_iterations={} iteration_top_k={} ratio_threshold={} device_corroborating_ratio_threshold={} transfer_ratio_threshold={} robust_z_threshold={} history_windows={} required_bad_windows={} transfer_min_bytes={} transfer_min_excess_ms={} temporal_baseline_windows={} temporal_min_samples={} temporal_z_threshold={} episode_recovery_windows={} min_explanation_ratio={} debug_records={} dingtalk_enabled={}",
         args.bind, args.max_pending_cohorts, args.max_finalized_tombstones,
         args.max_rank_histories, args.max_active_jobs, args.max_iteration_states, args.window_timeout_ms,
         args.finalized_ttl().as_millis(), args.rank_history_ttl_ms, args.job_idle_ttl_ms,
         args.iteration_state_ttl_ms, args.iteration_correlation_wait_ms,
         args.required_slow_iterations, args.iteration_top_k, args.ratio_threshold,
+        args.device_corroborating_ratio_threshold,
         args.transfer_ratio_threshold, args.robust_z_threshold,
         args.history_windows, args.required_bad_windows, args.transfer_min_bytes,
         args.transfer_min_excess_ms, args.temporal_baseline_windows, args.temporal_min_samples,
@@ -1607,7 +1960,7 @@ async fn main() -> Result<()> {
             _ = tokio::signal::ctrl_c() => break,
             _ = stats_ticker.tick() => emit_analyzer_stats(
                 &observability, &windows, &finalized, &histories, &jobs, &resources,
-                &iteration_gate, &dingtalk, &args
+                &iteration_gate, &device_gate, &dingtalk, &args
             ),
             _ = gc_ticker.tick() => {
                 let now = Instant::now();
@@ -1621,6 +1974,7 @@ async fn main() -> Result<()> {
                 finalized.retain(|key, _| !expired_jobs.contains(&key.job_id));
                 histories.retain(|key, _| !expired_jobs.contains(&key.job_id));
                 iteration_gate.remove_jobs(&expired_jobs);
+                device_gate.remove_jobs(&expired_jobs);
 
                 let before = finalized.len();
                 finalized.retain(|_, at| now.saturating_duration_since(*at) < args.finalized_ttl());
@@ -1635,6 +1989,7 @@ async fn main() -> Result<()> {
                 histories.shrink_to(histories.len().saturating_mul(2).max(16));
                 jobs.shrink_to(jobs.len().saturating_mul(2).max(16));
                 iteration_gate.gc(now, &mut resources, &args);
+                device_gate.gc(now, &mut resources, &args);
             }
             _ = ticker.tick() => {
                 let now = Instant::now();
@@ -1651,12 +2006,16 @@ async fn main() -> Result<()> {
                         if observe_cohort(&mut observability, &key.region, state.records.len(), &args) {
                             analyze_window(
                                 &key, state, &args, &mut histories, &mut observability,
-                                &mut resources, &mut iteration_gate, Some(&dingtalk), now,
+                                &mut resources, &mut iteration_gate, &mut device_gate,
+                                Some(&dingtalk), now,
                             );
                         }
                     }
                 }
                 iteration_gate.flush_due(now, &dingtalk, &args);
+                for alert in device_gate.flush_due(now, &mut resources, &args) {
+                    if let Ok(line) = serde_json::to_string(&alert) { println!("{line}"); }
+                }
             }
             received = socket.recv_from(&mut buffer) => {
                 let Ok((size, _peer)) = received else { continue; };
@@ -1696,6 +2055,7 @@ async fn main() -> Result<()> {
         &jobs,
         &resources,
         &iteration_gate,
+        &device_gate,
         &dingtalk,
         &args,
     );
@@ -1786,6 +2146,7 @@ mod tests {
             observability,
             &mut ResourceCounters::default(),
             &mut IterationGate::default(),
+            &mut DeviceDegradationGate::default(),
             None,
             now,
         );
@@ -1798,6 +2159,7 @@ mod tests {
             min_samples: 4,
             window_timeout_ms: 5_000,
             ratio_threshold: 1.10,
+            device_corroborating_ratio_threshold: 1.05,
             transfer_ratio_threshold: 2.0,
             robust_z_threshold: 5.0,
             history_windows: 5,
@@ -2287,6 +2649,7 @@ mod tests {
             &mut observability,
             &mut resources,
             &mut IterationGate::default(),
+            &mut DeviceDegradationGate::default(),
             None,
             now,
         );
@@ -2318,6 +2681,7 @@ mod tests {
             &mut observability,
             &mut resources,
             &mut IterationGate::default(),
+            &mut DeviceDegradationGate::default(),
             None,
             now,
         );
@@ -2349,6 +2713,7 @@ mod tests {
             &mut observability,
             &mut resources,
             &mut IterationGate::default(),
+            &mut DeviceDegradationGate::default(),
             None,
             now,
         );
@@ -2635,6 +3000,7 @@ mod tests {
             &mut observability,
             &mut resources,
             &mut IterationGate::default(),
+            &mut DeviceDegradationGate::default(),
             None,
             now,
         );
@@ -2735,5 +3101,158 @@ mod tests {
         let mut explanation_args = args();
         explanation_args.min_explanation_ratio = 1.01;
         assert!(explanation_args.validate().is_err());
+    }
+
+    fn observe_device_region(
+        gate: &mut DeviceDegradationGate,
+        resources: &mut ResourceCounters,
+        args: &Args,
+        base: Instant,
+        window_id: u64,
+        region: &str,
+        ratio: f64,
+    ) {
+        let mut record = metric(10.0 * ratio);
+        record.window_id = window_id;
+        record.iteration_id = window_id as i64;
+        record.region = region.to_string();
+        gate.observe(
+            &record,
+            DeviceRegionEvidence {
+                region: region.to_string(),
+                elapsed_ms: record.elapsed_ms,
+                cohort_median_ms: 10.0,
+                ratio,
+                robust_z: 10.0,
+                robust_z_applied: true,
+                iteration_id: record.iteration_id,
+                microbatch_id: record.microbatch_id,
+                vp_stage: record.vp_stage,
+                call_index: record.call_index,
+            },
+            base + Duration::from_millis(window_id),
+            resources,
+            args,
+        );
+    }
+
+    #[test]
+    fn device_gate_requires_two_primary_regions_for_three_windows() {
+        let mut args = args();
+        args.ratio_threshold = 1.30;
+        args.device_corroborating_ratio_threshold = 1.10;
+        args.required_bad_windows = 3;
+        let base = Instant::now();
+        let mut gate = DeviceDegradationGate::default();
+        let mut resources = ResourceCounters::default();
+        for window_id in 1..=3 {
+            observe_device_region(
+                &mut gate,
+                &mut resources,
+                &args,
+                base,
+                window_id,
+                "mlp_compute",
+                1.35,
+            );
+            observe_device_region(
+                &mut gate,
+                &mut resources,
+                &args,
+                base,
+                window_id,
+                "attention_core_compute",
+                1.12,
+            );
+            observe_device_region(
+                &mut gate,
+                &mut resources,
+                &args,
+                base,
+                window_id,
+                "optimizer_update_compute",
+                2.0,
+            );
+        }
+        let alerts = gate.flush_due(base + Duration::from_secs(6), &mut resources, &args);
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].alert_type, "suspected_device_compute_degradation");
+        assert_eq!(alerts[0].strongest_ratio, 1.35);
+        assert_eq!(alerts[0].corroborating_ratio, 1.12);
+        assert_eq!(alerts[0].consecutive_bad_windows, 3);
+
+        for window_id in 4..=6 {
+            for region in ["mlp_compute", "attention_core_compute"] {
+                observe_device_region(
+                    &mut gate,
+                    &mut resources,
+                    &args,
+                    base,
+                    window_id,
+                    region,
+                    1.0,
+                );
+            }
+        }
+        assert!(gate
+            .flush_due(base + Duration::from_secs(12), &mut resources, &args)
+            .is_empty());
+        assert_eq!(gate.stats.alert_episodes_recovered, 1);
+
+        for window_id in 7..=9 {
+            observe_device_region(
+                &mut gate,
+                &mut resources,
+                &args,
+                base,
+                window_id,
+                "mlp_compute",
+                1.35,
+            );
+            observe_device_region(
+                &mut gate,
+                &mut resources,
+                &args,
+                base,
+                window_id,
+                "attention_core_compute",
+                1.12,
+            );
+        }
+        let alerts = gate.flush_due(base + Duration::from_secs(18), &mut resources, &args);
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(gate.stats.alerts_emitted, 2);
+    }
+
+    #[test]
+    fn optimizer_is_auxiliary_and_cannot_confirm_device_degradation() {
+        let mut args = args();
+        args.ratio_threshold = 1.30;
+        args.device_corroborating_ratio_threshold = 1.10;
+        let base = Instant::now();
+        let mut gate = DeviceDegradationGate::default();
+        let mut resources = ResourceCounters::default();
+        observe_device_region(
+            &mut gate,
+            &mut resources,
+            &args,
+            base,
+            1,
+            "mlp_compute",
+            1.40,
+        );
+        observe_device_region(
+            &mut gate,
+            &mut resources,
+            &args,
+            base,
+            1,
+            "optimizer_update_compute",
+            1.80,
+        );
+        let alerts = gate.flush_due(base + Duration::from_secs(6), &mut resources, &args);
+        assert!(alerts.is_empty());
+        assert_eq!(gate.stats.windows_inconclusive, 1);
+        assert_eq!(gate.stats.windows_evaluated, 0);
     }
 }

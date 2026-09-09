@@ -108,7 +108,7 @@ def static_probe(case: dict[str, Any], megatron_root: Path, require_provider: bo
     else:
         from megatron_straggler_patch.patch import install
     from megatron_straggler_patch.device import TorchEventProvider
-    from megatron_straggler_patch.hooks import DEFAULT_HOOKS
+    from megatron_straggler_patch.hooks import ATTENTION_CORE_HOOKS, DEFAULT_HOOKS
     from megatron_straggler_patch.platforms.x1w_musa import X1W_CHECKPOINT_CLASSES
     from megatron_straggler_patch.transfer_hooks import HYBRID_OPTIMIZER_H2D_HOOK, SCOPED_TRANSFER_HOOKS
 
@@ -116,6 +116,7 @@ def static_probe(case: dict[str, Any], megatron_root: Path, require_provider: bo
     region_paths: dict[str, list[str]] = {}
     for spec in DEFAULT_HOOKS:
         region_paths.setdefault(spec.region, []).append(spec.path)
+    region_paths["attention_core_compute"] = list(ATTENTION_CORE_HOOKS)
     for spec in SCOPED_TRANSFER_HOOKS:
         region_paths.setdefault(spec.region, []).append(spec.capability_key)
     region_paths["optimizer_h2d"] = [HYBRID_OPTIMIZER_H2D_HOOK]

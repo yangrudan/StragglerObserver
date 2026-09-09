@@ -8,6 +8,7 @@ import inspect
 import json
 import os
 import time
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
 
@@ -29,6 +30,16 @@ class HookSpec:
 EXECUTION_HOOK_PATH = "megatron.core.pipeline_parallel.schedules:forward_step"
 ITERATION_HOOK_PATH = "megatron.training.training:train_step"
 
+ATTENTION_CORE_HOOKS = (
+    "megatron.core.transformer.attention:Attention._run_core_attention",
+    "megatron.core.transformer.multi_latent_attention:MultiLatentAttention._run_core_attention",
+    "megatron.core.transformer.dot_product_attention:DotProductAttention.forward",
+    "megatron.core.extensions.transformer_engine:TEDotProductAttention.forward",
+    "megatron.core.transformer.experimental_attention_variant.dsa:DSAttention.forward",
+)
+
+_ACTIVE_ATTENTION_CORE: ContextVar[bool] = ContextVar("straggler_active_attention_core", default=False)
+
 DEFAULT_HOOKS = (
     HookSpec("megatron.core.transformer.mlp:MLP.forward", "mlp_compute", "numel"),
     HookSpec(
@@ -49,6 +60,18 @@ DEFAULT_HOOKS = (
     HookSpec(
         "megatron.core.optimizer.cpu_offloading.hybrid_optimizer:" "HybridDeviceOptimizer._set_sub_optimizer_grads",
         "optimizer_d2h",
+        "zero",
+        False,
+    ),
+    HookSpec(
+        "megatron.core.optimizer.optimizer:MixedPrecisionOptimizer.step_with_ready_grads",
+        "optimizer_update_compute",
+        "zero",
+        False,
+    ),
+    HookSpec(
+        "megatron.core.optimizer.optimizer:FP32Optimizer.step_with_ready_grads",
+        "optimizer_update_compute",
         "zero",
         False,
     ),
@@ -192,6 +215,46 @@ def install_hook(spec: HookSpec) -> bool:
     return True
 
 
+def _attention_topology_supported(args: tuple[Any, ...]) -> bool:
+    if not args:
+        return False
+    config = getattr(args[0], "config", None)
+    if config is None:
+        return False
+    return (
+        int(getattr(config, "tensor_model_parallel_size", 1)) == 1
+        and int(getattr(config, "context_parallel_size", 1)) == 1
+    )
+
+
+def install_attention_core_hook(path: str) -> bool:
+    """Install a nested-safe attention compute hook for the TP1/CP1 contract."""
+    owner, attribute = _resolve_owner(path)
+    original = getattr(owner, attribute)
+    if getattr(original, "__low_overhead_straggler_attention_hook__", False):
+        return False
+
+    @functools.wraps(original)
+    def wrapped(*args: Any, **kwargs: Any):
+        if _ACTIVE_ATTENTION_CORE.get() or not _attention_topology_supported(args):
+            return original(*args, **kwargs)
+        token = _ACTIVE_ATTENTION_CORE.set(True)
+        try:
+            detector = get_detector()
+            ticket = detector.claim_region("attention_core_compute", require_execution_context=True)
+            if ticket is None:
+                return original(*args, **kwargs)
+            with detector.measure_claimed(ticket, _work_units("numel", args, kwargs)):
+                return original(*args, **kwargs)
+        finally:
+            _ACTIVE_ATTENTION_CORE.reset(token)
+
+    wrapped.__low_overhead_straggler_attention_hook__ = True
+    wrapped.__low_overhead_straggler_original__ = original
+    setattr(owner, attribute, wrapped)
+    return True
+
+
 def _extra_hooks() -> list[HookSpec]:
     raw = os.getenv("MCORE_STRAGGLER_EXTRA_HOOKS", "")
     if not raw:
@@ -252,6 +315,12 @@ def install_default_hooks() -> dict[str, str]:
             # Optional implementations differ by Megatron version. One missing
             # hook must not disable training or other hooks.
             results[spec.path] = f"skipped:{type(exc).__name__}"
+
+    for path in ATTENTION_CORE_HOOKS:
+        try:
+            results[path] = "installed" if install_attention_core_hook(path) else "already-installed"
+        except Exception as exc:
+            results[path] = f"skipped:{type(exc).__name__}"
 
     from .transfer_hooks import HYBRID_OPTIMIZER_H2D_HOOK, install_optimizer_h2d_hook, install_scoped_transfer_hooks
 

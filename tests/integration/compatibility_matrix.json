@@ -10,7 +10,7 @@
       "pp": 1,
       "ep": 1,
       "dp": 4,
-      "required_regions": ["mlp_compute"],
+      "required_regions": ["mlp_compute", "attention_core_compute", "optimizer_update_compute"],
       "timing_contract": "local_compute"
     },
     {
@@ -22,7 +22,7 @@
       "pp": 2,
       "ep": 1,
       "dp": 4,
-      "required_regions": ["mlp_compute"],
+      "required_regions": ["mlp_compute", "attention_core_compute", "optimizer_update_compute"],
       "timing_contract": "local_compute"
     },
     {
@@ -46,7 +46,7 @@
       "pp": 1,
       "ep": 2,
       "dp": 8,
-      "required_regions": ["local_expert_compute"],
+      "required_regions": ["local_expert_compute", "attention_core_compute", "optimizer_update_compute"],
       "timing_contract": "local_expert_forward"
     },
     {
@@ -70,7 +70,7 @@
       "pp": 1,
       "ep": 1,
       "dp": 4,
-      "required_regions": ["mlp_compute"],
+      "required_regions": ["mlp_compute", "attention_core_compute", "optimizer_update_compute"],
       "timing_contract": "local_compute"
     },
     {
@@ -82,7 +82,7 @@
       "pp": 1,
       "ep": 2,
       "dp": 8,
-      "required_regions": ["local_expert_compute"],
+      "required_regions": ["local_expert_compute", "attention_core_compute", "optimizer_update_compute"],
       "timing_contract": "local_expert_forward"
     },
     {
@@ -96,6 +96,8 @@
       "dp": 32,
       "required_regions": [
         "local_expert_compute",
+        "attention_core_compute",
+        "optimizer_update_compute",
         "batch_h2d",
         "deepep_metadata_d2h",
         "expert_metadata_d2h"

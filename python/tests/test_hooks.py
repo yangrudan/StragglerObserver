@@ -1,13 +1,16 @@
 import sys
 import types
 import unittest
+from contextlib import nullcontext
 from unittest.mock import MagicMock, patch
 
 from megatron_straggler_patch.hooks import (
+    ATTENTION_CORE_HOOKS,
     DEFAULT_HOOKS,
     HookSpec,
     _work_units,
     install_default_hooks,
+    install_attention_core_hook,
     install_hook,
     install_iteration_timing_hook,
 )
@@ -43,6 +46,75 @@ class TestHooks(unittest.TestCase):
         self.assertEqual(len(matches), 1)
         self.assertTrue(matches[0].path.endswith("ChunkOffloadHandler.reload"))
         self.assertEqual(matches[0].work_units, "state_nbytes")
+
+    def test_default_hooks_cover_optimizer_update_compute(self):
+        matches = [spec for spec in DEFAULT_HOOKS if spec.region == "optimizer_update_compute"]
+        self.assertEqual(len(matches), 2)
+        self.assertTrue(all(not spec.require_execution_context for spec in matches))
+        self.assertTrue(all(spec.work_units == "zero" for spec in matches))
+
+    def test_attention_hook_measures_nested_implementations_once(self):
+        import megatron_straggler_patch.hooks as hooks
+
+        module = types.ModuleType("_straggler_attention_fixture")
+
+        class Inner:
+            config = types.SimpleNamespace(tensor_model_parallel_size=1, context_parallel_size=1)
+
+            def forward(self, value):
+                return value + 1
+
+        class Outer:
+            config = types.SimpleNamespace(tensor_model_parallel_size=1, context_parallel_size=1)
+
+            def __init__(self):
+                self.inner = Inner()
+
+            def forward(self, value):
+                return self.inner.forward(value) * 2
+
+        module.Inner = Inner
+        module.Outer = Outer
+        sys.modules[module.__name__] = module
+        detector = MagicMock()
+        detector.claim_region.return_value = object()
+        detector.measure_claimed.return_value = nullcontext()
+        try:
+            with patch.object(hooks, "get_detector", return_value=detector):
+                self.assertTrue(install_attention_core_hook(f"{module.__name__}:Inner.forward"))
+                self.assertTrue(install_attention_core_hook(f"{module.__name__}:Outer.forward"))
+                self.assertEqual(Outer().forward(2), 6)
+
+            detector.claim_region.assert_called_once_with("attention_core_compute", require_execution_context=True)
+            detector.measure_claimed.assert_called_once()
+        finally:
+            sys.modules.pop(module.__name__, None)
+
+    def test_attention_hook_skips_unsupported_parallel_topology(self):
+        import megatron_straggler_patch.hooks as hooks
+
+        module = types.ModuleType("_straggler_attention_tp_fixture")
+
+        class Target:
+            config = types.SimpleNamespace(tensor_model_parallel_size=2, context_parallel_size=1)
+
+            def forward(self):
+                return "ok"
+
+        module.Target = Target
+        sys.modules[module.__name__] = module
+        detector = MagicMock()
+        try:
+            with patch.object(hooks, "get_detector", return_value=detector):
+                self.assertTrue(install_attention_core_hook(f"{module.__name__}:Target.forward"))
+                self.assertEqual(Target().forward(), "ok")
+            detector.claim_region.assert_not_called()
+        finally:
+            sys.modules.pop(module.__name__, None)
+
+    def test_attention_hook_contract_lists_outer_and_fallback_paths(self):
+        self.assertTrue(any("Attention._run_core_attention" in path for path in ATTENTION_CORE_HOOKS))
+        self.assertTrue(any("DotProductAttention.forward" in path for path in ATTENTION_CORE_HOOKS))
 
     def test_activation_h2d_uses_cpu_tensor_bytes_from_reload_state(self):
         class Tensor:

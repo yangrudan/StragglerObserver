@@ -162,6 +162,8 @@ call_index       = 0
 | --- | --- | ---: | --- | --- |
 | `MLP.forward` | `mlp_compute` | 输入 tensor numel | 是 | 普通 MLP 计算 |
 | `TEGroupedMLP.forward` | `local_expert_compute` | 输入 token tensor numel | 是 | 本地 Expert 计算 |
+| attention `_run_core_attention` / 低层 fallback | `attention_core_compute` | 输入 tensor numel | 是 | 嵌套去重；仅 TP1/CP1 |
+| `MixedPrecisionOptimizer/FP32Optimizer.step_with_ready_grads` | `optimizer_update_compute` | 0 | 否 | optimizer 更新计算；仅作辅助证据 |
 | `schedules.forward_step` 用户回调，或新版 `megatron.core.utils`/旧版 `megatron.training.utils` 的 `get_batch_on_this_tp_rank` 内 CPU `Tensor.cuda/musa` | `batch_h2d` | 单次源 tensor bytes | 是；旧 helper scope 可无 context | 输入 batch H2D |
 | `_DeepepManager.get_permuted_hidden_states_by_experts` 内的 `Tensor.item` | `deepep_metadata_d2h` | scalar tensor bytes | 是 | DeepEP token-count D2H/同步 |
 | `TEGroupedMLP/SequentialMLP.forward` 内的 `Tensor.tolist` | `expert_metadata_d2h` | token-count tensor bytes | 是 | Expert metadata D2H/同步 |
@@ -516,6 +518,22 @@ H2D/D2H：effective_ratio_threshold = transfer_ratio_threshold（默认 2.0）
 其他区域：effective_ratio_threshold = ratio_threshold（默认 1.30）
 ```
 
+### 设备计算退化融合
+
+Analyzer 以 `job_id + hostname + global_rank + window_id` 汇合计算证据。主证据为
+`mlp_compute`、`local_expert_compute`、`attention_core_compute`；
+`optimizer_update_compute` 只是辅助证据。一个窗口只有在至少两个不同主 region 到齐后
+才会被评估，其中最强 ratio 必须达到 `--ratio-threshold`（默认 1.30），第二主证据
+必须达到 `--device-corroborating-ratio-threshold`（默认 1.10），并在 Median+MAD
+模式下分别通过 robust-z。连续 `--required-bad-windows`（默认 3）个已评估窗口才产生
+`suspected_device_compute_degradation`；单主 region 窗口为 inconclusive，不推进也不
+清空 streak。连续 3 个已评估健康窗口关闭 episode。
+
+该状态机不依赖 iteration slowdown 门控，避免真实计算吞吐退化因尚未达到 80% 整体
+迭代增幅而静默。单 region `NodeAlert` 仍写入结构化日志，但设备计算 region 不以它
+直接触发外部通知。没有频率、温度、功耗和 ECC 遥测时，融合结果只能称为“疑似设备
+计算性能退化”，不能确认降频或具体硬件故障。
+
 其中 robust-z 始终按以下公式计算并输出，便于诊断：
 
 ```text
@@ -803,6 +821,7 @@ python -m megatron_straggler_patch.launcher \
 | `--min-samples` | 8 | 超时后允许分析的最少样本 |
 | `--window-timeout-ms` | 5000 | cohort 等待时间 |
 | `--ratio-threshold` | 1.30 | 非传输区域的相对基线倍率阈值；1.30 表示至少慢 30% |
+| `--device-corroborating-ratio-threshold` | 1.10 | 设备融合中第二个主计算 region 的最低倍率 |
 | `--transfer-ratio-threshold` | 2.0 | H2D/D2H 相对基线倍率阈值 |
 | `--robust-z-threshold` | 5.0 | Median+MAD 模式的 robust-z 阈值；DP2 pairwise 不应用 |
 | `--history-windows` | 5 | 每 rank/region 历史容量 |
