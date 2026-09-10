@@ -10,6 +10,7 @@ from typing import Any
 
 from .device import TorchEventProvider
 from .diagnostics import emit_rank_stats
+from .execution import execution_scope
 from .iteration import IterationTimingConfig
 from .protocol import Topology
 from .sampler import ActiveSample, AsyncEventSampler, SamplingTicket
@@ -39,6 +40,8 @@ class StragglerDetector:
         self.bdata = False
         self._sampler: AsyncEventSampler | None = None
         self._local = threading.local()
+        self._iteration_window_lock = threading.Lock()
+        self._last_advanced_iteration = -1
         self._stats_every_windows = 100
         # Preserve attributes callers may invoke directly.
         self.start = self.start_method
@@ -135,22 +138,63 @@ class StragglerDetector:
             return
         self._sampler.finish(active, work_units)
 
+    def start_iteration_device_span(self, iteration_id: int) -> ActiveSample | None:
+        """Start a full-iteration device Event span with explicit iteration metadata."""
+        if not self._enabled or self._sampler is None or iteration_id < 0:
+            return None
+        with execution_scope(
+            iteration_id=iteration_id,
+            microbatch_id=0,
+            num_microbatches=1,
+            vp_stage=-1,
+        ):
+            ticket = self.claim_region("iteration_device_span", require_execution_context=True)
+        return self.start_claimed(ticket) if ticket is not None else None
+
+    def finish_iteration_device_span(self, active: ActiveSample | None) -> None:
+        """Finish a previously started full-iteration device Event span."""
+        if active is not None:
+            self.finish_claimed(active, 0)
+
     def measure_region(self, region: str, work_units: int = 0):
         ticket = self.claim_region(region)
         if ticket is None:
             return contextlib.nullcontext()
         return self.measure_claimed(ticket, work_units)
 
+    def _emit_periodic_stats(self) -> None:
+        if (
+            self._sampler is not None
+            and self._stats_every_windows > 0
+            and self._sampler.window_id % self._stats_every_windows == 0
+        ):
+            emit_rank_stats(
+                rank=self.rank,
+                window_id=self._sampler.window_id,
+                regions=self._sampler.stats_snapshot(),
+            )
+
+    def advance_iteration(self, iteration_id: int) -> bool:
+        """Advance sampling exactly once after each successful train iteration."""
+        if not self._enabled or self._sampler is None or iteration_id < 0:
+            return False
+        with self._iteration_window_lock:
+            if iteration_id <= self._last_advanced_iteration:
+                return False
+            self._sampler.advance_window()
+            self._last_advanced_iteration = iteration_id
+        self._emit_periodic_stats()
+        return True
+
     def report(self, total_flops: float = 0.0, log_interval: int = 0) -> bool:
         del total_flops, log_interval
         if self._sampler is not None:
-            self._sampler.advance_window()
-            if self._stats_every_windows > 0 and self._sampler.window_id % self._stats_every_windows == 0:
-                emit_rank_stats(
-                    rank=self.rank,
-                    window_id=self._sampler.window_id,
-                    regions=self._sampler.stats_snapshot(),
-                )
+            # With iteration timing enabled, train_step advances every
+            # iteration. Advancing again here would tie sampling to the log
+            # interval and detach a sample from its originating iteration.
+            if self._sampler.iteration_timing is None:
+                self._sampler.advance_window()
+                self._emit_periodic_stats()
         # No collective and no rank-0 aggregation.
         return False
 

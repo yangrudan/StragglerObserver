@@ -110,7 +110,12 @@ class TestX1WMusaAdapter(unittest.TestCase):
             synchronize_owner.synchronize()
 
         self.assertEqual(synchronize_owner.calls, 1)
+        detector.start_iteration_device_span.assert_called_once_with(8)
+        detector.finish_iteration_device_span.assert_called_once_with(
+            detector.start_iteration_device_span.return_value
+        )
         detector.report_iteration.assert_called_once_with(8, 250.0)
+        detector.advance_iteration.assert_called_once_with(8)
 
     def test_checkpoint_targets_cover_current_megatron_and_legacy_x1w(self):
         self.assertEqual(

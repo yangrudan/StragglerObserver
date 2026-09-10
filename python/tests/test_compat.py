@@ -33,6 +33,7 @@ class StragglerDetectorCompatibilityTest(unittest.TestCase):
         detector.rank = 3
         detector._stats_every_windows = 2
         detector._sampler = MagicMock()
+        detector._sampler.iteration_timing = None
         detector._sampler.window_id = 1
         detector._sampler.advance_window.side_effect = lambda: setattr(
             detector._sampler, "window_id", detector._sampler.window_id + 1
@@ -47,6 +48,52 @@ class StragglerDetectorCompatibilityTest(unittest.TestCase):
             window_id=2,
             regions={"mlp_compute": {"hook_calls": 4}},
         )
+
+    def test_iteration_timing_makes_report_skip_log_driven_advance(self):
+        detector = StragglerDetector()
+        detector._sampler = MagicMock()
+        detector._sampler.iteration_timing = object()
+
+        detector.report()
+
+        detector._sampler.advance_window.assert_not_called()
+
+    def test_advance_iteration_is_enabled_and_idempotent(self):
+        detector = StragglerDetector()
+        detector._enabled = True
+        detector._sampler = MagicMock()
+        detector._sampler.window_id = 0
+        detector._sampler.advance_window.side_effect = lambda: setattr(
+            detector._sampler, "window_id", detector._sampler.window_id + 1
+        )
+
+        self.assertTrue(detector.advance_iteration(7))
+        self.assertFalse(detector.advance_iteration(7))
+        self.assertFalse(detector.advance_iteration(6))
+        self.assertTrue(detector.advance_iteration(8))
+
+        self.assertEqual(detector._sampler.advance_window.call_count, 2)
+
+    def test_iteration_device_span_has_explicit_iteration_context(self):
+        detector = StragglerDetector()
+        detector._enabled = True
+        detector._sampler = MagicMock()
+        ticket = object()
+        active = object()
+        detector._sampler.claim.return_value = ticket
+        detector._sampler.start.return_value = active
+
+        with patch("megatron_straggler_patch.compat.execution_scope") as scope:
+            self.assertIs(detector.start_iteration_device_span(11), active)
+
+        scope.assert_called_once_with(
+            iteration_id=11, microbatch_id=0, num_microbatches=1, vp_stage=-1
+        )
+        detector._sampler.claim.assert_called_once_with(
+            "iteration_device_span", require_execution_context=True
+        )
+        detector.finish_iteration_device_span(active)
+        detector._sampler.finish.assert_called_once_with(active, 0)
 
     def test_iteration_report_is_rank_zero_only(self):
         detector = StragglerDetector()

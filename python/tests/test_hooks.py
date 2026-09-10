@@ -138,9 +138,12 @@ class TestHooks(unittest.TestCase):
         module.forward_step = forward_step
         sys.modules[module.__name__] = module
         try:
+            detector = MagicMock()
+            detector.claim_region.return_value = object()
+            detector.measure_claimed.return_value = nullcontext()
             with patch.object(hooks, "EXECUTION_HOOK_PATH", f"{module.__name__}:forward_step"), patch.object(
                 hooks, "execution_scope"
-            ) as scope:
+            ) as scope, patch.object(hooks, "get_detector", return_value=detector):
                 self.assertTrue(hooks.install_execution_context_hook())
                 module.forward_step("model", 7, 3, 12)
 
@@ -149,6 +152,12 @@ class TestHooks(unittest.TestCase):
                 microbatch_id=3,
                 num_microbatches=12,
                 vp_stage=7,
+            )
+            detector.claim_region.assert_called_once_with(
+                "forward_device_span", require_execution_context=True
+            )
+            detector.measure_claimed.assert_called_once_with(
+                detector.claim_region.return_value, 0
             )
         finally:
             sys.modules.pop(module.__name__, None)
@@ -169,7 +178,12 @@ class TestHooks(unittest.TestCase):
                 self.assertTrue(install_iteration_timing_hook(IterationTimingConfig(26_000.0, 0.8, 5)))
                 self.assertEqual(module.train_step(2), 3)
 
+            detector.start_iteration_device_span.assert_called_once_with(7)
+            detector.finish_iteration_device_span.assert_called_once_with(
+                detector.start_iteration_device_span.return_value
+            )
             detector.report_iteration.assert_called_once_with(7, 125.0)
+            detector.advance_iteration.assert_called_once_with(7)
         finally:
             sys.modules.pop(module.__name__, None)
 
@@ -187,7 +201,12 @@ class TestHooks(unittest.TestCase):
                 self.assertTrue(install_iteration_timing_hook(IterationTimingConfig(26_000.0, 0.8, 5)))
                 self.assertEqual(module.train_step(), "ok")
 
+            detector.start_iteration_device_span.assert_called_once_with(2)
+            detector.finish_iteration_device_span.assert_called_once_with(
+                detector.start_iteration_device_span.return_value
+            )
             detector.report_iteration.assert_not_called()
+            detector.advance_iteration.assert_called_once_with(2)
         finally:
             sys.modules.pop(module.__name__, None)
 

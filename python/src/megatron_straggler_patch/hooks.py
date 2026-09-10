@@ -1,4 +1,4 @@
-"""Hooks for execution metadata and communication-free timed regions."""
+"""Hooks for execution metadata and low-overhead timed regions."""
 
 from __future__ import annotations
 
@@ -119,7 +119,7 @@ def _current_iteration() -> int:
 
 
 def install_execution_context_hook() -> bool:
-    """Wrap pipeline forward_step only to propagate metadata to nested hooks."""
+    """Propagate forward metadata and sample a microbatch-level device span."""
     owner, attribute = _resolve_owner(EXECUTION_HOOK_PATH)
     original = getattr(owner, attribute)
     if getattr(original, "__low_overhead_straggler_execution_hook__", False):
@@ -155,7 +155,14 @@ def install_execution_context_hook() -> bool:
             num_microbatches=num_microbatches,
             vp_stage=int(vp_stage if vp_stage is not None else -1),
         ):
-            return original(*args, **kwargs)
+            detector = get_detector()
+            ticket = detector.claim_region(
+                "forward_device_span", require_execution_context=True
+            )
+            if ticket is None:
+                return original(*args, **kwargs)
+            with detector.measure_claimed(ticket, 0):
+                return original(*args, **kwargs)
 
     wrapped.__low_overhead_straggler_execution_hook__ = True
     wrapped.__low_overhead_straggler_original__ = original
@@ -175,12 +182,17 @@ def install_iteration_timing_hook(config: IterationTimingConfig) -> bool:
         detector = get_detector()
         iteration_id = _current_iteration()
         should_measure = detector.enabled and detector.my_rank == 0 and iteration_id >= config.warmup_iterations
-        if not should_measure:
+        should_advance = detector.enabled and iteration_id >= 0
+        if not should_measure and not should_advance:
             return original(*args, **kwargs)
-        started_ns = time.perf_counter_ns()
+        started_ns = time.perf_counter_ns() if should_measure else None
+        device_span = detector.start_iteration_device_span(iteration_id) if should_advance else None
         result = original(*args, **kwargs)
-        elapsed_ms = (time.perf_counter_ns() - started_ns) / 1_000_000.0
-        detector.report_iteration(iteration_id, elapsed_ms)
+        detector.finish_iteration_device_span(device_span)
+        if started_ns is not None:
+            elapsed_ms = (time.perf_counter_ns() - started_ns) / 1_000_000.0
+            detector.report_iteration(iteration_id, elapsed_ms)
+        detector.advance_iteration(iteration_id)
         return result
 
     wrapped.__low_overhead_straggler_iteration_hook__ = True

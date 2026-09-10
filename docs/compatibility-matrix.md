@@ -31,7 +31,7 @@ case. Dense, MoE, transfer, TP, PP, and EP cases likewise cannot substitute for 
 For the current Kimi-K2 DeepEP production path use
 `musa-kimi-deepep-tp1-pp2-ep8-dp32`. It requires real exported and analyzed samples for
 `batch_h2d`, `deepep_metadata_d2h`, `expert_metadata_d2h`,
-`local_expert_compute`, `attention_core_compute`, and `optimizer_update_compute`;
+`iteration_device_span`, `forward_device_span`, `local_expert_compute`, `attention_core_compute`, and `optimizer_update_compute`;
 a capability status of `installed` alone is not sufficient. Attention coverage is currently a
 TP1/CP1 contract; TP2 remains in the matrix for existing MLP coverage but does not require the
 attention sentinel.

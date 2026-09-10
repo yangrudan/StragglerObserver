@@ -120,8 +120,10 @@ def _wrap_musa_iteration_timing(owner: Any, synchronize_owner: Any, config: Iter
         if pending is not None:
             _iteration_timing_local.pending = None
             detector, iteration_id, started_ns = pending
-            elapsed_ms = (time.perf_counter_ns() - started_ns) / 1_000_000.0
-            detector.report_iteration(iteration_id, elapsed_ms)
+            if started_ns is not None:
+                elapsed_ms = (time.perf_counter_ns() - started_ns) / 1_000_000.0
+                detector.report_iteration(iteration_id, elapsed_ms)
+            detector.advance_iteration(iteration_id)
         return result
 
     @functools.wraps(original)
@@ -129,15 +131,18 @@ def _wrap_musa_iteration_timing(owner: Any, synchronize_owner: Any, config: Iter
         detector = get_detector()
         iteration_id = _current_iteration()
         should_measure = detector.enabled and detector.my_rank == 0 and iteration_id >= config.warmup_iterations
-        if not should_measure:
+        should_advance = detector.enabled and iteration_id >= 0
+        if not should_measure and not should_advance:
             return original(*args, **kwargs)
         _iteration_timing_local.pending = None
-        started_ns = time.perf_counter_ns()
+        started_ns = time.perf_counter_ns() if should_measure else None
+        device_span = detector.start_iteration_device_span(iteration_id) if should_advance else None
         try:
             result = original(*args, **kwargs)
         except Exception:
             _iteration_timing_local.pending = None
             raise
+        detector.finish_iteration_device_span(device_span)
         # musa_patch.training.train() immediately calls torch.musa.synchronize()
         # after train_step. Defer the finish timestamp to that existing sync so
         # device work is included without adding another synchronization.

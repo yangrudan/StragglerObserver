@@ -133,7 +133,7 @@ python -m megatron_straggler_patch.x1w_launcher /path/to/pretrain_deepseekv3.py 
 
 ## 5. Execution Context
 
-计算 hook 本身不能包围 `schedules.forward_step()`，因为该函数包含 pipeline 通信。系统只包装该函数以发布元数据：
+系统包装 `schedules.forward_step()` 以发布元数据，并用 `forward_device_span` 记录低频设备 Event 包络。该包络可能包含 pipeline 通信，因此只作为 rank 级前向路径证据，不冒充具体算子根因：
 
 ```text
 iteration_id
@@ -160,6 +160,8 @@ call_index       = 0
 
 | Hook | Region | work_units | 要求 execution context | 说明 |
 | --- | --- | ---: | --- | --- |
+| 完整 `train_step` 当前设备流 | `iteration_device_span` | 0 | 显式 iteration context | 每轮一个 Event 包络，发现 kernel 间排队/外部设备争用；不等同于具体算子 |
+| `schedules.forward_step` 当前设备流 | `forward_device_span` | 0 | 是 | 每轮轮转一个 micro-batch，隔离 DP collective 之前的前向延迟；可能包含 PP 通信 |
 | `MLP.forward` | `mlp_compute` | 输入 tensor numel | 是 | 普通 MLP 计算 |
 | `TEGroupedMLP.forward` | `local_expert_compute` | 输入 token tensor numel | 是 | 本地 Expert 计算 |
 | attention `_run_core_attention` / 低层 fallback | `attention_core_compute` | 输入 tensor numel | 是 | 嵌套去重；仅 TP1/CP1 |
@@ -227,7 +229,7 @@ claim 成功后：
 
 ### 7.3 advance_window
 
-Megatron 每次调用 `stimer.report()` 时推进窗口：
+配置 iteration timing 时，每个 rank 在一次成功的 `train_step` 及平台已有的 post-step synchronize 完成后推进窗口。未配置 iteration timing 的兼容模式仍在 Megatron 调用 `stimer.report()` 时推进窗口。迭代 hook 和 `stimer.report()` 不会重复推进：
 
 1. `window_id += 1`；
 2. 清空本窗口 captured region；

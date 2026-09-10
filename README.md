@@ -4,8 +4,10 @@
 `StragglerDetector`、上下文管理器及 `--log-straggler` 入口，但不再执行
 world collective、world barrier、设备同步或 rank 0 汇总，也不依赖 pynvml。
 
-第一阶段只定位节点级计算慢、D2H 慢和 H2D 慢。默认计时区间不包含通信：
+第一阶段定位节点级计算慢、D2H 慢和 H2D 慢。细粒度默认区域不包含通信；另有一个整轮设备时间包络用于发现 kernel 间排队和外部进程争用：
 
+- 每个 rank 的完整 `train_step` 当前设备流：`iteration_device_span`（覆盖 kernel 间排队；不是具体算子根因）
+- 每个 micro-batch 的 `schedules.forward_step` 当前设备流：`forward_device_span`（用于隔离 DP collective 之前的前向延迟）
 - `MLP.forward`：`mlp_compute`
 - `TEGroupedMLP.forward`：`local_expert_compute`
 - attention core（外层 `_run_core_attention`，低层实现作兼容 fallback）：
@@ -33,8 +35,9 @@ PP/EP 通信。只有显式设置 `MCORE_STRAGGLER_COMPAT_CONTEXT_REGION` 才会
 ## 架构
 
 每个训练 rank、每个 region、每个采样窗口最多记录两个 accelerator Event。
-窗口 N 只记录 Event；`stimer.report()` 推进到窗口 N+1 时才唤醒后台线程，对
-窗口 N 的 Event 做一次非阻塞 `Event.query()`。若未完成，就推迟到再下一个窗口，
+窗口 N 只记录 Event。配置 iteration timing 时，`train_step` 成功完成后每个 rank 都推进到
+窗口 N+1 并唤醒后台线程；未配置时继续由 `stimer.report()` 推进。后台线程对
+窗口 N 的 Event 做一次非阻塞 `Event.query()`；若未完成，就推迟到再下一个窗口，
 不再定时轮询，也绝不调用 `synchronize()`。
 完成后的单条 JSON 指标通过非阻塞 Unix datagram 发给本机 Rust Agent。
 Agent 批量转发到独立 Rust Analyzer，Analyzer 按同构 cohort 比较并输出 JSON 告警。
@@ -189,8 +192,8 @@ DP_SIZE=4 MEGATRON_ROOT=/path/to/Megatron-LM bash scripts/run_a100_tp1_pp2.sh
 
 ## Micro-batch 和本地调用点轮转
 
-外置 patch 只包装 `schedules.forward_step()` 来发布执行元数据，不对它计时，
-因此 PP 收发仍不会进入计算时间。嵌套的计算/D2H hook 能读到：
+外置 patch 包装 `schedules.forward_step()` 来发布执行元数据，并采样
+`forward_device_span`；该包络可能包含 PP 收发，主要用于把 DP collective 之前的前向延迟定位到 rank。嵌套的计算/D2H hook 能读到：
 
 ```text
 iteration_id, microbatch_id, num_microbatches, vp_stage
