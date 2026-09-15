@@ -210,6 +210,27 @@ class TestHooks(unittest.TestCase):
         finally:
             sys.modules.pop(module.__name__, None)
 
+    def test_iteration_hook_measures_warmup_in_automatic_mode(self):
+        import megatron_straggler_patch.hooks as hooks
+
+        module = types.ModuleType("_straggler_train_step_auto_fixture")
+        module.train_step = lambda: "ok"
+        detector = MagicMock(enabled=True, my_rank=0)
+        sys.modules[module.__name__] = module
+        try:
+            with patch.object(hooks, "ITERATION_HOOK_PATH", f"{module.__name__}:train_step"), patch.object(
+                hooks, "get_detector", return_value=detector
+            ), patch.object(hooks, "_current_iteration", return_value=0), patch.object(
+                hooks.time, "perf_counter_ns", side_effect=[1_000_000_000, 1_100_000_000]
+            ):
+                self.assertTrue(install_iteration_timing_hook(IterationTimingConfig(None, 0.3, 5)))
+                self.assertEqual(module.train_step(), "ok")
+
+            detector.report_iteration.assert_called_once_with(0, 100.0)
+            detector.advance_iteration.assert_called_once_with(0)
+        finally:
+            sys.modules.pop(module.__name__, None)
+
 
 if __name__ == "__main__":
     unittest.main()

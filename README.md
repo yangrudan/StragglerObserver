@@ -35,9 +35,11 @@ PP/EP 通信。只有显式设置 `MCORE_STRAGGLER_COMPAT_CONTEXT_REGION` 才会
 ## 架构
 
 每个训练 rank、每个 region、每个采样窗口最多记录两个 accelerator Event。
-窗口 N 只记录 Event。配置 iteration timing 时，`train_step` 成功完成后每个 rank 都推进到
-窗口 N+1 并唤醒后台线程；未配置时继续由 `stimer.report()` 推进。后台线程对
-窗口 N 的 Event 做一次非阻塞 `Event.query()`；若未完成，就推迟到再下一个窗口，
+窗口 N 只记录 Event。iteration timing 可使用显式预期时间，或只配置阈值/warmup 来启用
+自动基线；启用后，`train_step` 成功完成时每个 rank 都推进到窗口 N+1 并唤醒后台线程。
+三个 iteration 变量全空或配置非法而停用时，仍由
+`stimer.report()` 推进。后台线程对窗口 N 的 Event 做一次非阻塞 `Event.query()`；若未
+完成，就推迟到再下一个窗口，
 不再定时轮询，也绝不调用 `synchronize()`。
 完成后的单条 JSON 指标通过非阻塞 Unix datagram 发给本机 Rust Agent。
 Agent 批量转发到独立 Rust Analyzer，Analyzer 按同构 cohort 比较并输出 JSON 告警。
@@ -139,10 +141,11 @@ export MCORE_STRAGGLER_SAMPLE_EVERY_WINDOWS=1
 export MCORE_STRAGGLER_QUEUE_CAPACITY=32
 export MCORE_STRAGGLER_EVENT_TIMEOUT_SECONDS=30
 
-# 可选：启用作业级迭代影响门控。26000 ms 超出 80% 即 actual >= 46800 ms。
-export MCORE_STRAGGLER_EXPECTED_ITERATION_MS=26000
+# 不设置 EXPECTED：丢弃第 1 轮，取第 2～5 轮的中位数作为预期时间。
 export MCORE_STRAGGLER_ITERATION_OVERRUN_RATIO=0.80
 export MCORE_STRAGGLER_ITERATION_WARMUP=5
+# 可选：显式覆盖自动基线。26000 ms 超出 80% 即 actual >= 46800 ms。
+# export MCORE_STRAGGLER_EXPECTED_ITERATION_MS=26000
 
 python -m megatron_straggler_patch.launcher \
   /path/to/Megatron-LM/pretrain_gpt.py \
@@ -413,8 +416,17 @@ PP/EP、iteration、microbatch、VP stage、call index 和 layout signature 找�
 接收循环中执行 JSON 序列化和 stdout 写入，只应用于短时诊断；采集完应取消变量或设为
 `0`。`timestamp_ns` 来自各 rank，跨节点统计不要假定其时钟完全同步。
 
-设置 `MCORE_STRAGGLER_EXPECTED_ITERATION_MS` 后，Analyzer 每轮额外输出一条
-job 级计时记录。变量单位是毫秒，例如 7 秒必须填写 `7000`，不能填写 `7`：
+设置 `MCORE_STRAGGLER_ITERATION_OVERRUN_RATIO` 或 `MCORE_STRAGGLER_ITERATION_WARMUP`、
+但未设置 `MCORE_STRAGGLER_EXPECTED_ITERATION_MS` 时，global rank 0 会测量前
+`MCORE_STRAGGLER_ITERATION_WARMUP` 个成功 iteration。第 1 个观测会被直接丢弃，以避免
+首次编译、缓存初始化和内存分配污染基线；取其余 warmup 观测的耗时中位数作为本进程
+后续运行的预期时间。校准轮不上报 job 级 timing；从下一个成功 iteration 开始使用该
+固定基线判断。默认 warmup 为 5，即使用第 2～5 轮；自动模式下必须至少为 2。
+
+也可以显式设置 `MCORE_STRAGGLER_EXPECTED_ITERATION_MS` 覆盖自动基线；此时保持原有
+语义，跳过 iteration ID 小于 warmup 的计时。变量单位是毫秒，例如 7 秒必须填写
+`7000`，不能填写 `7`。自动校准完成或显式设置后，Analyzer 每轮额外输出一条 job 级
+计时记录：
 
 ```json
 {"schema_version":1,"event":"straggler_iteration_timing","job_id":"123","iteration_id":1901,"actual_iteration_ms":48200.0,"expected_iteration_ms":26000.0,"overrun_ratio":0.8538,"overrun_threshold":0.8,"slow":true,"consecutive_slow_iterations":5,"required_slow_iterations":5}

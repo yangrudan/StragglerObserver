@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import contextlib
+import logging
+import math
 import queue
+import statistics
 import threading
 import time
 from collections import defaultdict, deque
@@ -15,6 +18,8 @@ from .execution import current_execution
 from .iteration import IterationTimingConfig
 from .protocol import ITERATION_WALL_TIME_REGION, MetricRecord, Topology
 from .sink import MetricSink
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -71,6 +76,9 @@ class AsyncEventSampler:
         self.sample_every_windows = max(1, sample_every_windows)
         self.event_timeout_s = max(0.1, event_timeout_s)
         self.iteration_timing = iteration_timing
+        self._expected_iteration_ms = iteration_timing.expected_ms if iteration_timing is not None else None
+        self._iteration_warmup_samples: list[float] = []
+        self._iteration_warmup_observations = 0
         self.enabled = True
         self.window_id = 0
         self.dropped_queue_full = 0
@@ -86,6 +94,21 @@ class AsyncEventSampler:
         self._stop = threading.Event()
         self._worker = threading.Thread(target=self._run, name="straggler-event-exporter", daemon=True)
         self._worker.start()
+
+    @property
+    def expected_iteration_ms(self) -> float | None:
+        """Return the configured or learned iteration duration baseline."""
+        with self._lock:
+            return self._expected_iteration_ms
+
+    def _iteration_timing_metadata(self) -> tuple[float | None, float | None, int | None]:
+        config = self.iteration_timing
+        if config is None:
+            return None, None, None
+        expected_ms = self.expected_iteration_ms
+        if expected_ms is None:
+            return None, config.overrun_ratio, config.warmup_iterations
+        return expected_ms, config.overrun_ratio, config.warmup_iterations
 
     def claim(self, region: str, *, require_execution_context: bool = False) -> SamplingTicket | None:
         """Claim the rotating target call for a region in the current window."""
@@ -237,6 +260,7 @@ class AsyncEventSampler:
                     continue
                 elapsed_ms = self.provider.elapsed_time(pending.start_event, pending.stop_event)
                 ticket = pending.ticket
+                expected_ms, overrun_ratio, warmup_iterations = self._iteration_timing_metadata()
                 record = MetricRecord.create(
                     self.topology,
                     ticket.window_id,
@@ -249,15 +273,9 @@ class AsyncEventSampler:
                     num_microbatches=ticket.num_microbatches,
                     vp_stage=ticket.vp_stage,
                     call_index=ticket.call_index,
-                    expected_iteration_ms=(
-                        self.iteration_timing.expected_ms if self.iteration_timing is not None else None
-                    ),
-                    iteration_overrun_ratio=(
-                        self.iteration_timing.overrun_ratio if self.iteration_timing is not None else None
-                    ),
-                    iteration_warmup=(
-                        self.iteration_timing.warmup_iterations if self.iteration_timing is not None else None
-                    ),
+                    expected_iteration_ms=expected_ms,
+                    iteration_overrun_ratio=overrun_ratio,
+                    iteration_warmup=warmup_iterations,
                 )
                 sent = self.sink.send(record.to_bytes())
                 with self._lock:
@@ -280,7 +298,35 @@ class AsyncEventSampler:
     def report_iteration(self, iteration_id: int, elapsed_ms: float) -> bool:
         """Send one rank-zero host wall-time record without touching device Events."""
         config = self.iteration_timing
-        if config is None or iteration_id < config.warmup_iterations:
+        if config is None:
+            return False
+        learned_expected_ms: float | None = None
+        with self._lock:
+            expected_ms = self._expected_iteration_ms
+            if expected_ms is None:
+                if not math.isfinite(elapsed_ms) or elapsed_ms <= 0.0:
+                    return False
+                self._iteration_warmup_observations += 1
+                if self._iteration_warmup_observations == 1:
+                    self._region_stats[ITERATION_WALL_TIME_REGION]["baseline_samples_skipped"] += 1
+                else:
+                    self._iteration_warmup_samples.append(elapsed_ms)
+                    self._region_stats[ITERATION_WALL_TIME_REGION]["baseline_samples"] += 1
+                    if self._iteration_warmup_observations >= config.warmup_iterations:
+                        learned_expected_ms = float(statistics.median(self._iteration_warmup_samples))
+                        self._expected_iteration_ms = learned_expected_ms
+                        self._iteration_warmup_samples.clear()
+                        self._region_stats[ITERATION_WALL_TIME_REGION]["baseline_learned"] += 1
+            elif iteration_id < config.warmup_iterations and not config.automatic:
+                return False
+        if learned_expected_ms is not None:
+            logger.info(
+                "Learned expected iteration time %.3f ms from %d samples after discarding the first warmup iteration",
+                learned_expected_ms,
+                config.warmup_iterations - 1,
+            )
+        if expected_ms is None:
+            # The iteration that completes calibration is still a warmup sample.
             return False
         record = MetricRecord.create(
             self.topology,
@@ -290,7 +336,7 @@ class AsyncEventSampler:
             0,
             "host_wall_clock",
             iteration_id=iteration_id,
-            expected_iteration_ms=config.expected_ms,
+            expected_iteration_ms=expected_ms,
             iteration_overrun_ratio=config.overrun_ratio,
             iteration_warmup=config.warmup_iterations,
         )

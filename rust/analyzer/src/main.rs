@@ -805,6 +805,15 @@ fn is_primary_compute_region(region: &str) -> bool {
     )
 }
 
+fn iteration_gate_configured(
+    expected_iteration_ms: Option<f64>,
+    iteration_overrun_ratio: Option<f64>,
+    iteration_warmup: Option<u64>,
+) -> bool {
+    iteration_overrun_ratio.is_some()
+        && (expected_iteration_ms.is_some() || iteration_warmup.is_some())
+}
+
 fn is_device_compute_region(region: &str) -> bool {
     is_primary_compute_region(region) || region == "optimizer_update_compute"
 }
@@ -1812,7 +1821,12 @@ fn analyze_window(
         }
         let high_confidence =
             signal_bad && decision.bad_windows >= args.required_bad_windows.max(1);
-        if record.expected_iteration_ms.is_some() && record.iteration_overrun_ratio.is_some() {
+        let iteration_gated = iteration_gate_configured(
+            record.expected_iteration_ms,
+            record.iteration_overrun_ratio,
+            record.iteration_warmup,
+        );
+        if iteration_gated {
             iteration_gate.observe_candidate(
                 IterationKey {
                     job_id: record.job_id.clone(),
@@ -1902,7 +1916,7 @@ fn analyze_window(
             if let Ok(line) = serde_json::to_string(&alert) {
                 println!("{line}");
             }
-            if alert.expected_iteration_ms.is_some() && alert.iteration_overrun_ratio.is_some() {
+            if iteration_gated {
                 iteration_gate.stats.candidate_alerts_gated += 1;
             } else if !is_device_compute_region(&alert.region) {
                 let Some(dingtalk) = dingtalk else { continue };
@@ -2212,6 +2226,13 @@ mod tests {
         assert_eq!(args.transfer_ratio_threshold, 2.0);
         assert_eq!(args.required_slow_iterations, 5);
         assert!(args.validate().is_ok());
+    }
+
+    #[test]
+    fn automatic_warmup_metadata_enables_iteration_gate_without_expected_time() {
+        assert!(iteration_gate_configured(None, Some(0.3), Some(5)));
+        assert!(iteration_gate_configured(Some(7_000.0), Some(0.3), Some(5)));
+        assert!(!iteration_gate_configured(None, None, None));
     }
 
     #[test]

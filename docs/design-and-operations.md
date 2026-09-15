@@ -229,7 +229,7 @@ claim 成功后：
 
 ### 7.3 advance_window
 
-配置 iteration timing 时，每个 rank 在一次成功的 `train_step` 及平台已有的 post-step synchronize 完成后推进窗口。未配置 iteration timing 的兼容模式仍在 Megatron 调用 `stimer.report()` 时推进窗口。迭代 hook 和 `stimer.report()` 不会重复推进：
+iteration timing 可使用显式预期时间，或只配置阈值/warmup 来启用自动基线。启用时，每个 rank 在一次成功的 `train_step` 及平台已有的 post-step synchronize 完成后推进窗口。三个 iteration 变量全空或配置非法导致其停用时，由 Megatron 调用 `stimer.report()` 推进窗口。迭代 hook 和 `stimer.report()` 不会重复推进：
 
 1. `window_id += 1`；
 2. 清空本窗口 captured region；
@@ -342,9 +342,11 @@ sub-optimizer 时，`optimizer_d2h/optimizer_h2d` 才会产生记录；capabilit
 | `work_units` | integer | numel、bytes 或 0；用于分析阶段归一化，不参与 CohortKey |
 | `provider` | string | `musa`、`cuda` 或测试 provider |
 | execution fields | integer | iteration、micro-batch、VP 和 call site |
-| `expected_iteration_ms` | optional float | 训练任务配置的理论 `train_step` 时间 |
-| `iteration_overrun_ratio` | optional float | 相对理论值允许超出的比例；0.80 表示允许超出 80% |
-| `iteration_warmup` | optional integer | 不上报 iteration timing 的预热轮数 |
+| `expected_iteration_ms` | optional float | 显式配置或 rank 0 自动学习的 `train_step` 预期时间；自动 warmup 期间省略 |
+| `iteration_overrun_ratio` | optional float | 相对预期值允许超出的比例；存在时表示该作业启用了 iteration gate |
+| `iteration_warmup` | optional integer | 自动模式的总校准轮数（首轮丢弃），或显式基线模式下不上报 timing 的预热轮数 |
+
+自动模式下非 rank-0 样本不携带 rank-0 的预期值，但会携带 overrun ratio 和 warmup 作为门控标记；Analyzer 使用 rank-0 的 `iteration_wall_time` 记录完成实际判断和候选关联，不要求为此增加 collective。
 
 Rust 协议层拒绝非法 schema、空 job/host/region、超长 region/layout、非有限或负 elapsed time。
 
@@ -623,11 +625,18 @@ job_id + hostname + global_rank + region
 
 ### 11.6 作业级迭代影响门控
 
-设置 `MCORE_STRAGGLER_EXPECTED_ITERATION_MS` 后，通用适配包装
-`megatron.training.training.train_step()`。X1W Kimi 的 `train()` 使用模块局部
-`musa_patch.training.train_step()`，平台适配器也会包装这个实际调用入口。只有 global
-rank 0 使用 `time.perf_counter_ns()` 记录主机墙钟耗时；不插入 accelerator Event、
-collective、barrier 或新的 `synchronize()`。
+设置任一 iteration timing 变量后，通用适配包装
+`megatron.training.training.train_step()`。只设置 overrun ratio 或 warmup、未设置
+`MCORE_STRAGGLER_EXPECTED_ITERATION_MS` 时，global rank 0 收集前
+`MCORE_STRAGGLER_ITERATION_WARMUP` 个成功 iteration 的主机墙钟耗时。第 1 个观测直接
+丢弃，以排除首次编译、缓存初始化和内存分配；其余观测取中位数，作为该训练进程后续
+固定使用的预期时间。校准 iteration 不发送 timing，从下一次成功 iteration 开始判断。
+中位数还能降低后续单次抖动对基线的影响；默认收集 5 轮并使用第 2～5 轮，自动模式下
+warmup 必须至少为 2。显式设置预期时间会覆盖自动基线，并维持原来的 warmup 跳过语义。
+
+X1W Kimi 的 `train()` 使用模块局部 `musa_patch.training.train_step()`，平台适配器也会
+包装这个实际调用入口。只有 global rank 0 使用 `time.perf_counter_ns()` 记录主机墙钟
+耗时；不插入 accelerator Event、collective、barrier 或新的 `synchronize()`。
 
 当前 X1W 循环在 `train_step()` 前后已经调用 `torch.musa.synchronize()`。适配器在
 module-local `train_step` 入口开始，在现有 post-step synchronize 返回后结束并立即通过
@@ -642,8 +651,8 @@ slow          = overrun_ratio >= configured_overrun_ratio
 ```
 
 例如理论值 26000 ms、允许超出 0.80 时，实际值必须达到 46800 ms 才进入慢迭代
-状态。理论值配置在训练任务而不是 Analyzer 上，因此同一个 Analyzer 能同时接收
-不同模型和 JOB_ID。
+状态。理论值由训练进程显式配置或自动学习，而不是配置在 Analyzer 上，因此同一个
+Analyzer 能同时接收不同模型和 JOB_ID。
 
 Analyzer 还按 JOB 维护 iteration 慢速 streak；默认
 `required_slow_iterations=5`，只有 iteration ID 严格连续且每轮都满足 slow 判定时才累加。
@@ -682,8 +691,10 @@ slowdown JSON 同时输出 `signal_confidence_candidates`、
 `elapsed_ms - comparison_baseline * work_units`，原始耗时模式为
 `elapsed_ms - comparison_baseline`。
 
-未设置理论迭代时间时不安装计时 hook，NodeAlert 保持原来的直接通知行为。iteration
-状态同样具有 TTL 和硬容量上限；stats 的 `iteration_gate` 给出正常/慢迭代、候选抑制和
+未设置理论迭代时间、但设置了 overrun ratio 或 warmup 时，会安装计时 hook 并自动学习
+基线；三个 iteration 变量全空或配置非法时，hook 停用，NodeAlert 保持原来的直接通知
+行为。iteration 状态同样具有 TTL
+和硬容量上限；stats 的 `iteration_gate` 给出正常/慢迭代、候选抑制和
 有/无高置信度定位的通知计数。`train_step()` 计时覆盖 forward、backward 和 optimizer，
 不包含其外部的 evaluation、checkpoint 保存或日志处理。
 
@@ -796,9 +807,9 @@ python -m megatron_straggler_patch.launcher \
 | `MCORE_STRAGGLER_QUEUE_CAPACITY` | `32` | 32–128 | rank pending Event 上限 |
 | `MCORE_STRAGGLER_SAMPLE_EVERY_WINDOWS` | `1` | 先 1 后调高 | 采样窗口步长 |
 | `MCORE_STRAGGLER_EVENT_TIMEOUT_SECONDS` | `30` | 大于最长正常 step | Event 等待超时 |
-| `MCORE_STRAGGLER_EXPECTED_ITERATION_MS` | 空 | 按稳定训练基线设置 | 理论 `train_step()` 时间，单位 ms；7 秒填写 `7000`；设置后启用迭代门控 |
-| `MCORE_STRAGGLER_ITERATION_OVERRUN_RATIO` | `0.80` | 按业务容忍度设置 | 允许相对理论值超出的比例 |
-| `MCORE_STRAGGLER_ITERATION_WARMUP` | `5` | 覆盖启动抖动 | 跳过的初始 iteration 数 |
+| `MCORE_STRAGGLER_EXPECTED_ITERATION_MS` | 空 | 自动模式留空 | 固定 `train_step()` 毫秒值；留空且另两项至少设置一项时自动学习，7 秒填写 `7000` |
+| `MCORE_STRAGGLER_ITERATION_OVERRUN_RATIO` | 启用后 `0.80` | 按业务容忍度设置 | 允许相对理论值超出的比例；可单独设置以启用自动模式 |
+| `MCORE_STRAGGLER_ITERATION_WARMUP` | 启用后 `5` | 5 或更高 | 自动模式总校准轮数，首轮丢弃、其余取中位数；最小为 2；显式模式下为跳过轮数 |
 | `MCORE_STRAGGLER_COMPAT_CONTEXT_REGION` | 空 | 通常不要设置 | 恢复包含通信的旧 context 计时 |
 | `MCORE_STRAGGLER_EXTRA_HOOKS` | 空 | 谨慎使用 | JSON 额外 hook 配置 |
 
@@ -997,7 +1008,7 @@ export STRAGGLER_DINGTALK_COOLDOWN_SECONDS=300
 | `local_expert_compute` 单位工作量回退增长 | 某些 rank 上报 `work_units=0` | 检查 token 工作量提取与 hook 输入 |
 | Agent 拒绝 socket 路径 | 路径已被普通文件/符号链接占用 | 检查配置，不要手工强删未知文件 |
 | 不产生连续告警 | `required_bad_windows` 太高或历史容量太小 | 检查两个参数及正常窗口是否中断 streak |
-| 没有 iteration timing | 未配置理论值、实际 train_step 入口未包装、rank0 UDS 丢包 | 检查三个 iteration 环境变量、capability 中 Megatron/X1W train_step 状态和 rank0 stats |
+| 没有 iteration timing | 尚未完成自动 warmup、实际 train_step 入口未包装、rank0 UDS 丢包 | 检查 warmup 设置、capability 中 Megatron/X1W train_step 状态和 rank0 stats |
 | slowdown 无 rank 候选 | 瓶颈可能在通信、数据、optimizer，或计算 cohort 尚未完成 | 检查 Top-K 等待时间、覆盖率及外部遥测 |
 | CUDA Graph 下无 compute 指标 | replay 不再执行 Python wrapper | 改用 graph 内 Event 或 graph 外稳定边界 |
 | Event timeout 增长 | step 太长、设备异常或 report 推进不足 | 调大超时并检查设备与训练进度 |

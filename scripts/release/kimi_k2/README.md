@@ -99,10 +99,13 @@ the same key can be enqueued immediately. Successful delivery keeps the normal c
 To make rank-level detection auxiliary evidence for a job-level slowdown, set the
 following variables in the training container before sourcing the installer:
 
-- `MCORE_STRAGGLER_EXPECTED_ITERATION_MS` (milliseconds; use `7000` for 7 seconds;
-  unset disables the gate)
+- `MCORE_STRAGGLER_EXPECTED_ITERATION_MS` (optional fixed milliseconds; use `7000`
+  for 7 seconds; when unset while either setting below is provided, the warmup
+  baseline is learned automatically)
 - `MCORE_STRAGGLER_ITERATION_OVERRUN_RATIO` (default `0.80`)
-- `MCORE_STRAGGLER_ITERATION_WARMUP` (default `5`)
+- `MCORE_STRAGGLER_ITERATION_WARMUP` (default `5`; automatic mode discards the first
+  successful iteration and takes the median of the rest; minimum `2`; in fixed mode
+  this remains the number of skipped initial iteration IDs)
 
 With an expected time of 26000 ms and an overrun ratio of 0.80, only a successful
 `train_step()` taking at least 46800 ms opens the DingTalk gate. Rank candidates are
