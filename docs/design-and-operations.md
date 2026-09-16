@@ -698,6 +698,21 @@ slowdown JSON 同时输出 `signal_confidence_candidates`、
 有/无高置信度定位的通知计数。`train_step()` 计时覆盖 forward、backward 和 optimizer，
 不包含其外部的 evaluation、checkpoint 保存或日志处理。
 
+当 Analyzer 配置 `--suppressed-anomaly-log` 时，统计信号已经形成 episode、但
+iteration 未达到慢阈值的 hook 候选会写入独立 JSONL。事件名为
+`straggler_hook_anomaly_suppressed`，抑制原因为
+`iteration_below_threshold`。只有 episode 首次确认的候选会写入；同一 iteration
+按 `hostname + global_rank + region` 去重并保留更强候选，数量受
+`--suppressed-anomaly-max-candidates-per-iteration` 限制。timing 与候选的 UDP
+到达顺序不影响结果；慢 iteration 会清除待写候选，避免与正式 slowdown 重复落盘。
+
+该文件使用追加 JSONL，并在写入下一行会超过
+`--suppressed-anomaly-max-bytes` 时轮转为 `.1`、`.2` 等备份，最多保留
+`--suppressed-anomaly-retained-files` 个。stats 中
+`hook_anomalies_recorded`、`hook_anomalies_write_failed`、
+`hook_anomalies_dropped_capacity` 和 `hook_anomaly_log_rotations`
+分别反映写入、失败、容量丢弃和轮转次数。日志写失败会记录到 stderr，但不会中止检测。
+
 ## 12. 11904 卡拓扑计算
 
 对 `tp1-pp31-ep8-cp1`：
@@ -860,6 +875,10 @@ python -m megatron_straggler_patch.launcher \
 | `--iteration-correlation-wait-ms` | 5000 | 慢 iteration 等待候选乱序到达的时间 |
 | `--required-slow-iterations` | 5 | 同一 JOB 严格连续慢 iteration 的告警门槛 |
 | `--iteration-top-k` | 3 | slowdown 告警最多携带的候选数 |
+| `--suppressed-anomaly-log` | 未启用 | 被正常 iteration 门控抑制的 hook episode 独立 JSONL 路径 |
+| `--suppressed-anomaly-max-bytes` | 67108864 | 活跃 JSONL 的轮转上限（字节） |
+| `--suppressed-anomaly-retained-files` | 5 | 最多保留的轮转备份数 |
+| `--suppressed-anomaly-max-candidates-per-iteration` | 64 | 每个正常 iteration 最多写入的去重候选数 |
 
 应保证 `required_bad_windows <= history_windows`、
 `temporal_min_samples <= temporal_baseline_windows`，否则 Analyzer 启动失败。

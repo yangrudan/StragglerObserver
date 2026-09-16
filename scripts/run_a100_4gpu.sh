@@ -38,6 +38,7 @@ export PYTHONPATH="$OBSERVER_ROOT/python/src:$MEGATRON_ROOT${PYTHONPATH:+:$PYTHO
 ANALYZER_ADDR=${ANALYZER_ADDR:-127.0.0.1:39091}
 ANALYZER_BIND=${ANALYZER_BIND:-$ANALYZER_ADDR}
 LOG_DIR=${LOG_DIR:-"$OBSERVER_ROOT/logs/$RUN_ID"}
+SUPPRESSED_ANOMALY_LOG=${STRAGGLER_SUPPRESSED_ANOMALY_LOG:-"$LOG_DIR/suppressed-hook-anomalies.jsonl"}
 mkdir -p "$LOG_DIR"
 
 if [[ ${SKIP_BUILD:-0} != 1 ]]; then
@@ -76,6 +77,10 @@ echo "[straggler] starting analyzer at $ANALYZER_BIND"
     --robust-z-threshold "${ROBUST_Z_THRESHOLD:-5.0}" \
     --history-windows "${HISTORY_WINDOWS:-5}" \
     --required-bad-windows "${REQUIRED_BAD_WINDOWS:-3}" \
+    --suppressed-anomaly-log "$SUPPRESSED_ANOMALY_LOG" \
+    --suppressed-anomaly-max-bytes "${STRAGGLER_SUPPRESSED_ANOMALY_MAX_BYTES:-67108864}" \
+    --suppressed-anomaly-retained-files "${STRAGGLER_SUPPRESSED_ANOMALY_RETAINED_FILES:-5}" \
+    --suppressed-anomaly-max-candidates-per-iteration "${STRAGGLER_SUPPRESSED_ANOMALY_MAX_CANDIDATES_PER_ITERATION:-64}" \
     >"$LOG_DIR/analyzer.log" 2>&1 &
 ANALYZER_PID=$!
 
@@ -110,6 +115,7 @@ LAUNCHER_MODULE=${MCORE_STRAGGLER_LAUNCHER_MODULE:-megatron_straggler_patch.laun
 
 echo "[straggler] launching 4-GPU Megatron job $RUN_ID"
 echo "[straggler] alerts will be written to $LOG_DIR/analyzer.log"
+echo "[straggler] suppressed hook anomalies will be written to $SUPPRESSED_ANOMALY_LOG"
 cd "$MEGATRON_ROOT"
 "$PYTHON_BIN" -m torch.distributed.run \
     --nproc_per_node "$GPUS_PER_NODE" \

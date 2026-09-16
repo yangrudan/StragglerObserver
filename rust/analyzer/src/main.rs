@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -10,8 +11,10 @@ use tokio::net::UdpSocket;
 use tokio::time;
 
 mod dingtalk;
+mod rotating_jsonl;
 
 use dingtalk::{DingTalkCountersSnapshot, DingTalkNotifier};
+use rotating_jsonl::RotatingJsonl;
 
 const DEFAULT_TRANSFER_MIN_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -112,6 +115,22 @@ struct Args {
     required_slow_iterations: usize,
     #[arg(long, default_value_t = 3)]
     iteration_top_k: usize,
+
+    /// JSONL file for confirmed hook anomalies suppressed by a normal iteration.
+    #[arg(long)]
+    suppressed_anomaly_log: Option<PathBuf>,
+
+    /// Rotate the suppressed hook anomaly JSONL file before it exceeds this size.
+    #[arg(long, default_value_t = 64 * 1024 * 1024)]
+    suppressed_anomaly_max_bytes: u64,
+
+    /// Number of rotated suppressed hook anomaly files retained beside the active file.
+    #[arg(long, default_value_t = 5)]
+    suppressed_anomaly_retained_files: usize,
+
+    /// Maximum confirmed hook anomalies retained for one normal iteration.
+    #[arg(long, default_value_t = 64)]
+    suppressed_anomaly_max_candidates_per_iteration: usize,
 }
 
 impl Args {
@@ -131,6 +150,10 @@ impl Args {
             ("max-iteration-states", self.max_iteration_states),
             ("required-slow-iterations", self.required_slow_iterations),
             ("iteration-top-k", self.iteration_top_k),
+            (
+                "suppressed-anomaly-max-candidates-per-iteration",
+                self.suppressed_anomaly_max_candidates_per_iteration,
+            ),
         ] {
             if value == 0 {
                 bail!("--{name} must be greater than zero");
@@ -189,6 +212,9 @@ impl Args {
         }
         if self.iteration_correlation_wait_ms > self.iteration_state_ttl_ms {
             bail!("--iteration-correlation-wait-ms must not exceed --iteration-state-ttl-ms");
+        }
+        if self.suppressed_anomaly_max_bytes == 0 {
+            bail!("--suppressed-anomaly-max-bytes must be greater than zero");
         }
         Ok(())
     }
@@ -312,6 +338,8 @@ pub(crate) struct IterationCandidate {
     temporal_samples: usize,
     bad_windows: usize,
     high_confidence: bool,
+    #[serde(skip)]
+    episode_start: bool,
     projected_iteration_excess_ms: f64,
     explanation_ratio: f64,
     causal_confidence: bool,
@@ -350,6 +378,10 @@ struct IterationGateStats {
     slow_streaks_confirmed: u64,
     candidate_observations: u64,
     candidates_suppressed_normal_iteration: u64,
+    hook_anomalies_recorded: u64,
+    hook_anomalies_write_failed: u64,
+    hook_anomalies_dropped_capacity: u64,
+    hook_anomaly_log_rotations: u64,
     candidate_alerts_gated: u64,
     candidate_alerts_legacy_notified: u64,
     candidate_observations_late: u64,
@@ -384,10 +416,29 @@ struct SlowIterationStreak {
     last_seen: Instant,
 }
 
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct SuppressedCandidateKey {
+    hostname: String,
+    global_rank: i64,
+    region: String,
+}
+
+impl From<&IterationCandidate> for SuppressedCandidateKey {
+    fn from(candidate: &IterationCandidate) -> Self {
+        Self {
+            hostname: candidate.hostname.clone(),
+            global_rank: candidate.global_rank,
+            region: candidate.region.clone(),
+        }
+    }
+}
+
 struct IterationState {
     last_seen: Instant,
     timing: Option<IterationTiming>,
     candidates: Vec<IterationCandidate>,
+    suppressed_candidates: Vec<IterationCandidate>,
+    suppressed_written: HashSet<SuppressedCandidateKey>,
     notified: bool,
 }
 
@@ -429,9 +480,94 @@ fn raw_metric_debug_line(
     })
 }
 
+#[derive(Serialize)]
+struct SuppressedHookAnomalyReport<'a> {
+    schema_version: u16,
+    event: &'static str,
+    reason: &'static str,
+    job_id: &'a str,
+    iteration_id: i64,
+    actual_iteration_ms: f64,
+    expected_iteration_ms: f64,
+    overrun_ratio: f64,
+    overrun_threshold: f64,
+    alert_type: String,
+    hostname: &'a str,
+    global_rank: i64,
+    local_rank: i32,
+    pp_rank: i32,
+    ep_rank: i32,
+    region: &'a str,
+    window_id: u64,
+    elapsed_ms: f64,
+    work_units: u64,
+    analysis_mode: &'a str,
+    detection_method: &'a str,
+    comparison_baseline: f64,
+    ratio: f64,
+    robust_z: f64,
+    estimated_excess_ms: f64,
+    dynamic_excess_threshold_ms: f64,
+    temporal_self_z: Option<f64>,
+    temporal_peer_z: Option<f64>,
+    temporal_samples: usize,
+    bad_windows: usize,
+    high_confidence: bool,
+    microbatch_id: i32,
+    num_microbatches: i32,
+    vp_stage: i32,
+    call_index: i32,
+}
+
+impl<'a> SuppressedHookAnomalyReport<'a> {
+    fn new(
+        key: &'a IterationKey,
+        timing: &'a IterationTiming,
+        candidate: &'a IterationCandidate,
+    ) -> Self {
+        Self {
+            schema_version: 1,
+            event: "straggler_hook_anomaly_suppressed",
+            reason: "iteration_below_threshold",
+            job_id: &key.job_id,
+            iteration_id: key.iteration_id,
+            actual_iteration_ms: timing.actual_ms,
+            expected_iteration_ms: timing.expected_ms,
+            overrun_ratio: timing.overrun_ratio,
+            overrun_threshold: timing.threshold,
+            alert_type: alert_type(&candidate.region),
+            hostname: &candidate.hostname,
+            global_rank: candidate.global_rank,
+            local_rank: candidate.local_rank,
+            pp_rank: candidate.pp_rank,
+            ep_rank: candidate.ep_rank,
+            region: &candidate.region,
+            window_id: candidate.window_id,
+            elapsed_ms: candidate.elapsed_ms,
+            work_units: candidate.work_units,
+            analysis_mode: &candidate.analysis_mode,
+            detection_method: &candidate.detection_method,
+            comparison_baseline: candidate.comparison_baseline,
+            ratio: candidate.ratio,
+            robust_z: candidate.robust_z,
+            estimated_excess_ms: candidate.estimated_excess_ms,
+            dynamic_excess_threshold_ms: candidate.dynamic_excess_threshold_ms,
+            temporal_self_z: candidate.temporal_self_z,
+            temporal_peer_z: candidate.temporal_peer_z,
+            temporal_samples: candidate.temporal_samples,
+            bad_windows: candidate.bad_windows,
+            high_confidence: candidate.high_confidence,
+            microbatch_id: candidate.microbatch_id,
+            num_microbatches: candidate.num_microbatches,
+            vp_stage: candidate.vp_stage,
+            call_index: candidate.call_index,
+        }
+    }
+}
 #[derive(Default)]
 struct IterationGate {
     states: HashMap<IterationKey, IterationState>,
+    suppressed_log: RotatingJsonl,
     slow_streaks: HashMap<String, SlowIterationStreak>,
     stats: IterationGateStats,
 }
@@ -526,6 +662,8 @@ impl IterationGate {
                     last_seen: now,
                     timing: None,
                     candidates: Vec::new(),
+                    suppressed_candidates: Vec::new(),
+                    suppressed_written: HashSet::new(),
                     notified: false,
                 },
             );
@@ -598,6 +736,7 @@ impl IterationGate {
                 received_at: now,
             });
             if slow {
+                state.suppressed_candidates.clear();
                 0
             } else {
                 let count = state.candidates.len() as u64;
@@ -606,6 +745,52 @@ impl IterationGate {
             }
         };
         self.stats.candidates_suppressed_normal_iteration += suppressed;
+    }
+
+    fn upsert_suppressed_candidate(
+        candidates: &mut Vec<IterationCandidate>,
+        candidate: IterationCandidate,
+        limit: usize,
+    ) -> bool {
+        if let Some(existing) = candidates.iter_mut().find(|existing| {
+            existing.hostname == candidate.hostname
+                && existing.global_rank == candidate.global_rank
+                && existing.region == candidate.region
+        }) {
+            if candidate.estimated_excess_ms > existing.estimated_excess_ms
+                || (candidate.estimated_excess_ms == existing.estimated_excess_ms
+                    && candidate.ratio > existing.ratio)
+            {
+                *existing = candidate;
+            }
+            return false;
+        }
+        if candidates.len() >= limit {
+            let replace_weakest = candidates.last().is_some_and(|weakest| {
+                candidate.estimated_excess_ms > weakest.estimated_excess_ms
+                    || (candidate.estimated_excess_ms == weakest.estimated_excess_ms
+                        && candidate.ratio > weakest.ratio)
+            });
+            if replace_weakest {
+                candidates.pop();
+                candidates.push(candidate);
+                candidates.sort_by(|left, right| {
+                    right
+                        .estimated_excess_ms
+                        .total_cmp(&left.estimated_excess_ms)
+                        .then_with(|| right.ratio.total_cmp(&left.ratio))
+                });
+            }
+            return true;
+        }
+        candidates.push(candidate);
+        candidates.sort_by(|left, right| {
+            right
+                .estimated_excess_ms
+                .total_cmp(&left.estimated_excess_ms)
+                .then_with(|| right.ratio.total_cmp(&left.ratio))
+        });
+        false
     }
 
     fn observe_candidate(
@@ -621,15 +806,38 @@ impl IterationGate {
             return;
         }
         self.stats.candidate_observations += 1;
+        let retain_suppressed = self.suppressed_log.enabled() && candidate.episode_start;
         let state = self.state_mut(key, now, resources, args);
         if state.notified {
             self.stats.candidate_observations_late += 1;
             return;
         }
-        if state.timing.as_ref().is_some_and(|timing| !timing.slow) {
+
+        let suppressed_key = retain_suppressed.then(|| SuppressedCandidateKey::from(&candidate));
+        let timing_slow = state.timing.as_ref().is_some_and(|timing| timing.slow);
+        let timing_normal = state.timing.as_ref().is_some_and(|timing| !timing.slow);
+        let already_written = suppressed_key
+            .as_ref()
+            .is_some_and(|key| state.suppressed_written.contains(key));
+        let remaining_suppressed_capacity = args
+            .suppressed_anomaly_max_candidates_per_iteration
+            .saturating_sub(state.suppressed_written.len());
+        let dropped_capacity = retain_suppressed
+            && !timing_slow
+            && !already_written
+            && Self::upsert_suppressed_candidate(
+                &mut state.suppressed_candidates,
+                candidate.clone(),
+                remaining_suppressed_capacity,
+            );
+        if timing_normal {
             self.stats.candidates_suppressed_normal_iteration += 1;
+            if dropped_capacity {
+                self.stats.hook_anomalies_dropped_capacity += 1;
+            }
             return;
         }
+
         if let Some(existing) = state.candidates.iter_mut().find(|existing| {
             existing.hostname == candidate.hostname
                 && existing.global_rank == candidate.global_rank
@@ -651,10 +859,58 @@ impl IterationGate {
                 .then_with(|| right.ratio.total_cmp(&left.ratio))
         });
         state.candidates.truncate(args.iteration_top_k);
+        if dropped_capacity {
+            self.stats.hook_anomalies_dropped_capacity += 1;
+        }
     }
 
     fn flush_due(&mut self, now: Instant, dingtalk: &DingTalkNotifier, args: &Args) {
         let wait = Duration::from_millis(args.iteration_correlation_wait_ms);
+        let suppressed_ready: Vec<_> = self
+            .states
+            .iter()
+            .filter(|(_, state)| {
+                state.timing.as_ref().is_some_and(|timing| {
+                    !timing.slow
+                        && !state.suppressed_candidates.is_empty()
+                        && now.saturating_duration_since(timing.received_at) >= wait
+                })
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in suppressed_ready {
+            let Some((timing, candidates)) = self.states.get_mut(&key).and_then(|state| {
+                state.timing.as_ref().map(|timing| {
+                    (
+                        timing.clone(),
+                        std::mem::take(&mut state.suppressed_candidates),
+                    )
+                })
+            }) else {
+                continue;
+            };
+            for candidate in candidates {
+                let report = SuppressedHookAnomalyReport::new(&key, &timing, &candidate);
+                match self.suppressed_log.write(&report) {
+                    Ok(rotated) => {
+                        self.stats.hook_anomalies_recorded += 1;
+                        self.stats.hook_anomaly_log_rotations += u64::from(rotated);
+                        if let Some(state) = self.states.get_mut(&key) {
+                            state.suppressed_written.insert((&candidate).into());
+                        }
+                    }
+                    Err(error) => {
+                        self.stats.hook_anomalies_write_failed += 1;
+                        let path = self
+                            .suppressed_log
+                            .path()
+                            .map(|path| path.display().to_string())
+                            .unwrap_or_else(|| "disabled".to_string());
+                        eprintln!("straggler-analyzer suppressed_anomaly_write_failed path={path} reason={error}");
+                    }
+                }
+            }
+        }
         let ready: Vec<_> = self
             .states
             .iter()
@@ -1854,6 +2110,7 @@ fn analyze_window(
                     temporal_samples: temporal.samples,
                     bad_windows: decision.bad_windows,
                     high_confidence,
+                    episode_start: decision.emit_episode,
                     projected_iteration_excess_ms: 0.0,
                     explanation_ratio: 0.0,
                     causal_confidence: false,
@@ -1934,6 +2191,18 @@ async fn main() -> Result<()> {
     let args = Args::parse();
     args.validate()?;
     let dingtalk = DingTalkNotifier::from_env()?;
+    let suppressed_log = match args.suppressed_anomaly_log.clone() {
+        Some(path) => RotatingJsonl::open(
+            path,
+            args.suppressed_anomaly_max_bytes,
+            args.suppressed_anomaly_retained_files,
+        )?,
+        None => RotatingJsonl::default(),
+    };
+    let suppressed_log_path = suppressed_log
+        .path()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| "disabled".to_string());
     let socket = UdpSocket::bind(args.bind)
         .await
         .with_context(|| format!("bind analyzer UDP {}", args.bind))?;
@@ -1944,7 +2213,10 @@ async fn main() -> Result<()> {
     let mut jobs: HashMap<String, Instant> = HashMap::new();
     let mut observability: BTreeMap<String, RegionStats> = BTreeMap::new();
     let mut resources = ResourceCounters::default();
-    let mut iteration_gate = IterationGate::default();
+    let mut iteration_gate = IterationGate {
+        suppressed_log,
+        ..IterationGate::default()
+    };
     let mut device_gate = DeviceDegradationGate::default();
     let mut ticker = time::interval(Duration::from_millis(200));
     ticker.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
@@ -1955,7 +2227,7 @@ async fn main() -> Result<()> {
     let timeout = Duration::from_millis(args.window_timeout_ms);
 
     eprintln!(
-        "straggler-analyzer bind={} pending_limit={} finalized_limit={} history_limit={} job_limit={} iteration_state_limit={} window_timeout_ms={} finalized_ttl_ms={} history_ttl_ms={} job_idle_ttl_ms={} iteration_state_ttl_ms={} iteration_correlation_wait_ms={} required_slow_iterations={} iteration_top_k={} ratio_threshold={} device_corroborating_ratio_threshold={} transfer_ratio_threshold={} robust_z_threshold={} history_windows={} required_bad_windows={} transfer_min_bytes={} transfer_min_excess_ms={} temporal_baseline_windows={} temporal_min_samples={} temporal_z_threshold={} episode_recovery_windows={} min_explanation_ratio={} debug_records={} dingtalk_enabled={}",
+        "straggler-analyzer bind={} pending_limit={} finalized_limit={} history_limit={} job_limit={} iteration_state_limit={} window_timeout_ms={} finalized_ttl_ms={} history_ttl_ms={} job_idle_ttl_ms={} iteration_state_ttl_ms={} iteration_correlation_wait_ms={} required_slow_iterations={} iteration_top_k={} ratio_threshold={} device_corroborating_ratio_threshold={} transfer_ratio_threshold={} robust_z_threshold={} history_windows={} required_bad_windows={} transfer_min_bytes={} transfer_min_excess_ms={} temporal_baseline_windows={} temporal_min_samples={} temporal_z_threshold={} episode_recovery_windows={} min_explanation_ratio={} debug_records={} dingtalk_enabled={} suppressed_anomaly_log={} suppressed_anomaly_max_bytes={} suppressed_anomaly_retained_files={} suppressed_anomaly_max_candidates_per_iteration={}",
         args.bind, args.max_pending_cohorts, args.max_finalized_tombstones,
         args.max_rank_histories, args.max_active_jobs, args.max_iteration_states, args.window_timeout_ms,
         args.finalized_ttl().as_millis(), args.rank_history_ttl_ms, args.job_idle_ttl_ms,
@@ -1966,7 +2238,9 @@ async fn main() -> Result<()> {
         args.history_windows, args.required_bad_windows, args.transfer_min_bytes,
         args.transfer_min_excess_ms, args.temporal_baseline_windows, args.temporal_min_samples,
         args.temporal_z_threshold, args.episode_recovery_windows, args.min_explanation_ratio,
-        args.debug_records, dingtalk.enabled(),
+        args.debug_records, dingtalk.enabled(), suppressed_log_path,
+        args.suppressed_anomaly_max_bytes, args.suppressed_anomaly_retained_files,
+        args.suppressed_anomaly_max_candidates_per_iteration,
     );
 
     loop {
@@ -2200,6 +2474,10 @@ mod tests {
             iteration_correlation_wait_ms: 5_000,
             required_slow_iterations: 1,
             iteration_top_k: 3,
+            suppressed_anomaly_log: None,
+            suppressed_anomaly_max_bytes: 64 * 1024 * 1024,
+            suppressed_anomaly_retained_files: 5,
+            suppressed_anomaly_max_candidates_per_iteration: 64,
         }
     }
 
@@ -2370,6 +2648,7 @@ mod tests {
             temporal_samples: 16,
             bad_windows: usize::from(high_confidence) * 3,
             high_confidence,
+            episode_start: high_confidence,
             projected_iteration_excess_ms: 0.0,
             explanation_ratio: 0.0,
             causal_confidence: false,
@@ -2416,6 +2695,170 @@ mod tests {
         assert_eq!(gate.stats.slow_iterations, 0);
         assert_eq!(gate.stats.candidates_suppressed_normal_iteration, 1);
         assert!(gate.states[&key].candidates.is_empty());
+    }
+
+    fn suppressed_test_path(name: &str) -> PathBuf {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "straggler-suppressed-{name}-{}-{nonce}.jsonl",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn normal_iteration_records_suppressed_episode_for_both_arrival_orders() {
+        let mut args = args();
+        args.iteration_correlation_wait_ms = 0;
+        args.suppressed_anomaly_max_candidates_per_iteration = 1;
+        let path = suppressed_test_path("arrival-orders");
+        let mut gate = IterationGate {
+            suppressed_log: RotatingJsonl::open(
+                path.clone(),
+                args.suppressed_anomaly_max_bytes,
+                args.suppressed_anomaly_retained_files,
+            )
+            .unwrap(),
+            ..IterationGate::default()
+        };
+        let mut resources = ResourceCounters::default();
+        let now = Instant::now();
+
+        let candidate_first = IterationKey {
+            job_id: "job".into(),
+            iteration_id: 7,
+        };
+        gate.observe_candidate(
+            candidate_first,
+            iteration_candidate(3, 8.0, true),
+            5,
+            now,
+            &mut resources,
+            &args,
+        );
+        gate.observe_timing(iteration_record(7, 40_000.0), now, &mut resources, &args);
+
+        let timing_first = IterationKey {
+            job_id: "job".into(),
+            iteration_id: 8,
+        };
+        gate.observe_timing(iteration_record(8, 40_000.0), now, &mut resources, &args);
+        gate.observe_candidate(
+            timing_first,
+            iteration_candidate(4, 6.0, true),
+            6,
+            now,
+            &mut resources,
+            &args,
+        );
+        gate.flush_due(now, &DingTalkNotifier::disabled(), &args);
+
+        gate.observe_candidate(
+            IterationKey {
+                job_id: "job".into(),
+                iteration_id: 8,
+            },
+            iteration_candidate(4, 6.0, true),
+            6,
+            now,
+            &mut resources,
+            &args,
+        );
+        gate.flush_due(now, &DingTalkNotifier::disabled(), &args);
+        gate.observe_candidate(
+            IterationKey {
+                job_id: "job".into(),
+                iteration_id: 8,
+            },
+            iteration_candidate(5, 9.0, true),
+            6,
+            now,
+            &mut resources,
+            &args,
+        );
+
+        let contents = std::fs::read_to_string(&path).unwrap();
+        let mut reports: Vec<serde_json::Value> = contents
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(reports.len(), 2);
+        reports.sort_by_key(|report| report["iteration_id"].as_i64().unwrap());
+        assert_eq!(reports[0]["event"], "straggler_hook_anomaly_suppressed");
+        assert_eq!(reports[0]["reason"], "iteration_below_threshold");
+        assert_eq!(reports[0]["iteration_id"], 7);
+        assert_eq!(reports[0]["global_rank"], 3);
+        assert_eq!(reports[1]["iteration_id"], 8);
+        assert_eq!(reports[1]["global_rank"], 4);
+        assert_eq!(reports[1]["overrun_ratio"], 40_000.0 / 26_000.0 - 1.0);
+        assert_eq!(reports[1]["overrun_threshold"], 0.8);
+        assert_eq!(gate.stats.hook_anomalies_recorded, 2);
+        assert_eq!(gate.stats.hook_anomalies_write_failed, 0);
+
+        assert_eq!(gate.stats.hook_anomalies_dropped_capacity, 1);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn slow_iteration_does_not_write_suppressed_hook_anomaly() {
+        let mut args = args();
+        args.iteration_correlation_wait_ms = 0;
+        let path = suppressed_test_path("slow-iteration");
+        let mut gate = IterationGate {
+            suppressed_log: RotatingJsonl::open(
+                path.clone(),
+                args.suppressed_anomaly_max_bytes,
+                args.suppressed_anomaly_retained_files,
+            )
+            .unwrap(),
+            ..IterationGate::default()
+        };
+        let mut resources = ResourceCounters::default();
+        let now = Instant::now();
+        let key = IterationKey {
+            job_id: "job".into(),
+            iteration_id: 7,
+        };
+
+        gate.observe_candidate(
+            key,
+            iteration_candidate(3, 8.0, true),
+            5,
+            now,
+            &mut resources,
+            &args,
+        );
+        gate.observe_timing(iteration_record(7, 48_000.0), now, &mut resources, &args);
+        gate.flush_due(now, &DingTalkNotifier::disabled(), &args);
+
+        assert!(std::fs::read_to_string(&path).unwrap().is_empty());
+        assert_eq!(gate.stats.hook_anomalies_recorded, 0);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn suppressed_candidate_capacity_keeps_strongest_evidence() {
+        let mut candidates = Vec::new();
+        assert!(!IterationGate::upsert_suppressed_candidate(
+            &mut candidates,
+            iteration_candidate(1, 1.0, true),
+            2,
+        ));
+        assert!(!IterationGate::upsert_suppressed_candidate(
+            &mut candidates,
+            iteration_candidate(2, 2.0, true),
+            2,
+        ));
+        assert!(IterationGate::upsert_suppressed_candidate(
+            &mut candidates,
+            iteration_candidate(3, 3.0, true),
+            2,
+        ));
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0].global_rank, 3);
+        assert_eq!(candidates[1].global_rank, 2);
     }
 
     #[test]

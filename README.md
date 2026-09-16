@@ -458,6 +458,22 @@ Analyzer 默认要求同一 JOB 的 iteration ID 严格连续慢 5 轮，才在�
 `causal_confidence=true` 才表示它有资格作为慢迭代根因。没有因果高置信度候选时，
 通知明确显示“根因未定位”。
 
+本地与 Kimi 启动脚本默认把“hook 已形成异常 episode，但对应 iteration 未达到慢阈值”
+的记录单独写入 `suppressed-hook-anomalies.jsonl`。该文件不触发钉钉，用于保留被作业级
+门控抑制的局部退化证据；只在 episode 首次确认时写入，并在同一 iteration 内按
+`hostname + global_rank + region` 去重。无论 hook 候选和 iteration timing 哪个先到，
+都会在关联完成后写一次；真正的慢 iteration 不写入此文件，仍走 slowdown 告警路径。
+
+```json
+{"schema_version":1,"event":"straggler_hook_anomaly_suppressed","reason":"iteration_below_threshold","job_id":"123","iteration_id":1901,"actual_iteration_ms":28000.0,"expected_iteration_ms":26000.0,"overrun_ratio":0.0769,"overrun_threshold":0.8,"alert_type":"compute_slow_node","hostname":"train-042","global_rank":337,"region":"mlp_compute","ratio":1.31,"robust_z":8.4,"high_confidence":true}
+```
+
+默认单文件上限 64 MiB，保留 5 个轮转文件，每轮最多记录 64 个候选。直接运行 Analyzer
+时必须显式传入 `--suppressed-anomaly-log PATH` 才启用；随仓库提供的启动脚本会默认
+启用。对应上限参数为 `--suppressed-anomaly-max-bytes`、
+`--suppressed-anomaly-retained-files` 和
+`--suppressed-anomaly-max-candidates-per-iteration`。
+
 ### 钉钉机器人通知
 
 Analyzer 可异步发送 `NodeAlert` 或作业级迭代变慢告警。Webhook 只从环境变量读取，

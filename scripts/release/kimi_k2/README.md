@@ -68,6 +68,10 @@ Logs default to `$OUTPUT_DIR/straggler-logs/$JOB_ID`, or to
 `/tmp/straggler-logs/$JOB_ID` when `OUTPUT_DIR` is unset. Useful overrides:
 
 - `STRAGGLER_LOG_DIR`
+- `STRAGGLER_SUPPRESSED_ANOMALY_LOG` (default `$STRAGGLER_LOG_DIR/suppressed-hook-anomalies.jsonl`)
+- `STRAGGLER_SUPPRESSED_ANOMALY_MAX_BYTES` (default 67108864)
+- `STRAGGLER_SUPPRESSED_ANOMALY_RETAINED_FILES` (default 5)
+- `STRAGGLER_SUPPRESSED_ANOMALY_MAX_CANDIDATES_PER_ITERATION` (default 64)
 - `STRAGGLER_ANALYZER_PORT` (default 39091/UDP)
 - `STRAGGLER_EXPECTED_PER_COHORT`
 - `STRAGGLER_MIN_SAMPLES`
@@ -91,6 +95,10 @@ valid incoming `MetricRecord`, including all normal peer ranks rather than only 
 The complete wire record is nested under `record`, with `agent_hostname` and `batch_sent_at_ns`
 on the outer object. This can multiply `analyzer.log` volume and adds serialization/stdout work to
 the receive loop, so disable it after collecting a short diagnostic interval.
+
+The separate suppressed-anomaly JSONL contains confirmed hook episode starts whose iteration
+stayed below the slowdown threshold. It does not trigger DingTalk, rotates at the configured size,
+and retains the configured number of numbered backups.
 
 DingTalk delivery runs in an asynchronous worker and makes at most three HTTP attempts. If all
 attempts fail, the worker releases that notification's cooldown reservation so a later alert with
