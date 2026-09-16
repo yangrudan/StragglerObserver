@@ -79,8 +79,10 @@ RELEASE_LABEL=stat-denoise ./scripts/release/kimi_k2/package_release.sh
 ```
 
 脚本会构建 release 二进制，在 `dist/` 生成 `.tar.gz` 和 `.sha256`，并校验归档内容与
-checksum。工作区有未提交改动时默认在版本末尾增加 `-dirty`；也可以通过 `VERSION`
-指定完整包版本。详细选项可运行脚本的 `--help`。
+checksum。包名固定追加本地构建日期 `YYYYMMDD`；工作区有未提交改动时再增加
+`-dirty`。也可以通过 `RELEASE_DATE` 指定日期，通过 `VERSION` 指定日期前的基础
+版本。包内 `RELEASE-METADATA` 记录版本、发布日期、UTC 构建时间、Git revision 和
+工作区状态。详细选项可运行脚本的 `--help`。
 
 ## 11904 卡部署参数
 

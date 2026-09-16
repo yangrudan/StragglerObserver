@@ -9,18 +9,21 @@ Run from any working directory:
 ```
 
 The script builds both Rust release binaries, writes the archive and its SHA-256 file under
-`dist/`, verifies required package entries, and validates the checksum. A dirty worktree is named
-`<git-revision>-dirty` by default so an older package is not silently overwritten. Use a label or
-an explicit version when preparing a named test release:
+`dist/`, verifies required package entries, and validates the checksum. Every version includes a
+local build-date suffix in `YYYYMMDD` format. A dirty worktree also ends in `-dirty`, so an older
+package is not silently overwritten. Use a label or an explicit base version when preparing a
+named test release:
 
 ```bash
 RELEASE_LABEL=stat-denoise ./scripts/release/kimi_k2/package_release.sh
 VERSION=2f9452a-stat-denoise ./scripts/release/kimi_k2/package_release.sh
+RELEASE_DATE=20260916 RELEASE_LABEL=stat-denoise ./scripts/release/kimi_k2/package_release.sh
 ```
 
 `SKIP_BUILD=1` reuses existing release binaries. Existing output is refused by default;
 `FORCE=1` explicitly allows replacement. The archive contains `RELEASE-METADATA` with the Git
-revision and clean/dirty state, but it never copies logs, `.env` files, or webhook configuration.
+revision, clean/dirty state, release date, and UTC build timestamp, but it never copies logs,
+`.env` files, or webhook configuration.
 
 Extract this release into a shared directory mounted at the same path on every
 training node. The platform command can then remain a single shell command:
