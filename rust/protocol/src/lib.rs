@@ -9,6 +9,8 @@ pub struct MetricRecord {
     pub window_id: u64,
     pub timestamp_ns: u64,
     pub hostname: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub host_ip: String,
     pub global_rank: i64,
     pub local_rank: i32,
     pub pp_rank: i32,
@@ -51,6 +53,7 @@ impl MetricRecord {
             && self.job_id.len() <= 128
             && !self.hostname.is_empty()
             && self.hostname.len() <= 255
+            && self.host_ip.len() <= 64
             && !self.region.is_empty()
             && self.region.len() <= 128
             && self.model_layout_signature.len() <= 256
@@ -77,6 +80,20 @@ impl MetricRecord {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct RankPeer {
+    pub hostname: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub host_ip: String,
+    pub global_rank: i64,
+    pub local_rank: i32,
+    pub pp_rank: i32,
+    pub ep_rank: i32,
+    pub expert_dp_rank: i32,
+    pub elapsed_ms: f64,
+    pub work_units: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct MetricBatch {
     pub agent_hostname: String,
     pub sent_at_ns: u64,
@@ -88,12 +105,22 @@ pub struct NodeAlert {
     pub schema_version: u16,
     pub job_id: String,
     pub hostname: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub host_ip: String,
     pub alert_type: String,
     pub region: String,
     pub global_rank: i64,
     pub local_rank: i32,
     pub pp_rank: i32,
     pub ep_rank: i32,
+    #[serde(default)]
+    pub expert_dp_rank: i32,
+    #[serde(default = "default_attribution_role")]
+    pub attribution_role: String,
+    #[serde(default = "default_attribution_scope")]
+    pub attribution_scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair_peer: Option<RankPeer>,
     pub window_id: u64,
     pub elapsed_ms: f64,
     #[serde(default)]
@@ -148,6 +175,14 @@ fn default_detection_method() -> String {
     "median_mad".to_string()
 }
 
+fn default_attribution_role() -> String {
+    "affected_rank".to_string()
+}
+
+fn default_attribution_scope() -> String {
+    "region_observation".to_string()
+}
+
 fn default_true() -> bool {
     true
 }
@@ -164,6 +199,7 @@ mod tests {
             window_id: 7,
             timestamp_ns: 9,
             hostname: "node".into(),
+            host_ip: "10.0.0.2".into(),
             global_rank: 1,
             local_rank: 1,
             pp_rank: 2,
@@ -187,6 +223,7 @@ mod tests {
         let decoded: MetricRecord = serde_json::from_slice(&payload).unwrap();
         assert!(decoded.is_valid());
         assert_eq!(decoded.window_id, 7);
+        assert_eq!(decoded.host_ip, "10.0.0.2");
     }
 
     #[test]
@@ -197,6 +234,7 @@ mod tests {
             window_id: 0,
             timestamp_ns: 0,
             hostname: "node".into(),
+            host_ip: String::new(),
             global_rank: 0,
             local_rank: 0,
             pp_rank: 0,
@@ -251,6 +289,11 @@ mod tests {
         assert_eq!(decoded.expected_iteration_ms, None);
         assert_eq!(decoded.iteration_overrun_ratio, None);
         assert_eq!(decoded.iteration_warmup, None);
+        assert_eq!(decoded.host_ip, "");
+        assert_eq!(decoded.expert_dp_rank, 0);
+        assert_eq!(decoded.attribution_role, "affected_rank");
+        assert_eq!(decoded.attribution_scope, "region_observation");
+        assert!(decoded.pair_peer.is_none());
     }
 
     #[test]
@@ -268,6 +311,7 @@ mod tests {
         assert_eq!(decoded.num_microbatches, 0);
         assert_eq!(decoded.vp_stage, -1);
         assert_eq!(decoded.call_index, 0);
+        assert_eq!(decoded.host_ip, "");
         assert_eq!(decoded.expected_iteration_ms, None);
         assert_eq!(decoded.iteration_overrun_ratio, None);
         assert_eq!(decoded.iteration_warmup, None);

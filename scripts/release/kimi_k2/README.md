@@ -96,8 +96,14 @@ Logs default to `$OUTPUT_DIR/straggler-logs/$JOB_ID`, or to
 With `STRAGGLER_DEBUG_RECORDS=1`, Analyzer adds one `straggler_raw_metric` JSON line for every
 valid incoming `MetricRecord`, including all normal peer ranks rather than only anomaly output.
 The complete wire record is nested under `record`, with `agent_hostname` and `batch_sent_at_ns`
-on the outer object. This can multiply `analyzer.log` volume and adds serialization/stdout work to
-the receive loop, so disable it after collecting a short diagnostic interval.
+on the outer object. Analyzer adds `host_ip` from the UDP source address it actually observes.
+This can multiply `analyzer.log` volume and adds serialization/stdout work to the receive loop, so
+disable it after collecting a short diagnostic interval.
+
+All ranked alert entries mean **affected rank**, not proven fault source. DP2 pairwise output carries
+`pair_peer`; DingTalk shows both endpoints as `affected rank ↔ peer rank`, including global rank,
+hostname, and IP. `forward_device_span` and `iteration_device_span` are synchronization-coupled and
+may identify a waiter on the peer path. Larger median/MAD cohorts have no single fixed pair.
 
 The separate suppressed-anomaly JSONL contains confirmed hook episode starts whose iteration
 stayed below the slowdown threshold. It does not trigger DingTalk, rotates at the configured size,
@@ -119,12 +125,11 @@ following variables in the training container before sourcing the installer:
   this remains the number of skipped initial iteration IDs)
 
 With an expected time of 26000 ms and an overrun ratio of 0.80, only a successful
-`train_step()` taking at least 46800 ms opens the DingTalk gate. Rank candidates are
-then attached as Top-K evidence; a slow iteration without a candidate is still
-reported as an unlocalized job-level slowdown. Normal iterations and rank candidates
+`train_step()` taking at least 46800 ms opens the DingTalk gate. Affected ranks are
+then attached as Top-K evidence; a slow iteration without an affected-rank entry is still
+reported as an unlocalized job-level slowdown. Normal iterations and affected-rank entries
 continue to appear in Analyzer JSON output without producing DingTalk notifications.
-When no candidate is high confidence, the notification explicitly says the root cause
-is unlocalized and labels Top-K entries as weak correlations rather than causes.
+Low-confidence Top-K entries are explicitly labeled as weakly related affected ranks.
 By default, a slowdown notification requires five strictly consecutive slow iteration IDs for
 the same job. A normal iteration or an iteration-ID gap resets the streak; duplicate and
 out-of-order timing records do not advance it. Set `STRAGGLER_REQUIRED_SLOW_ITERATIONS` to tune
@@ -138,10 +143,11 @@ floor, its dynamic median/MAD excess threshold, its own historical robust-z thre
 historical peer log-ratio threshold. A confirmed episode is emitted once and must observe three
 clean samples before it can alert again.
 
-Slow-iteration candidates report both statistical signal confidence and causal confidence. The
-single-sample excess is projected by `num_microbatches`; only a candidate explaining at least
-`STRAGGLER_MIN_EXPLANATION_RATIO` of the iteration excess is treated as a causal high-confidence
-candidate. A statistically unusual but operationally tiny transfer remains diagnostic evidence.
+Slow-iteration entries report statistical signal confidence and `impact_confidence`. The
+single-sample excess is projected by `num_microbatches`; an entry explaining at least
+`STRAGGLER_MIN_EXPLANATION_RATIO` of the iteration excess is considered strongly associated with
+the slowdown, not a proven cause. Legacy `causal_confidence` fields remain same-value compatibility
+aliases. A statistically unusual but operationally tiny transfer remains diagnostic evidence.
 
 The X1W adapter instruments the module-local `musa_patch.training.train_step()` used
 by the real training loop. It finishes timing after that loop's existing post-step

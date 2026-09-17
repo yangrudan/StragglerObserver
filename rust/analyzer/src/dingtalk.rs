@@ -11,7 +11,7 @@ use straggler_protocol::NodeAlert;
 use tokio::sync::mpsc;
 use tokio::time;
 
-use crate::IterationSlowdownAlert;
+use crate::{IterationCandidate, IterationSlowdownAlert};
 
 pub(crate) const WEBHOOK_ENV: &str = "STRAGGLER_DINGTALK_WEBHOOK";
 pub(crate) const COOLDOWN_ENV: &str = "STRAGGLER_DINGTALK_COOLDOWN_SECONDS";
@@ -350,19 +350,21 @@ fn build_node_payload(alert: &NodeAlert) -> DingTalkPayload {
         "未启用（pairwise ratio）".to_string()
     };
     let mut lines = vec![
-        "### 发现慢节点".to_string(),
+        "### 发现受影响 rank".to_string(),
         String::new(),
         format!("- JOB_ID: `{}`", markdown_inline(&alert.job_id)),
-        format!("- 节点: `{}`", markdown_inline(&alert.hostname)),
         format!(
-            "- Rank: global=`{}`, local=`{}`, PP=`{}`, EP=`{}`",
-            alert.global_rank, alert.local_rank, alert.pp_rank, alert.ep_rank
+            "- 受影响 rank: 节点=`{}`, IP=`{}`, global=`{}`, local=`{}`, PP=`{}`, EP=`{}`, expert-DP=`{}`",
+            markdown_inline(&alert.hostname), display_ip(&alert.host_ip), alert.global_rank,
+            alert.local_rank, alert.pp_rank, alert.ep_rank, alert.expert_dp_rank
         ),
+        format!("- Pair: {}", node_pair_description(alert)),
         format!(
             "- 异常: `{}` / `{}`",
             markdown_inline(&alert.alert_type),
             markdown_inline(&alert.region)
         ),
+        format!("- 归因范围: `{}`", attribution_scope_label(&alert.attribution_scope)),
         format!(
             "- 分析: mode=`{}`, method=`{}`",
             markdown_inline(&alert.analysis_mode),
@@ -411,7 +413,7 @@ fn build_node_payload(alert: &NodeAlert) -> DingTalkPayload {
     DingTalkPayload {
         msgtype: "markdown",
         markdown: DingTalkMarkdown {
-            title: "发现慢节点告警".to_string(),
+            title: "发现受影响 rank 告警".to_string(),
             text: lines.join("\n\n"),
         },
     }
@@ -439,55 +441,32 @@ fn build_iteration_payload(alert: &IterationSlowdownAlert) -> DingTalkPayload {
     ];
     if alert.candidates.is_empty() {
         lines.push(
-            "- 定位结论: 根因未定位；未发现可关联的已采样 region，请继续检查通信、数据加载、传输和 optimizer"
+            "- 影响定位: 未发现可关联的受影响 rank；请继续检查通信、数据加载、传输和 optimizer"
                 .to_string(),
         );
-    } else if alert.causal_confidence_candidates == 0 {
+    } else if alert.impact_confidence_candidates == 0 {
         lines.push(format!(
-            "- 定位结论: 根因未定位（因果高置信度=`0`, 统计信号高置信度=`{}`, 最大解释度=`{:.2}%`）；以下候选不足以解释本次慢迭代",
+            "- 影响定位: 高解释度关联=`0`, 统计信号高置信度=`{}`, 最大解释度=`{:.2}%`；以下受影响 rank 与本次慢迭代关联较弱",
             alert.signal_confidence_candidates,
             alert.max_candidate_explanation_ratio * 100.0,
         ));
-        lines.push(format!("- 弱相关候选: Top `{}`", alert.candidates.len()));
+        lines.push(format!(
+            "- 弱相关受影响 rank: Top `{}`",
+            alert.candidates.len()
+        ));
         for (index, candidate) in alert.candidates.iter().enumerate() {
-            lines.push(format!(
-                "  {}. 节点=`{}`, global_rank=`{}`, region=`{}`, ratio=`{:.3}`, 单次额外=`{:.3} ms`, 投影迭代额外=`{:.3} ms`, 解释度=`{:.2}%`, 连续坏窗口=`{}`, signal_confidence=`{}`, causal_confidence=`{}`",
-                index + 1,
-                markdown_inline(&candidate.hostname),
-                candidate.global_rank,
-                markdown_inline(&candidate.region),
-                candidate.ratio,
-                candidate.estimated_excess_ms,
-                candidate.projected_iteration_excess_ms,
-                candidate.explanation_ratio * 100.0,
-                candidate.bad_windows,
-                candidate.high_confidence,
-                candidate.causal_confidence,
-            ));
+            lines.push(iteration_candidate_line(index, candidate));
         }
     } else {
         lines.push(format!(
-            "- 定位结果: Top `{}` 候选，因果高置信度=`{}`, 统计信号高置信度=`{}`, 最大解释度=`{:.2}%`",
+            "- 影响定位: Top `{}` 受影响 rank，高解释度关联=`{}`, 统计信号高置信度=`{}`, 最大解释度=`{:.2}%`",
             alert.candidates.len(),
-            alert.causal_confidence_candidates,
+            alert.impact_confidence_candidates,
             alert.signal_confidence_candidates,
             alert.max_candidate_explanation_ratio * 100.0,
         ));
         for (index, candidate) in alert.candidates.iter().enumerate() {
-            lines.push(format!(
-                "  {}. 节点=`{}`, global_rank=`{}`, region=`{}`, ratio=`{:.3}`, 单次额外=`{:.3} ms`, 投影迭代额外=`{:.3} ms`, 解释度=`{:.2}%`, 连续坏窗口=`{}`, signal_confidence=`{}`, causal_confidence=`{}`",
-                index + 1,
-                markdown_inline(&candidate.hostname),
-                candidate.global_rank,
-                markdown_inline(&candidate.region),
-                candidate.ratio,
-                candidate.estimated_excess_ms,
-                candidate.projected_iteration_excess_ms,
-                candidate.explanation_ratio * 100.0,
-                candidate.bad_windows,
-                candidate.high_confidence,
-                candidate.causal_confidence,
-            ));
+            lines.push(iteration_candidate_line(index, candidate));
         }
     }
     DingTalkPayload {
@@ -496,6 +475,82 @@ fn build_iteration_payload(alert: &IterationSlowdownAlert) -> DingTalkPayload {
             title: "发现训练迭代严重变慢".to_string(),
             text: lines.join("\n\n"),
         },
+    }
+}
+
+fn iteration_candidate_line(index: usize, candidate: &IterationCandidate) -> String {
+    format!(
+        "  {}. 受影响 rank: 节点=`{}`, IP=`{}`, global=`{}`, local=`{}`, PP=`{}`, EP=`{}`, expert-DP=`{}`, region=`{}`, scope=`{}`, pair={}, ratio=`{:.3}`, 单次额外=`{:.3} ms`, 投影迭代额外=`{:.3} ms`, 解释度=`{:.2}%`, 连续坏窗口=`{}`, signal_confidence=`{}`, impact_confidence=`{}`",
+        index + 1,
+        markdown_inline(&candidate.hostname),
+        display_ip(&candidate.host_ip),
+        candidate.global_rank,
+        candidate.local_rank,
+        candidate.pp_rank,
+        candidate.ep_rank,
+        candidate.expert_dp_rank,
+        markdown_inline(&candidate.region),
+        attribution_scope_label(candidate.attribution_scope),
+        candidate_pair_description(candidate),
+        candidate.ratio,
+        candidate.estimated_excess_ms,
+        candidate.projected_iteration_excess_ms,
+        candidate.explanation_ratio * 100.0,
+        candidate.bad_windows,
+        candidate.high_confidence,
+        candidate.impact_confidence,
+    )
+}
+
+fn candidate_pair_description(candidate: &IterationCandidate) -> String {
+    candidate.pair_peer.as_ref().map_or_else(
+        || "`无固定 pair（median/MAD cohort）`".to_string(),
+        |peer| {
+            format!(
+                "`global {} ({} / {}) ↔ global {} ({} / {})`",
+                candidate.global_rank,
+                markdown_inline(&candidate.hostname),
+                display_ip(&candidate.host_ip),
+                peer.global_rank,
+                markdown_inline(&peer.hostname),
+                display_ip(&peer.host_ip),
+            )
+        },
+    )
+}
+
+fn node_pair_description(alert: &NodeAlert) -> String {
+    alert.pair_peer.as_ref().map_or_else(
+        || "`无固定 pair（median/MAD cohort）`".to_string(),
+        |peer| {
+            format!(
+                "`global {} ({} / {}) ↔ global {} ({} / {})`",
+                alert.global_rank,
+                markdown_inline(&alert.hostname),
+                display_ip(&alert.host_ip),
+                peer.global_rank,
+                markdown_inline(&peer.hostname),
+                display_ip(&peer.host_ip),
+            )
+        },
+    )
+}
+
+fn attribution_scope_label(scope: &str) -> &str {
+    match scope {
+        "synchronization_coupled" => "同步耦合（可能是等待方）",
+        "auxiliary_synchronization_possible" => "辅助观测（可能包含同步）",
+        "direct_compute_observation" => "直接计算观测",
+        "direct_transfer_observation" => "直接传输观测",
+        _ => "region 观测",
+    }
+}
+
+fn display_ip(ip: &str) -> &str {
+    if ip.is_empty() {
+        "unknown"
+    } else {
+        ip
     }
 }
 
@@ -563,25 +618,39 @@ async fn send_notification(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::IterationCandidate;
 
     fn alert() -> NodeAlert {
         NodeAlert {
             schema_version: 1,
             job_id: "job-123".into(),
             hostname: "train-02".into(),
+            host_ip: "10.0.0.26".into(),
             alert_type: "compute_slow_node".into(),
             region: "local_expert_compute".into(),
             global_rank: 10,
             local_rank: 2,
             pp_rank: 0,
             ep_rank: 1,
+            expert_dp_rank: 1,
+            attribution_role: "affected_rank".into(),
+            attribution_scope: "direct_compute_observation".into(),
+            pair_peer: Some(straggler_protocol::RankPeer {
+                hostname: "train-01".into(),
+                host_ip: "10.0.0.18".into(),
+                global_rank: 2,
+                local_rank: 2,
+                pp_rank: 0,
+                ep_rank: 1,
+                expert_dp_rank: 0,
+                elapsed_ms: 10.1,
+                work_units: 1024,
+            }),
             window_id: 19,
             elapsed_ms: 12.8,
             work_units: 1024,
             analysis_mode: "elapsed_ms_per_work_unit".into(),
-            detection_method: "median_mad".into(),
-            robust_z_applied: true,
+            detection_method: "pairwise_ratio".into(),
+            robust_z_applied: false,
             comparison_baseline: 0.01,
             normalized_ms_per_work_unit: Some(0.0125),
             cohort_median_normalized_ms_per_work_unit: Some(0.01),
@@ -595,8 +664,8 @@ mod tests {
             temporal_samples: 16,
             bad_windows: 3,
             history_windows: 5,
-            cohort_received: 30,
-            cohort_expected: 30,
+            cohort_received: 2,
+            cohort_expected: 2,
             iteration_id: 1901,
             microbatch_id: 3,
             num_microbatches: 8,
@@ -684,10 +753,14 @@ mod tests {
         let payload = build_payload(&DingTalkNotification::Node(Box::new(alert())));
         assert_eq!(payload.msgtype, "markdown");
         assert!(payload.markdown.title.contains("发现"));
-        assert!(payload.markdown.text.contains("发现慢节点"));
+        assert!(payload.markdown.text.contains("发现受影响 rank"));
         assert!(payload.markdown.text.contains("JOB_ID: `job-123`"));
-        assert!(payload.markdown.text.contains("median_mad"));
-        assert!(payload.markdown.text.contains("cohort 覆盖=`30/30`"));
+        assert!(payload.markdown.text.contains("IP=`10.0.0.26`"));
+        assert!(payload
+            .markdown
+            .text
+            .contains("global 10 (train-02 / 10.0.0.26) ↔ global 2 (train-01 / 10.0.0.18)"));
+        assert!(payload.markdown.text.contains("cohort 覆盖=`2/2`"));
     }
 
     #[test]
@@ -704,10 +777,15 @@ mod tests {
         let node = alert();
         let candidate = IterationCandidate {
             hostname: node.hostname,
+            host_ip: node.host_ip,
             global_rank: node.global_rank,
             local_rank: node.local_rank,
             pp_rank: node.pp_rank,
             ep_rank: node.ep_rank,
+            expert_dp_rank: node.expert_dp_rank,
+            attribution_role: "affected_rank",
+            attribution_scope: "direct_compute_observation",
+            pair_peer: node.pair_peer,
             region: node.region,
             window_id: node.window_id,
             elapsed_ms: node.elapsed_ms,
@@ -728,6 +806,7 @@ mod tests {
             projected_iteration_excess_ms: 10_800.0,
             explanation_ratio: 0.49,
             causal_confidence: true,
+            impact_confidence: true,
             microbatch_id: node.microbatch_id,
             num_microbatches: node.num_microbatches,
             vp_stage: node.vp_stage,
@@ -747,6 +826,7 @@ mod tests {
             signal_confidence_candidates: 1,
             high_confidence_candidates: 1,
             causal_confidence_candidates: 1,
+            impact_confidence_candidates: 1,
             max_candidate_explanation_ratio: 0.49,
             candidates: vec![candidate],
         };
@@ -754,9 +834,15 @@ mod tests {
         assert!(payload.markdown.title.contains("发现"));
         assert!(payload.markdown.text.contains("实际=`48200.000 ms`"));
         assert!(payload.markdown.text.contains("连续慢迭代: `3/3`"));
-        assert!(payload.markdown.text.contains("global_rank=`10`"));
+        assert!(payload.markdown.text.contains("受影响 rank"));
+        assert!(payload.markdown.text.contains("global=`10`"));
+        assert!(payload.markdown.text.contains("IP=`10.0.0.26`"));
+        assert!(payload
+            .markdown
+            .text
+            .contains("global 10 (train-02 / 10.0.0.26) ↔ global 2 (train-01 / 10.0.0.18)"));
         assert!(payload.markdown.text.contains("signal_confidence=`true`"));
-        assert!(payload.markdown.text.contains("causal_confidence=`true`"));
+        assert!(payload.markdown.text.contains("impact_confidence=`true`"));
         assert!(payload.markdown.text.contains("解释度=`49.00%`"));
     }
 
@@ -765,10 +851,15 @@ mod tests {
         let node = alert();
         let candidate = IterationCandidate {
             hostname: node.hostname,
+            host_ip: node.host_ip,
             global_rank: node.global_rank,
             local_rank: node.local_rank,
             pp_rank: node.pp_rank,
             ep_rank: node.ep_rank,
+            expert_dp_rank: node.expert_dp_rank,
+            attribution_role: "affected_rank",
+            attribution_scope: "direct_compute_observation",
+            pair_peer: node.pair_peer,
             region: node.region,
             window_id: node.window_id,
             elapsed_ms: node.elapsed_ms,
@@ -789,6 +880,7 @@ mod tests {
             projected_iteration_excess_ms: 0.4,
             explanation_ratio: 0.000_004_878,
             causal_confidence: false,
+            impact_confidence: false,
             microbatch_id: node.microbatch_id,
             num_microbatches: node.num_microbatches,
             vp_stage: node.vp_stage,
@@ -808,15 +900,15 @@ mod tests {
             signal_confidence_candidates: 0,
             high_confidence_candidates: 0,
             causal_confidence_candidates: 0,
+            impact_confidence_candidates: 0,
             max_candidate_explanation_ratio: 0.000_004_878,
             candidates: vec![candidate],
         };
         let payload = build_payload(&DingTalkNotification::Iteration(Box::new(alert)));
-        assert!(payload.markdown.text.contains("定位结论: 根因未定位"));
-        assert!(payload.markdown.text.contains("因果高置信度=`0`"));
+        assert!(payload.markdown.text.contains("影响定位: 高解释度关联=`0`"));
         assert!(payload.markdown.text.contains("统计信号高置信度=`0`"));
-        assert!(payload.markdown.text.contains("候选不足以解释本次慢迭代"));
-        assert!(payload.markdown.text.contains("弱相关候选: Top `1`"));
-        assert!(!payload.markdown.text.contains("定位结果: Top"));
+        assert!(payload.markdown.text.contains("与本次慢迭代关联较弱"));
+        assert!(payload.markdown.text.contains("弱相关受影响 rank: Top `1`"));
+        assert!(!payload.markdown.text.contains("根因"));
     }
 }

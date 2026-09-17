@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 use clap::Parser;
 use serde::Serialize;
-use straggler_protocol::{MetricBatch, MetricRecord, NodeAlert};
+use straggler_protocol::{MetricBatch, MetricRecord, NodeAlert, RankPeer};
 use tokio::net::UdpSocket;
 use tokio::time;
 
@@ -289,10 +289,14 @@ pub(crate) struct DeviceDegradationAlert {
     pub(crate) alert_type: &'static str,
     pub(crate) job_id: String,
     pub(crate) hostname: String,
+    pub(crate) host_ip: String,
     pub(crate) global_rank: i64,
     pub(crate) local_rank: i32,
     pub(crate) pp_rank: i32,
     pub(crate) ep_rank: i32,
+    pub(crate) expert_dp_rank: i32,
+    pub(crate) attribution_role: &'static str,
+    pub(crate) attribution_scope: &'static str,
     pub(crate) window_id: u64,
     pub(crate) iteration_id: i64,
     pub(crate) consecutive_bad_windows: usize,
@@ -318,10 +322,15 @@ struct DeviceGateStats {
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct IterationCandidate {
     hostname: String,
+    host_ip: String,
     global_rank: i64,
     local_rank: i32,
     pp_rank: i32,
     ep_rank: i32,
+    expert_dp_rank: i32,
+    attribution_role: &'static str,
+    attribution_scope: &'static str,
+    pair_peer: Option<RankPeer>,
     region: String,
     window_id: u64,
     elapsed_ms: f64,
@@ -342,6 +351,8 @@ pub(crate) struct IterationCandidate {
     episode_start: bool,
     projected_iteration_excess_ms: f64,
     explanation_ratio: f64,
+    impact_confidence: bool,
+    /// Deprecated compatibility alias for impact_confidence.
     causal_confidence: bool,
     microbatch_id: i32,
     num_microbatches: i32,
@@ -363,6 +374,8 @@ pub(crate) struct IterationSlowdownAlert {
     required_slow_iterations: usize,
     signal_confidence_candidates: usize,
     high_confidence_candidates: usize,
+    impact_confidence_candidates: usize,
+    /// Deprecated compatibility alias for impact_confidence_candidates.
     causal_confidence_candidates: usize,
     max_candidate_explanation_ratio: f64,
     pub(crate) candidates: Vec<IterationCandidate>,
@@ -480,6 +493,13 @@ fn raw_metric_debug_line(
     })
 }
 
+fn stamp_source_ip(records: &mut [MetricRecord], source_ip: &str) {
+    for record in records {
+        record.host_ip.clear();
+        record.host_ip.push_str(source_ip);
+    }
+}
+
 #[derive(Serialize)]
 struct SuppressedHookAnomalyReport<'a> {
     schema_version: u16,
@@ -493,10 +513,16 @@ struct SuppressedHookAnomalyReport<'a> {
     overrun_threshold: f64,
     alert_type: String,
     hostname: &'a str,
+    host_ip: &'a str,
     global_rank: i64,
     local_rank: i32,
     pp_rank: i32,
     ep_rank: i32,
+    expert_dp_rank: i32,
+    attribution_role: &'a str,
+    attribution_scope: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pair_peer: Option<&'a RankPeer>,
     region: &'a str,
     window_id: u64,
     elapsed_ms: f64,
@@ -537,10 +563,15 @@ impl<'a> SuppressedHookAnomalyReport<'a> {
             overrun_threshold: timing.threshold,
             alert_type: alert_type(&candidate.region),
             hostname: &candidate.hostname,
+            host_ip: &candidate.host_ip,
             global_rank: candidate.global_rank,
             local_rank: candidate.local_rank,
             pp_rank: candidate.pp_rank,
             ep_rank: candidate.ep_rank,
+            expert_dp_rank: candidate.expert_dp_rank,
+            attribution_role: candidate.attribution_role,
+            attribution_scope: candidate.attribution_scope,
+            pair_peer: candidate.pair_peer.as_ref(),
             region: &candidate.region,
             window_id: candidate.window_id,
             elapsed_ms: candidate.elapsed_ms,
@@ -939,13 +970,14 @@ impl IterationGate {
                     candidate.estimated_excess_ms * projected_repetitions;
                 candidate.explanation_ratio =
                     candidate.projected_iteration_excess_ms / iteration_excess_ms;
-                candidate.causal_confidence = candidate.high_confidence
+                candidate.impact_confidence = candidate.high_confidence
                     && candidate.explanation_ratio >= args.min_explanation_ratio;
+                candidate.causal_confidence = candidate.impact_confidence;
             }
             candidates.sort_by(|left, right| {
                 right
-                    .causal_confidence
-                    .cmp(&left.causal_confidence)
+                    .impact_confidence
+                    .cmp(&left.impact_confidence)
                     .then_with(|| right.explanation_ratio.total_cmp(&left.explanation_ratio))
                     .then_with(|| right.ratio.total_cmp(&left.ratio))
             });
@@ -953,10 +985,11 @@ impl IterationGate {
                 .iter()
                 .filter(|candidate| candidate.high_confidence)
                 .count();
-            let causal_confidence_candidates = candidates
+            let impact_confidence_candidates = candidates
                 .iter()
-                .filter(|candidate| candidate.causal_confidence)
+                .filter(|candidate| candidate.impact_confidence)
                 .count();
+            let causal_confidence_candidates = impact_confidence_candidates;
             let max_candidate_explanation_ratio = candidates
                 .iter()
                 .map(|candidate| candidate.explanation_ratio)
@@ -975,6 +1008,7 @@ impl IterationGate {
                 required_slow_iterations: args.required_slow_iterations,
                 signal_confidence_candidates,
                 high_confidence_candidates: signal_confidence_candidates,
+                impact_confidence_candidates,
                 causal_confidence_candidates,
                 max_candidate_explanation_ratio,
                 candidates,
@@ -1033,9 +1067,11 @@ struct DeviceRankKey {
 struct DeviceWindowState {
     first_seen: Instant,
     last_seen: Instant,
+    host_ip: String,
     local_rank: i32,
     pp_rank: i32,
     ep_rank: i32,
+    expert_dp_rank: i32,
     evidence: HashMap<String, DeviceRegionEvidence>,
 }
 
@@ -1110,9 +1146,11 @@ impl DeviceDegradationGate {
             .or_insert_with(|| DeviceWindowState {
                 first_seen: now,
                 last_seen: now,
+                host_ip: record.host_ip.clone(),
                 local_rank: record.local_rank,
                 pp_rank: record.pp_rank,
                 ep_rank: record.ep_rank,
+                expert_dp_rank: record.expert_dp_rank,
                 evidence: HashMap::new(),
             });
         state.last_seen = now;
@@ -1249,10 +1287,14 @@ impl DeviceDegradationGate {
                 alert_type: "suspected_device_compute_degradation",
                 job_id: key.job_id,
                 hostname: key.hostname,
+                host_ip: state.host_ip,
                 global_rank: key.global_rank,
                 local_rank: state.local_rank,
                 pp_rank: state.pp_rank,
                 ep_rank: state.ep_rank,
+                expert_dp_rank: state.expert_dp_rank,
+                attribution_role: "affected_rank",
+                attribution_scope: "corroborated_direct_compute",
                 window_id: key.window_id,
                 iteration_id,
                 consecutive_bad_windows: rank.consecutive_bad_windows,
@@ -1923,6 +1965,42 @@ fn alert_type(region: &str) -> String {
     }
 }
 
+fn attribution_scope(region: &str) -> &'static str {
+    match region.to_ascii_lowercase().as_str() {
+        "forward_device_span" | "iteration_device_span" => "synchronization_coupled",
+        "optimizer_update_compute" => "auxiliary_synchronization_possible",
+        "mlp_compute" | "local_expert_compute" | "attention_core_compute" => {
+            "direct_compute_observation"
+        }
+        region if region.contains("d2h") || region.contains("h2d") => "direct_transfer_observation",
+        _ => "region_observation",
+    }
+}
+
+fn rank_peer(record: &MetricRecord) -> RankPeer {
+    RankPeer {
+        hostname: record.hostname.clone(),
+        host_ip: record.host_ip.clone(),
+        global_rank: record.global_rank,
+        local_rank: record.local_rank,
+        pp_rank: record.pp_rank,
+        ep_rank: record.ep_rank,
+        expert_dp_rank: record.expert_dp_rank,
+        elapsed_ms: record.elapsed_ms,
+        work_units: record.work_units,
+    }
+}
+
+fn pairwise_peers(detection: DetectionMethod, records: &[MetricRecord]) -> HashMap<i64, RankPeer> {
+    if detection != DetectionMethod::PairwiseRatio || records.len() != 2 {
+        return HashMap::new();
+    }
+    HashMap::from([
+        (records[0].global_rank, rank_peer(&records[1])),
+        (records[1].global_rank, rank_peer(&records[0])),
+    ])
+}
+
 #[allow(clippy::too_many_arguments)]
 fn analyze_window(
     key: &CohortKey,
@@ -1975,6 +2053,7 @@ fn analyze_window(
         region_stats.decisions_median_nonpositive += records.len() as u64;
         return;
     }
+    let pair_peers = pairwise_peers(detection, &records);
     let epsilon = (med.abs() * 1e-9).max(f64::EPSILON);
     for record in records {
         let value = mode.value(&record);
@@ -2090,10 +2169,15 @@ fn analyze_window(
                 },
                 IterationCandidate {
                     hostname: record.hostname.clone(),
+                    host_ip: record.host_ip.clone(),
                     global_rank: record.global_rank,
                     local_rank: record.local_rank,
                     pp_rank: record.pp_rank,
                     ep_rank: record.ep_rank,
+                    expert_dp_rank: record.expert_dp_rank,
+                    attribution_role: "affected_rank",
+                    attribution_scope: attribution_scope(&record.region),
+                    pair_peer: pair_peers.get(&record.global_rank).cloned(),
                     region: record.region.clone(),
                     window_id: key.window_id,
                     elapsed_ms: record.elapsed_ms,
@@ -2113,6 +2197,7 @@ fn analyze_window(
                     episode_start: decision.emit_episode,
                     projected_iteration_excess_ms: 0.0,
                     explanation_ratio: 0.0,
+                    impact_confidence: false,
                     causal_confidence: false,
                     microbatch_id: record.microbatch_id,
                     num_microbatches: record.num_microbatches,
@@ -2131,12 +2216,17 @@ fn analyze_window(
                 schema_version: 1,
                 job_id: record.job_id.clone(),
                 hostname: record.hostname.clone(),
+                host_ip: record.host_ip.clone(),
                 alert_type: alert_type(&record.region),
                 region: record.region.clone(),
                 global_rank: record.global_rank,
                 local_rank: record.local_rank,
                 pp_rank: record.pp_rank,
                 ep_rank: record.ep_rank,
+                expert_dp_rank: record.expert_dp_rank,
+                attribution_role: "affected_rank".to_string(),
+                attribution_scope: attribution_scope(&record.region).to_string(),
+                pair_peer: pair_peers.get(&record.global_rank).cloned(),
                 window_id: key.window_id,
                 elapsed_ms: record.elapsed_ms,
                 work_units: record.work_units,
@@ -2306,9 +2396,11 @@ async fn main() -> Result<()> {
                 }
             }
             received = socket.recv_from(&mut buffer) => {
-                let Ok((size, _peer)) = received else { continue; };
+                let Ok((size, peer)) = received else { continue; };
                 let Ok(batch) = serde_json::from_slice::<MetricBatch>(&buffer[..size]) else { continue; };
-                let MetricBatch { agent_hostname, sent_at_ns, records } = batch;
+                let MetricBatch { agent_hostname, sent_at_ns, mut records } = batch;
+                let source_ip = peer.ip().to_string();
+                stamp_source_ip(&mut records, &source_ip);
                 for record in records.into_iter().filter(MetricRecord::is_valid) {
                     if args.debug_records {
                         if let Ok(line) = raw_metric_debug_line(&agent_hostname, sent_at_ns, &record) {
@@ -2361,6 +2453,7 @@ mod tests {
             window_id: 1,
             timestamp_ns: 1,
             hostname: "node".into(),
+            host_ip: String::new(),
             global_rank: 1,
             local_rank: 1,
             pp_rank: 1,
@@ -2625,13 +2718,65 @@ mod tests {
         assert_eq!(value["record"]["work_units"], 10);
     }
 
+    #[test]
+    fn source_ip_is_authoritative_for_every_record_in_batch() {
+        let mut records = vec![metric(10.0), metric(11.0)];
+        records[0].host_ip = "spoofed".into();
+        stamp_source_ip(&mut records, "10.24.3.18");
+
+        assert!(records.iter().all(|record| record.host_ip == "10.24.3.18"));
+    }
+
+    #[test]
+    fn regions_expose_attribution_limits() {
+        assert_eq!(
+            attribution_scope("mlp_compute"),
+            "direct_compute_observation"
+        );
+        assert_eq!(
+            attribution_scope("batch_h2d"),
+            "direct_transfer_observation"
+        );
+        assert_eq!(
+            attribution_scope("forward_device_span"),
+            "synchronization_coupled"
+        );
+        assert_eq!(
+            attribution_scope("optimizer_update_compute"),
+            "auxiliary_synchronization_possible"
+        );
+    }
+
+    #[test]
+    fn pairwise_detection_exposes_the_other_rank_and_ip() {
+        let mut left = metric(10.0);
+        left.global_rank = 18;
+        left.hostname = "node-a".into();
+        left.host_ip = "10.0.0.18".into();
+        let mut right = metric(20.0);
+        right.global_rank = 26;
+        right.hostname = "node-b".into();
+        right.host_ip = "10.0.0.26".into();
+
+        let peers = pairwise_peers(DetectionMethod::PairwiseRatio, &[left, right]);
+        assert_eq!(peers[&18].global_rank, 26);
+        assert_eq!(peers[&18].host_ip, "10.0.0.26");
+        assert_eq!(peers[&26].global_rank, 18);
+        assert_eq!(peers[&26].host_ip, "10.0.0.18");
+    }
+
     fn iteration_candidate(rank: i64, excess_ms: f64, high_confidence: bool) -> IterationCandidate {
         IterationCandidate {
             hostname: format!("node-{rank}"),
+            host_ip: format!("10.0.0.{rank}"),
             global_rank: rank,
             local_rank: rank as i32,
             pp_rank: 0,
             ep_rank: 0,
+            expert_dp_rank: rank as i32,
+            attribution_role: "affected_rank",
+            attribution_scope: "direct_compute_observation",
+            pair_peer: None,
             region: "mlp_compute".into(),
             window_id: 7,
             elapsed_ms: 12.0 + excess_ms,
@@ -2651,6 +2796,7 @@ mod tests {
             episode_start: high_confidence,
             projected_iteration_excess_ms: 0.0,
             explanation_ratio: 0.0,
+            impact_confidence: false,
             causal_confidence: false,
             microbatch_id: 1,
             num_microbatches: 4,
@@ -2791,6 +2937,13 @@ mod tests {
         assert_eq!(reports[0]["iteration_id"], 7);
         assert_eq!(reports[0]["global_rank"], 3);
         assert_eq!(reports[1]["iteration_id"], 8);
+        assert_eq!(reports[0]["host_ip"], "10.0.0.3");
+        assert_eq!(reports[0]["attribution_role"], "affected_rank");
+        assert_eq!(
+            reports[0]["attribution_scope"],
+            "direct_compute_observation"
+        );
+        assert!(reports[0].get("pair_peer").is_none());
         assert_eq!(reports[1]["global_rank"], 4);
         assert_eq!(reports[1]["overrun_ratio"], 40_000.0 / 26_000.0 - 1.0);
         assert_eq!(reports[1]["overrun_threshold"], 0.8);

@@ -161,7 +161,7 @@ call_index       = 0
 | Hook | Region | work_units | 要求 execution context | 说明 |
 | --- | --- | ---: | --- | --- |
 | 完整 `train_step` 当前设备流 | `iteration_device_span` | 0 | 显式 iteration context | 每轮一个 Event 包络，发现 kernel 间排队/外部设备争用；不等同于具体算子 |
-| `schedules.forward_step` 当前设备流 | `forward_device_span` | 0 | 是 | 每轮轮转一个 micro-batch，隔离 DP collective 之前的前向延迟；可能包含 PP 通信 |
+| `schedules.forward_step` 当前设备流 | `forward_device_span` | 0 | 是 | 每轮轮转一个 micro-batch；可能包含 PP/collective 等待，只定位受影响路径 |
 | `MLP.forward` | `mlp_compute` | 输入 tensor numel | 是 | 普通 MLP 计算 |
 | `TEGroupedMLP.forward` | `local_expert_compute` | 输入 token tensor numel | 是 | 本地 Expert 计算 |
 | attention `_run_core_attention` / 低层 fallback | `attention_core_compute` | 输入 tensor numel | 是 | 嵌套去重；仅 TP1/CP1 |
@@ -175,6 +175,17 @@ call_index       = 0
 | X1W checkpoint preload | `checkpoint_d2h` | staging tensor bytes | 否 | checkpoint staging |
 | X1W optimizer copy-back | `optimizer_h2d` | sub-optimizer 参数 bytes | 否 | CPU 参数 H2D |
 
+
+检测结果中的 rank 统一是 `attribution_role=affected_rank`，表示采样区段相对 peer/cohort
+更慢，不表示已找到故障源。Analyzer 按 region 写入 `attribution_scope`：
+
+| attribution_scope | Region | 归因边界 |
+| --- | --- | --- |
+| `synchronization_coupled` | `forward_device_span`、`iteration_device_span` | 会传播通信/peer 等待，最容易出现故障源与受影响 rank 不同 |
+| `auxiliary_synchronization_possible` | `optimizer_update_compute` | 仅辅助证据，可能包含分布式同步 |
+| `direct_compute_observation` | 三个主 compute region | 更接近本 rank 的直接计算退化，但不能替代硬件遥测 |
+| `direct_transfer_observation` | H2D/D2H region | 直接测量本调用；外部竞争注入进程本身不可见 |
+| `region_observation` | 自定义 region | 由 hook 边界决定，包含 wait 时同样可能发生归因反转 |
 `work_units` 不进入 CohortKey。不同 Expert-DP rank 的路由 token 数可以不同；
 Analyzer 在 `local_expert_compute` 分析阶段使用单位 token/元素耗时进行归一化，
 避免精确 token 数将同一执行位置拆成大量不足样本的 cohort。
@@ -522,6 +533,12 @@ H2D/D2H：effective_ratio_threshold = transfer_ratio_threshold（默认 2.0）
 其他区域：effective_ratio_threshold = ratio_threshold（默认 1.30）
 ```
 
+`pairwise_ratio` 的告警与慢迭代候选携带 `pair_peer`，与候选自身共同表达
+`受影响 rank ↔ peer rank`，两端包含 global/local/PP/EP/expert-DP rank、hostname、
+`host_ip`、elapsed 和 work units。median/MAD cohort 没有唯一 pair，因此 `pair_peer` 为空或省略，
+并在钉钉中显示“无固定 pair”。`host_ip` 由 Analyzer 以 UDP 数据报源地址覆盖填充；它是
+Analyzer 实际观察到的源 IP，在 NAT 或代理环境下不保证等于物理机管理 IP。
+
 ### 设备计算退化融合
 
 Analyzer 以 `job_id + hostname + global_rank + window_id` 汇合计算证据。主证据为
@@ -668,28 +685,28 @@ rank 相对检测与作业影响采用以下组合：
 | 连续严重变慢且 streak 已满 | 有 | 输出 slowdown，附按投影解释度排序的 Top-K |
 | 连续严重变慢且 streak 已满 | 无 | 输出 slowdown，标记未定位并提示排查通信、数据和 optimizer |
 
-Analyzer 会为同一 `JOB_ID + iteration_id` 暂存 timing 和候选，允许两类 UDP 记录乱序
-到达。连续慢轮数达到门槛后，当前 iteration 默认等待 5 秒再通知，使对应 cohort 有时间
-finalize。timing/slowdown JSON 与钉钉正文都会携带当前连续数和要求值。
-候选不要求已经形成 NodeAlert；所有 ratio 大于 1 的样本都可进入 Top-K。
-`high_confidence=true` 表示统计信号通过 peer/temporal/absolute/streak 门槛，但不再
-直接等同于慢迭代根因。Analyzer 将采样点的单次额外耗时乘以
+Analyzer 会为同一 `JOB_ID + iteration_id` 暂存 timing 和受影响 rank 条目，允许两类 UDP
+记录乱序到达。连续慢轮数达到门槛后，当前 iteration 默认等待 5 秒再通知，使对应 cohort
+有时间 finalize。timing/slowdown JSON 与钉钉正文都会携带当前连续数和要求值。
+条目不要求已经形成 NodeAlert；所有 ratio 大于 1 的样本都可进入 Top-K。每项携带
+`attribution_role`、`attribution_scope`，pairwise 模式额外携带 `pair_peer`。
+`high_confidence=true` 表示统计信号通过 peer/temporal/absolute/streak 门槛；
+它和解释度都不直接证明故障源。Analyzer 将采样点的单次额外耗时乘以
 `max(num_microbatches, 1)` 得到 `projected_iteration_excess_ms`，并计算：
 
 ```text
-explanation_ratio = projected_iteration_excess_ms /
-                    max(actual_iteration_ms - expected_iteration_ms, epsilon)
-causal_confidence  = high_confidence &&
+explanation_ratio  = projected_iteration_excess_ms /
+                     max(actual_iteration_ms - expected_iteration_ms, epsilon)
+impact_confidence  = high_confidence &&
                      explanation_ratio >= min_explanation_ratio
 ```
 
-slowdown JSON 同时输出 `signal_confidence_candidates`、
-`causal_confidence_candidates` 和最大解释度。为兼容既有消费者，原有
-`high_confidence_candidates` 继续等于统计信号高置信度数量；钉钉定位结论只把
-`causal_confidence=true` 视为有解释力的根因候选。
-单位工作量候选的估算额外耗时为
-`elapsed_ms - comparison_baseline * work_units`，原始耗时模式为
-`elapsed_ms - comparison_baseline`。
+slowdown JSON 输出 `signal_confidence_candidates`、`impact_confidence_candidates` 和最大
+解释度。`high_confidence_candidates` 继续等于统计信号高置信度数量；为兼容既有消费者，
+`causal_confidence` 与 `causal_confidence_candidates` 保留为 impact 字段的同值别名。
+钉钉只使用“受影响 rank”“高解释度关联”和 `impact_confidence`，不再称为根因候选。
+单位工作量条目的估算额外耗时为 `elapsed_ms - comparison_baseline * work_units`，
+原始耗时模式为 `elapsed_ms - comparison_baseline`。
 
 未设置理论迭代时间、但设置了 overrun ratio 或 warmup 时，会安装计时 hook 并自动学习
 基线；三个 iteration 变量全空或配置非法时，hook 停用，NodeAlert 保持原来的直接通知
@@ -860,7 +877,7 @@ python -m megatron_straggler_patch.launcher \
 | `--temporal-min-samples` | 8 | 启用传输 self/peer 时序判定所需基线样本数 |
 | `--temporal-z-threshold` | 5.0 | 传输 self 和 peer log-ratio 历史 robust-z 门槛，同时用于动态 excess MAD 倍数 |
 | `--episode-recovery-windows` | 3 | 激活 episode 关闭前所需连续干净观测数 |
-| `--min-explanation-ratio` | 0.05 | 候选成为慢迭代因果高置信度所需最低解释比例 |
+| `--min-explanation-ratio` | 0.05 | 受影响 rank 成为慢迭代高解释度关联所需最低比例 |
 | `--debug-records` | false | 输出每条有效原始 rank 记录；仅用于短时诊断 |
 | `--max-pending-cohorts` | 50000 | 未完成 cohort 硬上限 |
 | `--max-finalized-tombstones` | 250000 | finalized 墓碑硬上限 |
