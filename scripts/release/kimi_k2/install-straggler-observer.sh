@@ -9,7 +9,7 @@ fi
 
 _straggler_fail() { echo "[straggler] ERROR: $*" >&2; return 1; }
 _straggler_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-export JOB_ID=${SLURM_JOB_ID:-${JOB_ID:-${VC_MASTER_HOSTS:-${MASTER_ADDR:-kimi-k2}-${MASTER_PORT:-6000}}}}
+export JOB_ID=${SLURM_JOB_ID:-${JOB_NAME:-${VC_MASTER_HOSTS:-${MASTER_ADDR:-kimi-k2}-${MASTER_PORT:-6000}}}}
 source "$_straggler_dir/source_kimi_k2_straggler.sh" || return 1
 
 _straggler_rank=${RANK:-${SLURM_PROCID:-${OMPI_COMM_WORLD_RANK:-0}}}
@@ -69,7 +69,8 @@ _straggler_analyzer="$_straggler_local_bin/straggler-analyzer"
 _straggler_agent="$_straggler_local_bin/straggler-node-agent"
 export PATH="$_straggler_local_bin:$PATH"
 
-_straggler_log_base=${STRAGGLER_LOG_DIR:-${OUTPUT_DIR:-/tmp}/straggler-logs/$JOB_ID}
+TIMESTAMP=$(date +%H%M)
+_straggler_log_base=${STRAGGLER_LOG_DIR:-${OUTPUT_DIR:-/tmp}/straggler-logs/$JOB_ID/$TIMESTAMP}
 mkdir -p "$_straggler_log_base" || return 1
 _straggler_suppressed_log=${STRAGGLER_SUPPRESSED_ANOMALY_LOG:-"$_straggler_log_base/suppressed-hook-anomalies.jsonl"}
 _straggler_host=${HOSTNAME:-$(hostname)}
