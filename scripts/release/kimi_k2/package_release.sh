@@ -12,8 +12,9 @@ Usage:
   scripts/release/kimi_k2/package_release.sh [output-directory]
 
 Environment variables:
-  VERSION=<name>         Set the complete archive version explicitly.
+  VERSION=<name>         Set the archive base version explicitly.
   RELEASE_LABEL=<label>  Append a label to the Git revision-derived version.
+  RELEASE_DATE=<YYYYMMDD> Override the date suffix (default: current local date).
   SKIP_BUILD=1           Reuse existing release binaries.
   FORCE=1                Replace an archive with the same name.
 
@@ -36,7 +37,7 @@ case "${1:-}" in
     ;;
 esac
 
-for command in cargo git tar sha256sum mktemp; do
+for command in cargo git tar sha256sum mktemp date; do
   command -v "$command" >/dev/null 2>&1 || fail "required command not found: $command"
 done
 
@@ -48,16 +49,22 @@ if [[ -n $(git -C "$ROOT" status --porcelain --untracked-files=normal) ]]; then
   tree_state=dirty
 fi
 
+release_date=${RELEASE_DATE:-$(date +%Y%m%d)}
+[[ $release_date =~ ^[0-9]{8}$ ]] ||
+  fail "invalid RELEASE_DATE '$release_date'; expected YYYYMMDD"
+build_timestamp_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+
 if [[ -n ${VERSION:-} ]]; then
-  package_version=$VERSION
+  package_version="$VERSION-$release_date"
 else
   package_version=$git_revision
   if [[ -n ${RELEASE_LABEL:-} ]]; then
     package_version+="-$RELEASE_LABEL"
   fi
-  if [[ $tree_state == dirty ]]; then
-    package_version+="-dirty"
-  fi
+  package_version+="-$release_date"
+fi
+if [[ $tree_state == dirty ]]; then
+  package_version+="-dirty"
 fi
 
 [[ $package_version =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] ||
@@ -107,6 +114,8 @@ cat >"$release_root/RELEASE-METADATA" <<EOF
 package_version=$package_version
 git_revision=$git_revision
 git_tree_state=$tree_state
+release_date=$release_date
+build_timestamp_utc=$build_timestamp_utc
 EOF
 
 temporary_archive="$stage/$archive_name"
@@ -135,5 +144,5 @@ mv -f -- "$temporary_archive" "$archive_path"
 
 printf 'created %s\n' "$archive_path"
 printf 'created %s\n' "$checksum_path"
-printf 'version=%s git_revision=%s git_tree_state=%s\n' \
-  "$package_version" "$git_revision" "$tree_state"
+printf 'version=%s release_date=%s build_timestamp_utc=%s git_revision=%s git_tree_state=%s\n' \
+  "$package_version" "$release_date" "$build_timestamp_utc" "$git_revision" "$tree_state"

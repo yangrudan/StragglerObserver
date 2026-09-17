@@ -181,7 +181,7 @@ def install_iteration_timing_hook(config: IterationTimingConfig) -> bool:
     def wrapped(*args: Any, **kwargs: Any):
         detector = get_detector()
         iteration_id = _current_iteration()
-        should_measure = detector.enabled and detector.my_rank == 0 and iteration_id >= config.warmup_iterations
+        should_measure = detector.enabled and detector.my_rank == 0 and config.should_measure(iteration_id)
         should_advance = detector.enabled and iteration_id >= 0
         if not should_measure and not should_advance:
             return original(*args, **kwargs)

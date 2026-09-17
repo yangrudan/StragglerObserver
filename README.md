@@ -7,7 +7,7 @@ world collective、world barrier、设备同步或 rank 0 汇总，也不依赖 
 第一阶段定位节点级计算慢、D2H 慢和 H2D 慢。细粒度默认区域不包含通信；另有一个整轮设备时间包络用于发现 kernel 间排队和外部进程争用：
 
 - 每个 rank 的完整 `train_step` 当前设备流：`iteration_device_span`（覆盖 kernel 间排队；不是具体算子根因）
-- 每个 micro-batch 的 `schedules.forward_step` 当前设备流：`forward_device_span`（用于隔离 DP collective 之前的前向延迟）
+- 每个 micro-batch 的 `schedules.forward_step` 当前设备流：`forward_device_span`（可能包含通信等待，仅表示该 rank 的前向路径受影响）
 - `MLP.forward`：`mlp_compute`
 - `TEGroupedMLP.forward`：`local_expert_compute`
 - attention core（外层 `_run_core_attention`，低层实现作兼容 fallback）：
@@ -35,9 +35,11 @@ PP/EP 通信。只有显式设置 `MCORE_STRAGGLER_COMPAT_CONTEXT_REGION` 才会
 ## 架构
 
 每个训练 rank、每个 region、每个采样窗口最多记录两个 accelerator Event。
-窗口 N 只记录 Event。配置 iteration timing 时，`train_step` 成功完成后每个 rank 都推进到
-窗口 N+1 并唤醒后台线程；未配置时继续由 `stimer.report()` 推进。后台线程对
-窗口 N 的 Event 做一次非阻塞 `Event.query()`；若未完成，就推迟到再下一个窗口，
+窗口 N 只记录 Event。iteration timing 可使用显式预期时间，或只配置阈值/warmup 来启用
+自动基线；启用后，`train_step` 成功完成时每个 rank 都推进到窗口 N+1 并唤醒后台线程。
+三个 iteration 变量全空或配置非法而停用时，仍由
+`stimer.report()` 推进。后台线程对窗口 N 的 Event 做一次非阻塞 `Event.query()`；若未
+完成，就推迟到再下一个窗口，
 不再定时轮询，也绝不调用 `synchronize()`。
 完成后的单条 JSON 指标通过非阻塞 Unix datagram 发给本机 Rust Agent。
 Agent 批量转发到独立 Rust Analyzer，Analyzer 按同构 cohort 比较并输出 JSON 告警。
@@ -77,8 +79,10 @@ RELEASE_LABEL=stat-denoise ./scripts/release/kimi_k2/package_release.sh
 ```
 
 脚本会构建 release 二进制，在 `dist/` 生成 `.tar.gz` 和 `.sha256`，并校验归档内容与
-checksum。工作区有未提交改动时默认在版本末尾增加 `-dirty`；也可以通过 `VERSION`
-指定完整包版本。详细选项可运行脚本的 `--help`。
+checksum。包名固定追加本地构建日期 `YYYYMMDD`；工作区有未提交改动时再增加
+`-dirty`。也可以通过 `RELEASE_DATE` 指定日期，通过 `VERSION` 指定日期前的基础
+版本。包内 `RELEASE-METADATA` 记录版本、发布日期、UTC 构建时间、Git revision 和
+工作区状态。详细选项可运行脚本的 `--help`。
 
 ## 11904 卡部署参数
 
@@ -139,10 +143,11 @@ export MCORE_STRAGGLER_SAMPLE_EVERY_WINDOWS=1
 export MCORE_STRAGGLER_QUEUE_CAPACITY=32
 export MCORE_STRAGGLER_EVENT_TIMEOUT_SECONDS=30
 
-# 可选：启用作业级迭代影响门控。26000 ms 超出 80% 即 actual >= 46800 ms。
-export MCORE_STRAGGLER_EXPECTED_ITERATION_MS=26000
+# 不设置 EXPECTED：丢弃第 1 轮，取第 2～5 轮的中位数作为预期时间。
 export MCORE_STRAGGLER_ITERATION_OVERRUN_RATIO=0.80
 export MCORE_STRAGGLER_ITERATION_WARMUP=5
+# 可选：显式覆盖自动基线。26000 ms 超出 80% 即 actual >= 46800 ms。
+# export MCORE_STRAGGLER_EXPECTED_ITERATION_MS=26000
 
 python -m megatron_straggler_patch.launcher \
   /path/to/Megatron-LM/pretrain_gpt.py \
@@ -339,8 +344,29 @@ export MCORE_STRAGGLER_EXTRA_HOOKS='[
 每行是一条节点定位告警，例如：
 
 ```json
-{"schema_version":1,"job_id":"123","hostname":"train-042","alert_type":"compute_slow_node","region":"mlp_compute","global_rank":337,"local_rank":1,"pp_rank":11,"ep_rank":2,"window_id":19,"iteration_id":1901,"microbatch_id":3,"num_microbatches":8,"vp_stage":0,"call_index":2,"elapsed_ms":12.8,"work_units":4194304,"analysis_mode":"elapsed_ms","detection_method":"median_mad","robust_z_applied":true,"comparison_baseline":10.1,"cohort_median_ms":10.1,"ratio":1.267,"robust_z":8.4,"bad_windows":3,"history_windows":5,"cohort_received":48,"cohort_expected":48}
+{"schema_version":1,"job_id":"123","hostname":"train-b","host_ip":"10.0.0.26","alert_type":"compute_slow_node","region":"forward_device_span","global_rank":26,"local_rank":2,"pp_rank":1,"ep_rank":2,"expert_dp_rank":1,"attribution_role":"affected_rank","attribution_scope":"synchronization_coupled","pair_peer":{"hostname":"train-a","host_ip":"10.0.0.18","global_rank":18,"local_rank":2,"pp_rank":1,"ep_rank":2,"expert_dp_rank":0,"elapsed_ms":112.3,"work_units":0},"window_id":19,"iteration_id":47,"elapsed_ms":239.3,"analysis_mode":"elapsed_ms","detection_method":"pairwise_ratio","robust_z_applied":false,"ratio":2.128,"bad_windows":4,"cohort_received":2,"cohort_expected":2}
 ```
+
+所有 `NodeAlert`、慢迭代 Top-K 和抑制异常文件中的 rank 都统一定义为
+**受影响 rank**：它是该采样区段耗时相对 peer/cohort 更大的 rank，不等同于故障注入点、
+硬件故障源或通信阻塞源。`attribution_role=affected_rank` 固化这一语义；
+`attribution_scope` 说明观测边界：
+
+| attribution_scope | 适用 region | 能否直接当作故障源 |
+| --- | --- | --- |
+| `synchronization_coupled` | `forward_device_span`、`iteration_device_span` | 不能；可能主要测到 peer/通信导致的等待 |
+| `auxiliary_synchronization_possible` | `optimizer_update_compute` | 不能；optimizer 路径可能包含分布式等待 |
+| `direct_compute_observation` | `mlp_compute`、`local_expert_compute`、`attention_core_compute` | 更接近本 rank 计算退化，但仍需硬件遥测确认根因 |
+| `direct_transfer_observation` | 名称含 H2D/D2H 的 region | 直接测到该调用变慢；外部竞争进程本身不在采集范围内 |
+| `region_observation` | 自定义 region | 取决于 hook 是否包含通信、wait 或同步 |
+
+DP2 的 `pairwise_ratio` 会同时输出 `pair_peer`。钉钉慢迭代告警使用适合聊天框阅读的
+纵向 Markdown 文字块：每个候选单独显示受影响 rank、节点、IP、拓扑 rank、peer、ratio、
+额外耗时、解释度与置信度；单项 NodeAlert 分别显示受影响 rank 与 pair peer。更大 cohort
+使用 median/MAD，没有唯一 pair，因此文字中明确显示“无固定 pair”，不会伪造配对。`host_ip` 由
+Analyzer 接收 UDP 数据报时读取源地址并覆盖填充，不依赖 hostname DNS；在 NAT/代理网络下
+它表示 Analyzer 实际看到的源 IP。
+告警正文不使用 Markdown 表格、图片或 emoji 箭头，便于在桌面端与移动端直接阅读、搜索和复制。
 
 大于两个样本的 cohort 需同时满足相对中位数倍率、MAD robust-z 和连续窗口
 次数。DP2 使用 peer ratio。H2D/D2H 默认只分析单次工作量不小于
@@ -364,7 +390,7 @@ ECC、PCIe/NUMA 等硬件遥测。
 已评估窗口才输出：
 
 ```json
-{"schema_version":1,"event":"straggler_device_compute_degradation","alert_type":"suspected_device_compute_degradation","job_id":"123","hostname":"train-042","global_rank":337,"window_id":21,"consecutive_bad_windows":3,"required_bad_windows":3,"strongest_ratio":1.36,"corroborating_ratio":1.14,"evidence":[{"region":"mlp_compute","ratio":1.36},{"region":"attention_core_compute","ratio":1.14}]}
+{"schema_version":1,"event":"straggler_device_compute_degradation","alert_type":"suspected_device_compute_degradation","job_id":"123","hostname":"train-042","host_ip":"10.0.0.42","global_rank":337,"expert_dp_rank":1,"attribution_role":"affected_rank","attribution_scope":"corroborated_direct_compute","window_id":21,"consecutive_bad_windows":3,"required_bad_windows":3,"strongest_ratio":1.36,"corroborating_ratio":1.14,"evidence":[{"region":"mlp_compute","ratio":1.36},{"region":"attention_core_compute","ratio":1.14}]}
 ```
 
 该结论只表示多个本地计算区段同步退化。项目不采集硬件遥测，因此不能据此确认
@@ -404,7 +430,7 @@ Debug 模式仍输出通过协议校验的小传输 raw record；stats 中的
 打开后，每条通过协议校验的输入记录都会额外输出一行原始 JSON：
 
 ```json
-{"schema_version":1,"event":"straggler_raw_metric","agent_hostname":"train-02","batch_sent_at_ns":123456,"record":{"job_id":"123","window_id":19,"hostname":"train-02","global_rank":10,"region":"batch_h2d","elapsed_ms":0.0635,"work_units":32768,"iteration_id":1901,"microbatch_id":3}}
+{"schema_version":1,"event":"straggler_raw_metric","agent_hostname":"train-02","batch_sent_at_ns":123456,"record":{"job_id":"123","window_id":19,"hostname":"train-02","host_ip":"10.0.0.18","global_rank":10,"region":"batch_h2d","elapsed_ms":0.0635,"work_units":32768,"iteration_id":1901,"microbatch_id":3}}
 ```
 
 完整 `MetricRecord` 位于 `record` 对象中，可按告警携带的 job、window、region、
@@ -413,8 +439,17 @@ PP/EP、iteration、microbatch、VP stage、call index 和 layout signature 找�
 接收循环中执行 JSON 序列化和 stdout 写入，只应用于短时诊断；采集完应取消变量或设为
 `0`。`timestamp_ns` 来自各 rank，跨节点统计不要假定其时钟完全同步。
 
-设置 `MCORE_STRAGGLER_EXPECTED_ITERATION_MS` 后，Analyzer 每轮额外输出一条
-job 级计时记录。变量单位是毫秒，例如 7 秒必须填写 `7000`，不能填写 `7`：
+设置 `MCORE_STRAGGLER_ITERATION_OVERRUN_RATIO` 或 `MCORE_STRAGGLER_ITERATION_WARMUP`、
+但未设置 `MCORE_STRAGGLER_EXPECTED_ITERATION_MS` 时，global rank 0 会测量前
+`MCORE_STRAGGLER_ITERATION_WARMUP` 个成功 iteration。第 1 个观测会被直接丢弃，以避免
+首次编译、缓存初始化和内存分配污染基线；取其余 warmup 观测的耗时中位数作为本进程
+后续运行的预期时间。校准轮不上报 job 级 timing；从下一个成功 iteration 开始使用该
+固定基线判断。默认 warmup 为 5，即使用第 2～5 轮；自动模式下必须至少为 2。
+
+也可以显式设置 `MCORE_STRAGGLER_EXPECTED_ITERATION_MS` 覆盖自动基线；此时保持原有
+语义，跳过 iteration ID 小于 warmup 的计时。变量单位是毫秒，例如 7 秒必须填写
+`7000`，不能填写 `7`。自动校准完成或显式设置后，Analyzer 每轮额外输出一条 job 级
+计时记录：
 
 ```json
 {"schema_version":1,"event":"straggler_iteration_timing","job_id":"123","iteration_id":1901,"actual_iteration_ms":48200.0,"expected_iteration_ms":26000.0,"overrun_ratio":0.8538,"overrun_threshold":0.8,"slow":true,"consecutive_slow_iterations":5,"required_slow_iterations":5}
@@ -440,11 +475,27 @@ Analyzer 默认要求同一 JOB 的 iteration ID 严格连续慢 5 轮，才在�
 `STRAGGLER_REQUIRED_SLOW_ITERATIONS`）配置。
 
 达到连续阈值的慢迭代会等待默认 5 秒关联乱序到达的计算样本，然后输出 slowdown。
-候选的单次额外耗时按 `num_microbatches` 投影到整轮，并除以迭代相对理论值的总额外耗时得到
-`explanation_ratio`。`high_confidence=true`
-表示统计信号已确认；只有解释度达到 `STRAGGLER_MIN_EXPLANATION_RATIO` 时，新增的
-`causal_confidence=true` 才表示它有资格作为慢迭代根因。没有因果高置信度候选时，
-通知明确显示“根因未定位”。
+Top-K 列表中的条目称为“受影响 rank”。其单次额外耗时按 `num_microbatches` 投影到整轮，
+并除以迭代相对理论值的总额外耗时得到 `explanation_ratio`。`high_confidence=true`
+表示统计信号已确认；只有解释度达到 `STRAGGLER_MIN_EXPLANATION_RATIO` 时，
+`impact_confidence=true` 才表示它与本次慢迭代有较强解释关联，而不是已证明的根因。
+`causal_confidence` 作为兼容别名保留，值与 `impact_confidence` 相同。
+
+本地与 Kimi 启动脚本默认把“hook 已形成异常 episode，但对应 iteration 未达到慢阈值”
+的记录单独写入 `suppressed-hook-anomalies.jsonl`。该文件不触发钉钉，用于保留被作业级
+门控抑制的局部退化证据；只在 episode 首次确认时写入，并在同一 iteration 内按
+`hostname + global_rank + region` 去重。无论 hook 候选和 iteration timing 哪个先到，
+都会在关联完成后写一次；真正的慢 iteration 不写入此文件，仍走 slowdown 告警路径。
+
+```json
+{"schema_version":1,"event":"straggler_hook_anomaly_suppressed","reason":"iteration_below_threshold","job_id":"123","iteration_id":1901,"actual_iteration_ms":28000.0,"expected_iteration_ms":26000.0,"overrun_ratio":0.0769,"overrun_threshold":0.8,"alert_type":"compute_slow_node","hostname":"train-042","host_ip":"10.0.0.42","global_rank":337,"attribution_role":"affected_rank","attribution_scope":"direct_compute_observation","region":"mlp_compute","ratio":1.31,"robust_z":8.4,"high_confidence":true}
+```
+
+默认单文件上限 64 MiB，保留 5 个轮转文件，每轮最多记录 64 个候选。直接运行 Analyzer
+时必须显式传入 `--suppressed-anomaly-log PATH` 才启用；随仓库提供的启动脚本会默认
+启用。对应上限参数为 `--suppressed-anomaly-max-bytes`、
+`--suppressed-anomaly-retained-files` 和
+`--suppressed-anomaly-max-candidates-per-iteration`。
 
 ### 钉钉机器人通知
 
@@ -468,18 +519,23 @@ rank 检测条件的 `NodeAlert` 直接通知。配置理论迭代时间后，ra
 - iteration 连续严重变慢且有候选：发送实际/理论耗时并附 Top-K hostname/rank/region；
 - iteration 连续严重变慢但无候选：仍发送 job 级告警，提示检查通信、数据或 optimizer。
 
-当慢迭代只有低置信度候选时，通知明确显示“根因未定位”，并把 Top-K 标为弱相关
-候选；这些候选仅用于后续排查，不表示对应 region 是慢迭代根因。
+当慢迭代只有低置信度条目时，通知把 Top-K 标为“弱相关受影响 rank”；这些条目仅用于
+后续排查，不表示对应 rank 或 region 是故障源。
 
 消息标题和正文都含机器人关键词“发现”。iteration 通知按 JOB_ID 冷却，避免同一任务
 每轮连续刷屏。
 
 HTTP 发送运行在独立 worker 中，Analyzer 检测主循环只做非阻塞 `try_send`。队列固定
 为 256 条；满时只丢弃通知，不影响 JSON 告警、指标接收或训练。单次请求超时 10 秒，
-失败后按 500 ms、1500 ms 退避重试。stats 的 `dingtalk` 对象会输出 `enabled`、
-`enqueued`、`sent`、`failed`、`suppressed_cooldown`、`dropped_queue_full` 和
-`dropped_queue_closed`。三次请求最终仍失败时会释放该通知的 cooldown reservation，
-同一告警 key 的后续通知可以立即重新入队；发送成功时才保留正常的 cooldown 抑制。
+每轮失败后按 500 ms、1500 ms 完成三次请求；整轮仍失败时不会丢弃已入队消息，而是按
+5、10、20、40、60 秒（封顶）继续下一轮，直到发送成功。待发送期间同 key 只保留一条，
+不会因 cooldown 到期重复堆积；成功后再从成功时间开始正常 cooldown。
+
+stats 的 `dingtalk` 对象会输出 `enabled`、`enqueued`、`sent`、`failed`、
+`recovered_after_retry`、`pending_delivery`、`suppressed_cooldown`、
+`suppressed_pending`、`dropped_queue_full` 和 `dropped_queue_closed`。`failed`
+表示耗尽三次 HTTP 请求的失败轮数，并非消息已永久丢弃。补发是进程内 FIFO 语义；
+Analyzer 重启不会恢复内存队列，队列满时尚未接纳的新通知仍会计入 `dropped_queue_full`。
 
 ## 性能与失效边界
 

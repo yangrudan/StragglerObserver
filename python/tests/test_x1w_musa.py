@@ -117,6 +117,36 @@ class TestX1WMusaAdapter(unittest.TestCase):
         detector.report_iteration.assert_called_once_with(8, 250.0)
         detector.advance_iteration.assert_called_once_with(8)
 
+    def test_musa_iteration_measures_automatic_warmup(self):
+        owner = types.SimpleNamespace(train_step=lambda: "ok")
+
+        class SyncOwner:
+            def synchronize(self):
+                return None
+
+        synchronize_owner = SyncOwner()
+        detector = MagicMock(enabled=True, my_rank=0)
+        with patch("megatron_straggler_patch.platforms.x1w_musa.get_detector", return_value=detector,), patch(
+            "megatron_straggler_patch.platforms.x1w_musa._current_iteration",
+            return_value=0,
+        ), patch(
+            "megatron_straggler_patch.platforms.x1w_musa.time.perf_counter_ns",
+            side_effect=[2_000_000_000, 2_100_000_000],
+        ):
+            self.assertTrue(
+                _wrap_musa_iteration_timing(
+                    owner,
+                    synchronize_owner,
+                    IterationTimingConfig(None, 0.3, 5),
+                )
+            )
+            self.assertEqual(owner.train_step(), "ok")
+            detector.report_iteration.assert_not_called()
+            synchronize_owner.synchronize()
+
+        detector.report_iteration.assert_called_once_with(0, 100.0)
+        detector.advance_iteration.assert_called_once_with(0)
+
     def test_checkpoint_targets_cover_current_megatron_and_legacy_x1w(self):
         self.assertEqual(
             X1W_CHECKPOINT_CLASSES,

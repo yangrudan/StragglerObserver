@@ -130,7 +130,7 @@ def _wrap_musa_iteration_timing(owner: Any, synchronize_owner: Any, config: Iter
     def train_step_wrapped(*args: Any, **kwargs: Any):
         detector = get_detector()
         iteration_id = _current_iteration()
-        should_measure = detector.enabled and detector.my_rank == 0 and iteration_id >= config.warmup_iterations
+        should_measure = detector.enabled and detector.my_rank == 0 and config.should_measure(iteration_id)
         should_advance = detector.enabled and iteration_id >= 0
         if not should_measure and not should_advance:
             return original(*args, **kwargs)

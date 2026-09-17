@@ -9,7 +9,7 @@ fi
 
 _straggler_fail() { echo "[straggler] ERROR: $*" >&2; return 1; }
 _straggler_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-export JOB_ID=${SLURM_JOB_ID:-${JOB_ID:-${VC_MASTER_HOSTS:-${MASTER_ADDR:-kimi-k2}-${MASTER_PORT:-6000}}}}
+export JOB_ID=${SLURM_JOB_ID:-${JOB_NAME:-${VC_MASTER_HOSTS:-${MASTER_ADDR:-kimi-k2}-${MASTER_PORT:-6000}}}}
 source "$_straggler_dir/source_kimi_k2_straggler.sh" || return 1
 
 _straggler_rank=${RANK:-${SLURM_PROCID:-${OMPI_COMM_WORLD_RANK:-0}}}
@@ -69,8 +69,10 @@ _straggler_analyzer="$_straggler_local_bin/straggler-analyzer"
 _straggler_agent="$_straggler_local_bin/straggler-node-agent"
 export PATH="$_straggler_local_bin:$PATH"
 
-_straggler_log_base=${STRAGGLER_LOG_DIR:-${OUTPUT_DIR:-/tmp}/straggler-logs/$JOB_ID}
+TIMESTAMP=$(date +%H%M)
+_straggler_log_base=${STRAGGLER_LOG_DIR:-${OUTPUT_DIR:-/tmp}/straggler-logs/$JOB_ID/$TIMESTAMP}
 mkdir -p "$_straggler_log_base" || return 1
+_straggler_suppressed_log=${STRAGGLER_SUPPRESSED_ANOMALY_LOG:-"$_straggler_log_base/suppressed-hook-anomalies.jsonl"}
 _straggler_host=${HOSTNAME:-$(hostname)}
 _straggler_expected=${STRAGGLER_EXPECTED_PER_COHORT:-$((_straggler_total / _straggler_group))}
 _straggler_min=${STRAGGLER_MIN_SAMPLES:-$_straggler_expected}
@@ -96,6 +98,10 @@ if (( _straggler_rank == 0 )); then
       --episode-recovery-windows "${STRAGGLER_EPISODE_RECOVERY_WINDOWS:-3}"
       --min-explanation-ratio "${STRAGGLER_MIN_EXPLANATION_RATIO:-0.05}"
       --required-slow-iterations "${STRAGGLER_REQUIRED_SLOW_ITERATIONS:-5}"
+      --suppressed-anomaly-log "$_straggler_suppressed_log"
+      --suppressed-anomaly-max-bytes "${STRAGGLER_SUPPRESSED_ANOMALY_MAX_BYTES:-67108864}"
+      --suppressed-anomaly-retained-files "${STRAGGLER_SUPPRESSED_ANOMALY_RETAINED_FILES:-5}"
+      --suppressed-anomaly-max-candidates-per-iteration "${STRAGGLER_SUPPRESSED_ANOMALY_MAX_CANDIDATES_PER_ITERATION:-64}"
     )
     case "${STRAGGLER_DEBUG_RECORDS:-0}" in
       1|true|TRUE|yes|YES|on|ON) _straggler_analyzer_args+=(--debug-records) ;;
@@ -137,11 +143,12 @@ if [[ ! -S "$MCORE_STRAGGLER_AGENT_SOCKET" ]]; then
   return 1
 fi
 
-echo "[straggler] ready rank=$_straggler_rank analyzer=$STRAGGLER_ANALYZER_ADDR expected/cohort=$_straggler_expected logs=$_straggler_log_base" >&2
+echo "[straggler] ready rank=$_straggler_rank analyzer=$STRAGGLER_ANALYZER_ADDR expected/cohort=$_straggler_expected logs=$_straggler_log_base suppressed=$_straggler_suppressed_log" >&2
 unset _straggler_rank _straggler_nodes _straggler_gpus _straggler_pp _straggler_ep
 unset _straggler_total _straggler_group _straggler_analyzer _straggler_agent
 unset _straggler_analyzer_src _straggler_agent_src _straggler_torchrun_src
 unset _straggler_safe_job _straggler_local_root _straggler_local_bin
 unset _straggler_analyzer_host _straggler_analyzer_ip _straggler_python
 unset _straggler_log_base _straggler_host _straggler_expected _straggler_min _straggler_wait
+unset _straggler_suppressed_log
 unset _straggler_analyzer_args _straggler_agent_args

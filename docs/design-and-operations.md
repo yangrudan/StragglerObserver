@@ -161,7 +161,7 @@ call_index       = 0
 | Hook | Region | work_units | 要求 execution context | 说明 |
 | --- | --- | ---: | --- | --- |
 | 完整 `train_step` 当前设备流 | `iteration_device_span` | 0 | 显式 iteration context | 每轮一个 Event 包络，发现 kernel 间排队/外部设备争用；不等同于具体算子 |
-| `schedules.forward_step` 当前设备流 | `forward_device_span` | 0 | 是 | 每轮轮转一个 micro-batch，隔离 DP collective 之前的前向延迟；可能包含 PP 通信 |
+| `schedules.forward_step` 当前设备流 | `forward_device_span` | 0 | 是 | 每轮轮转一个 micro-batch；可能包含 PP/collective 等待，只定位受影响路径 |
 | `MLP.forward` | `mlp_compute` | 输入 tensor numel | 是 | 普通 MLP 计算 |
 | `TEGroupedMLP.forward` | `local_expert_compute` | 输入 token tensor numel | 是 | 本地 Expert 计算 |
 | attention `_run_core_attention` / 低层 fallback | `attention_core_compute` | 输入 tensor numel | 是 | 嵌套去重；仅 TP1/CP1 |
@@ -175,6 +175,17 @@ call_index       = 0
 | X1W checkpoint preload | `checkpoint_d2h` | staging tensor bytes | 否 | checkpoint staging |
 | X1W optimizer copy-back | `optimizer_h2d` | sub-optimizer 参数 bytes | 否 | CPU 参数 H2D |
 
+
+检测结果中的 rank 统一是 `attribution_role=affected_rank`，表示采样区段相对 peer/cohort
+更慢，不表示已找到故障源。Analyzer 按 region 写入 `attribution_scope`：
+
+| attribution_scope | Region | 归因边界 |
+| --- | --- | --- |
+| `synchronization_coupled` | `forward_device_span`、`iteration_device_span` | 会传播通信/peer 等待，最容易出现故障源与受影响 rank 不同 |
+| `auxiliary_synchronization_possible` | `optimizer_update_compute` | 仅辅助证据，可能包含分布式同步 |
+| `direct_compute_observation` | 三个主 compute region | 更接近本 rank 的直接计算退化，但不能替代硬件遥测 |
+| `direct_transfer_observation` | H2D/D2H region | 直接测量本调用；外部竞争注入进程本身不可见 |
+| `region_observation` | 自定义 region | 由 hook 边界决定，包含 wait 时同样可能发生归因反转 |
 `work_units` 不进入 CohortKey。不同 Expert-DP rank 的路由 token 数可以不同；
 Analyzer 在 `local_expert_compute` 分析阶段使用单位 token/元素耗时进行归一化，
 避免精确 token 数将同一执行位置拆成大量不足样本的 cohort。
@@ -229,7 +240,7 @@ claim 成功后：
 
 ### 7.3 advance_window
 
-配置 iteration timing 时，每个 rank 在一次成功的 `train_step` 及平台已有的 post-step synchronize 完成后推进窗口。未配置 iteration timing 的兼容模式仍在 Megatron 调用 `stimer.report()` 时推进窗口。迭代 hook 和 `stimer.report()` 不会重复推进：
+iteration timing 可使用显式预期时间，或只配置阈值/warmup 来启用自动基线。启用时，每个 rank 在一次成功的 `train_step` 及平台已有的 post-step synchronize 完成后推进窗口。三个 iteration 变量全空或配置非法导致其停用时，由 Megatron 调用 `stimer.report()` 推进窗口。迭代 hook 和 `stimer.report()` 不会重复推进：
 
 1. `window_id += 1`；
 2. 清空本窗口 captured region；
@@ -342,9 +353,11 @@ sub-optimizer 时，`optimizer_d2h/optimizer_h2d` 才会产生记录；capabilit
 | `work_units` | integer | numel、bytes 或 0；用于分析阶段归一化，不参与 CohortKey |
 | `provider` | string | `musa`、`cuda` 或测试 provider |
 | execution fields | integer | iteration、micro-batch、VP 和 call site |
-| `expected_iteration_ms` | optional float | 训练任务配置的理论 `train_step` 时间 |
-| `iteration_overrun_ratio` | optional float | 相对理论值允许超出的比例；0.80 表示允许超出 80% |
-| `iteration_warmup` | optional integer | 不上报 iteration timing 的预热轮数 |
+| `expected_iteration_ms` | optional float | 显式配置或 rank 0 自动学习的 `train_step` 预期时间；自动 warmup 期间省略 |
+| `iteration_overrun_ratio` | optional float | 相对预期值允许超出的比例；存在时表示该作业启用了 iteration gate |
+| `iteration_warmup` | optional integer | 自动模式的总校准轮数（首轮丢弃），或显式基线模式下不上报 timing 的预热轮数 |
+
+自动模式下非 rank-0 样本不携带 rank-0 的预期值，但会携带 overrun ratio 和 warmup 作为门控标记；Analyzer 使用 rank-0 的 `iteration_wall_time` 记录完成实际判断和候选关联，不要求为此增加 collective。
 
 Rust 协议层拒绝非法 schema、空 job/host/region、超长 region/layout、非有限或负 elapsed time。
 
@@ -520,6 +533,15 @@ H2D/D2H：effective_ratio_threshold = transfer_ratio_threshold（默认 2.0）
 其他区域：effective_ratio_threshold = ratio_threshold（默认 1.30）
 ```
 
+`pairwise_ratio` 的告警与慢迭代候选携带 `pair_peer`。钉钉慢迭代告警以纵向 Markdown
+文字块展示身份与判定数据：每个候选包含受影响 rank、global/local/PP/EP/expert-DP rank、
+hostname、`host_ip`、peer、region、scope、ratio、额外耗时、解释度、坏窗口以及
+signal/impact 置信度。单项 NodeAlert 分为受影响 rank 与 pair peer 两个文字段落。
+median/MAD cohort 没有唯一 pair，因此 `pair_peer` 为空或省略，并在钉钉中显示“无固定 pair”。
+`host_ip` 由 Analyzer 以 UDP 数据报源地址覆盖填充；它是
+Analyzer 实际观察到的源 IP，在 NAT 或代理环境下不保证等于物理机管理 IP。
+正文不使用表格、图片或 emoji 箭头，保证不同钉钉客户端都能直接阅读、搜索和复制。
+
 ### 设备计算退化融合
 
 Analyzer 以 `job_id + hostname + global_rank + window_id` 汇合计算证据。主证据为
@@ -623,11 +645,18 @@ job_id + hostname + global_rank + region
 
 ### 11.6 作业级迭代影响门控
 
-设置 `MCORE_STRAGGLER_EXPECTED_ITERATION_MS` 后，通用适配包装
-`megatron.training.training.train_step()`。X1W Kimi 的 `train()` 使用模块局部
-`musa_patch.training.train_step()`，平台适配器也会包装这个实际调用入口。只有 global
-rank 0 使用 `time.perf_counter_ns()` 记录主机墙钟耗时；不插入 accelerator Event、
-collective、barrier 或新的 `synchronize()`。
+设置任一 iteration timing 变量后，通用适配包装
+`megatron.training.training.train_step()`。只设置 overrun ratio 或 warmup、未设置
+`MCORE_STRAGGLER_EXPECTED_ITERATION_MS` 时，global rank 0 收集前
+`MCORE_STRAGGLER_ITERATION_WARMUP` 个成功 iteration 的主机墙钟耗时。第 1 个观测直接
+丢弃，以排除首次编译、缓存初始化和内存分配；其余观测取中位数，作为该训练进程后续
+固定使用的预期时间。校准 iteration 不发送 timing，从下一次成功 iteration 开始判断。
+中位数还能降低后续单次抖动对基线的影响；默认收集 5 轮并使用第 2～5 轮，自动模式下
+warmup 必须至少为 2。显式设置预期时间会覆盖自动基线，并维持原来的 warmup 跳过语义。
+
+X1W Kimi 的 `train()` 使用模块局部 `musa_patch.training.train_step()`，平台适配器也会
+包装这个实际调用入口。只有 global rank 0 使用 `time.perf_counter_ns()` 记录主机墙钟
+耗时；不插入 accelerator Event、collective、barrier 或新的 `synchronize()`。
 
 当前 X1W 循环在 `train_step()` 前后已经调用 `torch.musa.synchronize()`。适配器在
 module-local `train_step` 入口开始，在现有 post-step synchronize 返回后结束并立即通过
@@ -642,8 +671,8 @@ slow          = overrun_ratio >= configured_overrun_ratio
 ```
 
 例如理论值 26000 ms、允许超出 0.80 时，实际值必须达到 46800 ms 才进入慢迭代
-状态。理论值配置在训练任务而不是 Analyzer 上，因此同一个 Analyzer 能同时接收
-不同模型和 JOB_ID。
+状态。理论值由训练进程显式配置或自动学习，而不是配置在 Analyzer 上，因此同一个
+Analyzer 能同时接收不同模型和 JOB_ID。
 
 Analyzer 还按 JOB 维护 iteration 慢速 streak；默认
 `required_slow_iterations=5`，只有 iteration ID 严格连续且每轮都满足 slow 判定时才累加。
@@ -659,33 +688,50 @@ rank 相对检测与作业影响采用以下组合：
 | 连续严重变慢且 streak 已满 | 有 | 输出 slowdown，附按投影解释度排序的 Top-K |
 | 连续严重变慢且 streak 已满 | 无 | 输出 slowdown，标记未定位并提示排查通信、数据和 optimizer |
 
-Analyzer 会为同一 `JOB_ID + iteration_id` 暂存 timing 和候选，允许两类 UDP 记录乱序
-到达。连续慢轮数达到门槛后，当前 iteration 默认等待 5 秒再通知，使对应 cohort 有时间
-finalize。timing/slowdown JSON 与钉钉正文都会携带当前连续数和要求值。
-候选不要求已经形成 NodeAlert；所有 ratio 大于 1 的样本都可进入 Top-K。
-`high_confidence=true` 表示统计信号通过 peer/temporal/absolute/streak 门槛，但不再
-直接等同于慢迭代根因。Analyzer 将采样点的单次额外耗时乘以
+Analyzer 会为同一 `JOB_ID + iteration_id` 暂存 timing 和受影响 rank 条目，允许两类 UDP
+记录乱序到达。连续慢轮数达到门槛后，当前 iteration 默认等待 5 秒再通知，使对应 cohort
+有时间 finalize。timing/slowdown JSON 与钉钉正文都会携带当前连续数和要求值。
+条目不要求已经形成 NodeAlert；所有 ratio 大于 1 的样本都可进入 Top-K。每项携带
+`attribution_role`、`attribution_scope`，pairwise 模式额外携带 `pair_peer`。
+`high_confidence=true` 表示统计信号通过 peer/temporal/absolute/streak 门槛；
+它和解释度都不直接证明故障源。Analyzer 将采样点的单次额外耗时乘以
 `max(num_microbatches, 1)` 得到 `projected_iteration_excess_ms`，并计算：
 
 ```text
-explanation_ratio = projected_iteration_excess_ms /
-                    max(actual_iteration_ms - expected_iteration_ms, epsilon)
-causal_confidence  = high_confidence &&
+explanation_ratio  = projected_iteration_excess_ms /
+                     max(actual_iteration_ms - expected_iteration_ms, epsilon)
+impact_confidence  = high_confidence &&
                      explanation_ratio >= min_explanation_ratio
 ```
 
-slowdown JSON 同时输出 `signal_confidence_candidates`、
-`causal_confidence_candidates` 和最大解释度。为兼容既有消费者，原有
-`high_confidence_candidates` 继续等于统计信号高置信度数量；钉钉定位结论只把
-`causal_confidence=true` 视为有解释力的根因候选。
-单位工作量候选的估算额外耗时为
-`elapsed_ms - comparison_baseline * work_units`，原始耗时模式为
-`elapsed_ms - comparison_baseline`。
+slowdown JSON 输出 `signal_confidence_candidates`、`impact_confidence_candidates` 和最大
+解释度。`high_confidence_candidates` 继续等于统计信号高置信度数量；为兼容既有消费者，
+`causal_confidence` 与 `causal_confidence_candidates` 保留为 impact 字段的同值别名。
+钉钉只使用“受影响 rank”“高解释度关联”和 `impact_confidence`，不再称为根因候选。
+单位工作量条目的估算额外耗时为 `elapsed_ms - comparison_baseline * work_units`，
+原始耗时模式为 `elapsed_ms - comparison_baseline`。
 
-未设置理论迭代时间时不安装计时 hook，NodeAlert 保持原来的直接通知行为。iteration
-状态同样具有 TTL 和硬容量上限；stats 的 `iteration_gate` 给出正常/慢迭代、候选抑制和
+未设置理论迭代时间、但设置了 overrun ratio 或 warmup 时，会安装计时 hook 并自动学习
+基线；三个 iteration 变量全空或配置非法时，hook 停用，NodeAlert 保持原来的直接通知
+行为。iteration 状态同样具有 TTL
+和硬容量上限；stats 的 `iteration_gate` 给出正常/慢迭代、候选抑制和
 有/无高置信度定位的通知计数。`train_step()` 计时覆盖 forward、backward 和 optimizer，
 不包含其外部的 evaluation、checkpoint 保存或日志处理。
+
+当 Analyzer 配置 `--suppressed-anomaly-log` 时，统计信号已经形成 episode、但
+iteration 未达到慢阈值的 hook 候选会写入独立 JSONL。事件名为
+`straggler_hook_anomaly_suppressed`，抑制原因为
+`iteration_below_threshold`。只有 episode 首次确认的候选会写入；同一 iteration
+按 `hostname + global_rank + region` 去重并保留更强候选，数量受
+`--suppressed-anomaly-max-candidates-per-iteration` 限制。timing 与候选的 UDP
+到达顺序不影响结果；慢 iteration 会清除待写候选，避免与正式 slowdown 重复落盘。
+
+该文件使用追加 JSONL，并在写入下一行会超过
+`--suppressed-anomaly-max-bytes` 时轮转为 `.1`、`.2` 等备份，最多保留
+`--suppressed-anomaly-retained-files` 个。stats 中
+`hook_anomalies_recorded`、`hook_anomalies_write_failed`、
+`hook_anomalies_dropped_capacity` 和 `hook_anomaly_log_rotations`
+分别反映写入、失败、容量丢弃和轮转次数。日志写失败会记录到 stderr，但不会中止检测。
 
 ## 12. 11904 卡拓扑计算
 
@@ -796,9 +842,9 @@ python -m megatron_straggler_patch.launcher \
 | `MCORE_STRAGGLER_QUEUE_CAPACITY` | `32` | 32–128 | rank pending Event 上限 |
 | `MCORE_STRAGGLER_SAMPLE_EVERY_WINDOWS` | `1` | 先 1 后调高 | 采样窗口步长 |
 | `MCORE_STRAGGLER_EVENT_TIMEOUT_SECONDS` | `30` | 大于最长正常 step | Event 等待超时 |
-| `MCORE_STRAGGLER_EXPECTED_ITERATION_MS` | 空 | 按稳定训练基线设置 | 理论 `train_step()` 时间，单位 ms；7 秒填写 `7000`；设置后启用迭代门控 |
-| `MCORE_STRAGGLER_ITERATION_OVERRUN_RATIO` | `0.80` | 按业务容忍度设置 | 允许相对理论值超出的比例 |
-| `MCORE_STRAGGLER_ITERATION_WARMUP` | `5` | 覆盖启动抖动 | 跳过的初始 iteration 数 |
+| `MCORE_STRAGGLER_EXPECTED_ITERATION_MS` | 空 | 自动模式留空 | 固定 `train_step()` 毫秒值；留空且另两项至少设置一项时自动学习，7 秒填写 `7000` |
+| `MCORE_STRAGGLER_ITERATION_OVERRUN_RATIO` | 启用后 `0.80` | 按业务容忍度设置 | 允许相对理论值超出的比例；可单独设置以启用自动模式 |
+| `MCORE_STRAGGLER_ITERATION_WARMUP` | 启用后 `5` | 5 或更高 | 自动模式总校准轮数，首轮丢弃、其余取中位数；最小为 2；显式模式下为跳过轮数 |
 | `MCORE_STRAGGLER_COMPAT_CONTEXT_REGION` | 空 | 通常不要设置 | 恢复包含通信的旧 context 计时 |
 | `MCORE_STRAGGLER_EXTRA_HOOKS` | 空 | 谨慎使用 | JSON 额外 hook 配置 |
 
@@ -834,7 +880,7 @@ python -m megatron_straggler_patch.launcher \
 | `--temporal-min-samples` | 8 | 启用传输 self/peer 时序判定所需基线样本数 |
 | `--temporal-z-threshold` | 5.0 | 传输 self 和 peer log-ratio 历史 robust-z 门槛，同时用于动态 excess MAD 倍数 |
 | `--episode-recovery-windows` | 3 | 激活 episode 关闭前所需连续干净观测数 |
-| `--min-explanation-ratio` | 0.05 | 候选成为慢迭代因果高置信度所需最低解释比例 |
+| `--min-explanation-ratio` | 0.05 | 受影响 rank 成为慢迭代高解释度关联所需最低比例 |
 | `--debug-records` | false | 输出每条有效原始 rank 记录；仅用于短时诊断 |
 | `--max-pending-cohorts` | 50000 | 未完成 cohort 硬上限 |
 | `--max-finalized-tombstones` | 250000 | finalized 墓碑硬上限 |
@@ -849,6 +895,10 @@ python -m megatron_straggler_patch.launcher \
 | `--iteration-correlation-wait-ms` | 5000 | 慢 iteration 等待候选乱序到达的时间 |
 | `--required-slow-iterations` | 5 | 同一 JOB 严格连续慢 iteration 的告警门槛 |
 | `--iteration-top-k` | 3 | slowdown 告警最多携带的候选数 |
+| `--suppressed-anomaly-log` | 未启用 | 被正常 iteration 门控抑制的 hook episode 独立 JSONL 路径 |
+| `--suppressed-anomaly-max-bytes` | 67108864 | 活跃 JSONL 的轮转上限（字节） |
+| `--suppressed-anomaly-retained-files` | 5 | 最多保留的轮转备份数 |
+| `--suppressed-anomaly-max-candidates-per-iteration` | 64 | 每个正常 iteration 最多写入的去重候选数 |
 
 应保证 `required_bad_windows <= history_windows`、
 `temporal_min_samples <= temporal_baseline_windows`，否则 Analyzer 启动失败。
@@ -962,10 +1012,13 @@ job 级通知，带实际/理论耗时、超出比例和 Top-K hostname/rank/reg
 
 发送路径与检测路径隔离：检测线程只向 256 条有界 Tokio channel 执行非阻塞
 `try_send`，HTTP 由单独 worker 处理；队列满或 worker 关闭时只丢通知，不丢 JSON
-告警，也不回压 Agent/训练。HTTP 请求超时 10 秒，失败最多再重试两次，退避为
-500 ms 和 1500 ms。旧 NodeAlert 按
-`(JOB_ID, hostname, global_rank, region, alert_type)` 冷却，iteration slowdown 按
-`JOB_ID` 冷却。可用以下变量调整，设为 0 可关闭冷却：
+告警，也不回压 Agent/训练。每轮 HTTP 请求单次超时 10 秒，失败最多再重试两次，
+轮内退避为 500 ms 和 1500 ms。整轮失败后消息仍保留在 worker 中，轮间按 5 秒开始
+指数退避并封顶 60 秒，直到同一消息发送成功。worker 使用 FIFO，因此当前消息恢复前，
+后续不同 key 的已入队消息会等待；同 key 在 pending 期间不会重复入队。
+
+旧 NodeAlert 按 `(JOB_ID, hostname, global_rank, region, alert_type)` 冷却，iteration slowdown
+按 `JOB_ID` 冷却。可用以下变量调整，设为 0 可关闭冷却：
 
 ```bash
 export STRAGGLER_DINGTALK_WEBHOOK='https://oapi.dingtalk.com/robot/send?access_token=<secret>'
@@ -973,11 +1026,14 @@ export STRAGGLER_DINGTALK_COOLDOWN_SECONDS=300
 ```
 
 `straggler_analyzer_stats.dingtalk` 提供 `enabled`、`enqueued`、`sent`、`failed`、
-`suppressed_cooldown`、`dropped_queue_full`、`dropped_queue_closed`。应重点监控
-`failed` 和两个 `dropped_*` 是否增长；`enqueued - sent - failed` 可近似观察队列中及
-正在发送的数量，`suppressed_cooldown` 是入队前单独统计的抑制量。若初次发送及两次
-退避重试全部失败，worker 会释放该通知的 cooldown reservation，使相同告警 key 的
-下一条通知可立即入队；发送成功时 reservation 才会继续承担正常的 cooldown 抑制。
+`recovered_after_retry`、`pending_delivery`、`suppressed_cooldown`、
+`suppressed_pending`、`dropped_queue_full`、`dropped_queue_closed`。`failed`
+累计“耗尽三次 HTTP 请求”的失败轮数，不再表示消息永久失败；`recovered_after_retry`
+表示经历过失败后最终补发成功的消息数，`pending_delivery` 是正在重试或排队的条数。
+`suppressed_pending` 表示 cooldown 已过或关闭、但相同 key 仍待发送而被合并的次数。
+
+可靠补发仅覆盖已被 channel 接纳且 Analyzer 进程仍存活的消息；它不是磁盘 outbox。
+进程重启不会恢复内存队列，队列已满时的新通知仍会被丢弃并计入 `dropped_queue_full`。
 
 告警解释顺序：
 
@@ -997,7 +1053,7 @@ export STRAGGLER_DINGTALK_COOLDOWN_SECONDS=300
 | `local_expert_compute` 单位工作量回退增长 | 某些 rank 上报 `work_units=0` | 检查 token 工作量提取与 hook 输入 |
 | Agent 拒绝 socket 路径 | 路径已被普通文件/符号链接占用 | 检查配置，不要手工强删未知文件 |
 | 不产生连续告警 | `required_bad_windows` 太高或历史容量太小 | 检查两个参数及正常窗口是否中断 streak |
-| 没有 iteration timing | 未配置理论值、实际 train_step 入口未包装、rank0 UDS 丢包 | 检查三个 iteration 环境变量、capability 中 Megatron/X1W train_step 状态和 rank0 stats |
+| 没有 iteration timing | 尚未完成自动 warmup、实际 train_step 入口未包装、rank0 UDS 丢包 | 检查 warmup 设置、capability 中 Megatron/X1W train_step 状态和 rank0 stats |
 | slowdown 无 rank 候选 | 瓶颈可能在通信、数据、optimizer，或计算 cohort 尚未完成 | 检查 Top-K 等待时间、覆盖率及外部遥测 |
 | CUDA Graph 下无 compute 指标 | replay 不再执行 Python wrapper | 改用 graph 内 Event 或 graph 外稳定边界 |
 | Event timeout 增长 | step 太长、设备异常或 report 推进不足 | 调大超时并检查设备与训练进度 |

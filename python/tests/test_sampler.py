@@ -203,6 +203,62 @@ class TestAsyncEventSampler(unittest.TestCase):
         finally:
             sampler.close()
 
+    def test_iteration_wall_time_learns_median_baseline_after_warmup(self):
+        sink = MemorySink()
+        provider = FakeProvider()
+        topology = Topology("job", "node", 0, 0, 0, 0, 0, "layout")
+        sampler = AsyncEventSampler(
+            provider,
+            sink,
+            topology,
+            iteration_timing=IterationTimingConfig(None, 0.3, 4),
+        )
+        try:
+            self.assertFalse(sampler.report_iteration(100, 5_000.0))
+            self.assertFalse(sampler.report_iteration(101, 100.0))
+            self.assertFalse(sampler.report_iteration(102, 900.0))
+            self.assertFalse(sampler.report_iteration(103, 110.0))
+            self.assertEqual(sampler.expected_iteration_ms, 110.0)
+            self.assertEqual(sink.payloads, [])
+
+            self.assertTrue(sampler.report_iteration(104, 150.0))
+            record = json.loads(sink.payloads[0])
+            self.assertEqual(record["iteration_id"], 104)
+            self.assertEqual(record["expected_iteration_ms"], 110.0)
+            self.assertEqual(record["iteration_overrun_ratio"], 0.3)
+            self.assertEqual(record["iteration_warmup"], 4)
+            stats = sampler.stats_snapshot()["iteration_wall_time"]
+            self.assertEqual(stats["baseline_samples"], 3)
+            self.assertEqual(stats["baseline_samples_skipped"], 1)
+            self.assertEqual(stats["baseline_learned"], 1)
+        finally:
+            sampler.close()
+
+    def test_automatic_warmup_marks_non_timing_records_for_iteration_gate(self):
+        sink = MemorySink()
+        provider = FakeProvider()
+        topology = Topology("job", "node", 1, 1, 0, 0, 0, "layout")
+        sampler = AsyncEventSampler(
+            provider,
+            sink,
+            topology,
+            iteration_timing=IterationTimingConfig(None, 0.3, 5),
+        )
+        try:
+            ticket = sampler.claim("optimizer_d2h")
+            self.assertIsNotNone(ticket)
+            with sampler.measure(ticket, 10):
+                pass
+            sampler.advance_window()
+            wait_for_payloads(sink, 1)
+
+            record = json.loads(sink.payloads[0])
+            self.assertNotIn("expected_iteration_ms", record)
+            self.assertEqual(record["iteration_overrun_ratio"], 0.3)
+            self.assertEqual(record["iteration_warmup"], 5)
+        finally:
+            sampler.close()
+
     def test_sampling_stride_does_not_skip_microbatch_targets(self):
         sampler, sink = self.make_strided_sampler(sample_every_windows=2)
         try:
