@@ -533,14 +533,14 @@ H2D/D2H：effective_ratio_threshold = transfer_ratio_threshold（默认 2.0）
 其他区域：effective_ratio_threshold = ratio_threshold（默认 1.30）
 ```
 
-`pairwise_ratio` 的告警与慢迭代候选携带 `pair_peer`。钉钉慢迭代告警以两张 Markdown
-表分别展示身份与判定数据：身份表包含受影响 rank、global/local/PP/EP/expert-DP rank、
-hostname、`host_ip` 及 peer；判定表包含 region、scope、ratio、额外耗时、解释度、坏窗口
-和 signal/impact 置信度。单项 NodeAlert 以受影响 rank 与 pair peer 两行表格展示。
+`pairwise_ratio` 的告警与慢迭代候选携带 `pair_peer`。钉钉慢迭代告警以纵向 Markdown
+文字块展示身份与判定数据：每个候选包含受影响 rank、global/local/PP/EP/expert-DP rank、
+hostname、`host_ip`、peer、region、scope、ratio、额外耗时、解释度、坏窗口以及
+signal/impact 置信度。单项 NodeAlert 分为受影响 rank 与 pair peer 两个文字段落。
 median/MAD cohort 没有唯一 pair，因此 `pair_peer` 为空或省略，并在钉钉中显示“无固定 pair”。
 `host_ip` 由 Analyzer 以 UDP 数据报源地址覆盖填充；它是
 Analyzer 实际观察到的源 IP，在 NAT 或代理环境下不保证等于物理机管理 IP。
-表格采用标准管道语法；客户端不支持表格渲染时仍可按 `|` 分隔阅读，且不使用 emoji 箭头。
+正文不使用表格、图片或 emoji 箭头，保证不同钉钉客户端都能直接阅读、搜索和复制。
 
 ### 设备计算退化融合
 

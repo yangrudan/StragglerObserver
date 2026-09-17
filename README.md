@@ -360,13 +360,13 @@ export MCORE_STRAGGLER_EXTRA_HOOKS='[
 | `direct_transfer_observation` | 名称含 H2D/D2H 的 region | 直接测到该调用变慢；外部竞争进程本身不在采集范围内 |
 | `region_observation` | 自定义 region | 取决于 hook 是否包含通信、wait 或同步 |
 
-DP2 的 `pairwise_ratio` 会同时输出 `pair_peer`。钉钉慢迭代告警使用“受影响 rank / Pair”
-和“判定明细”两张 Markdown 表，显示受影响 rank、节点、IP、拓扑 rank、peer、ratio、额外耗时、
-解释度与置信度；单项 NodeAlert 使用受影响 rank 与 pair peer 两行表格。更大 cohort 使用
-median/MAD，没有唯一 pair，因此表格明确显示“无固定 pair”，不会伪造配对。`host_ip` 由
+DP2 的 `pairwise_ratio` 会同时输出 `pair_peer`。钉钉慢迭代告警使用适合聊天框阅读的
+纵向 Markdown 文字块：每个候选单独显示受影响 rank、节点、IP、拓扑 rank、peer、ratio、
+额外耗时、解释度与置信度；单项 NodeAlert 分别显示受影响 rank 与 pair peer。更大 cohort
+使用 median/MAD，没有唯一 pair，因此文字中明确显示“无固定 pair”，不会伪造配对。`host_ip` 由
 Analyzer 接收 UDP 数据报时读取源地址并覆盖填充，不依赖 hostname DNS；在 NAT/代理网络下
 它表示 Analyzer 实际看到的源 IP。
-表格使用标准管道语法；不支持表格渲染的客户端仍可按 `|` 分隔阅读，不包含 emoji 箭头。
+告警正文不使用 Markdown 表格、图片或 emoji 箭头，便于在桌面端与移动端直接阅读、搜索和复制。
 
 大于两个样本的 cohort 需同时满足相对中位数倍率、MAD robust-z 和连续窗口
 次数。DP2 使用 peer ratio。H2D/D2H 默认只分析单次工作量不小于

@@ -101,11 +101,12 @@ This can multiply `analyzer.log` volume and adds serialization/stdout work to th
 disable it after collecting a short diagnostic interval.
 
 All ranked alert entries mean **affected rank**, not proven fault source. DP2 pairwise output carries
-`pair_peer`. DingTalk payloads use standard Markdown pipe tables for the affected rank, node, IP, topology
-ranks, peer, ratio, projected excess time, explanation ratio, and signal/impact confidence.
+`pair_peer`. DingTalk payloads use one vertical Markdown text block per candidate for the affected rank,
+node, IP, topology ranks, peer, ratio, projected excess time, explanation ratio, and signal/impact confidence.
 `forward_device_span` and `iteration_device_span` are synchronization-coupled and may identify
 a waiter on the peer path. Larger median/MAD cohorts have no single fixed pair.
-Clients without table rendering still receive readable pipe-delimited text; no emoji arrow is used.
+The alert body uses no table, image, or emoji arrow, so it remains readable, searchable, and copyable
+across desktop and mobile clients.
 
 The separate suppressed-anomaly JSONL contains confirmed hook episode starts whose iteration
 stayed below the slowdown threshold. It does not trigger DingTalk, rotates at the configured size,

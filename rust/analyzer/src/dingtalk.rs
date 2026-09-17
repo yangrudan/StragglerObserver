@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Context, Result};
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
-use straggler_protocol::{NodeAlert, RankPeer};
+use straggler_protocol::NodeAlert;
 use tokio::sync::mpsc;
 use tokio::time;
 
@@ -480,7 +480,7 @@ fn build_node_payload(alert: &NodeAlert) -> DingTalkPayload {
         "### 发现受影响 rank".to_string(),
         String::new(),
         format!("- JOB_ID: `{}`", markdown_inline(&alert.job_id)),
-        node_rank_table(alert),
+        node_rank_text(alert),
         format!(
             "- 异常: `{}` / `{}`",
             markdown_inline(&alert.alert_type),
@@ -579,7 +579,7 @@ fn build_iteration_payload(alert: &IterationSlowdownAlert) -> DingTalkPayload {
             "- 弱相关受影响 rank: Top `{}`",
             alert.candidates.len()
         ));
-        lines.push(iteration_candidates_tables(&alert.candidates));
+        lines.push(iteration_candidates_text(&alert.candidates));
     } else {
         lines.push(format!(
             "- 影响定位: Top `{}` 受影响 rank，高解释度关联=`{}`, 统计信号高置信度=`{}`, 最大解释度=`{:.2}%`",
@@ -588,7 +588,7 @@ fn build_iteration_payload(alert: &IterationSlowdownAlert) -> DingTalkPayload {
             alert.signal_confidence_candidates,
             alert.max_candidate_explanation_ratio * 100.0,
         ));
-        lines.push(iteration_candidates_tables(&alert.candidates));
+        lines.push(iteration_candidates_text(&alert.candidates));
     }
     DingTalkPayload {
         msgtype: "markdown",
@@ -599,65 +599,67 @@ fn build_iteration_payload(alert: &IterationSlowdownAlert) -> DingTalkPayload {
     }
 }
 
-fn iteration_candidates_tables(candidates: &[IterationCandidate]) -> String {
-    let mut identities = vec![
-        "| # | 受影响 global/local | PP/EP/eDP | 节点 | IP | peer global/local | peer 节点 | peer IP |".to_string(),
-        "| ---: | --- | --- | --- | --- | --- | --- | --- |".to_string(),
-    ];
-    let mut decisions = vec![
-        "| # | region | scope | ratio | 单次额外(ms) | 投影额外(ms) | 解释度 | 坏窗口 | signal/impact |".to_string(),
-        "| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |".to_string(),
-    ];
-
-    for (index, candidate) in candidates.iter().enumerate() {
-        let (peer_rank, peer_hostname, peer_ip) = candidate.pair_peer.as_ref().map_or_else(
-            || ("-".to_string(), "无固定 pair".to_string(), "-".to_string()),
-            |peer| {
-                (
-                    format!("{} / {}", peer.global_rank, peer.local_rank),
-                    markdown_table_cell(&peer.hostname),
-                    markdown_table_cell(display_ip(&peer.host_ip)),
-                )
-            },
-        );
-        identities.push(format!(
-            "| {} | {} / {} | {} / {} / {} | {} | {} | {} | {} | {} |",
-            index + 1,
-            candidate.global_rank,
-            candidate.local_rank,
-            candidate.pp_rank,
-            candidate.ep_rank,
-            candidate.expert_dp_rank,
-            markdown_table_cell(&candidate.hostname),
-            markdown_table_cell(display_ip(&candidate.host_ip)),
-            peer_rank,
-            peer_hostname,
-            peer_ip,
-        ));
-        decisions.push(format!(
-            "| {} | {} | {} | {:.3} | {:.3} | {:.3} | {:.2}% | {} | {}/{} |",
-            index + 1,
-            markdown_table_cell(&candidate.region),
-            markdown_table_cell(attribution_scope_label(candidate.attribution_scope)),
-            candidate.ratio,
-            candidate.estimated_excess_ms,
-            candidate.projected_iteration_excess_ms,
-            candidate.explanation_ratio * 100.0,
-            candidate.bad_windows,
-            candidate.high_confidence,
-            candidate.impact_confidence,
-        ));
-    }
-
-    format!(
-        "#### 受影响 rank / Pair\n\n{}\n\n#### 判定明细\n\n{}",
-        identities.join("\n"),
-        decisions.join("\n"),
-    )
+fn iteration_candidates_text(candidates: &[IterationCandidate]) -> String {
+    candidates
+        .iter()
+        .enumerate()
+        .map(|(index, candidate)| iteration_candidate_text(index, candidate))
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
-struct RankTableEntry<'a> {
-    role: &'static str,
+fn iteration_candidate_text(index: usize, candidate: &IterationCandidate) -> String {
+    let peer = candidate.pair_peer.as_ref().map_or_else(
+        || "- Pair peer: 无固定 pair（median/MAD cohort）".to_string(),
+        |peer| {
+            format!(
+                "- Pair peer: global=`{}`, local=`{}`, 节点=`{}`, IP=`{}`",
+                peer.global_rank,
+                peer.local_rank,
+                markdown_inline(&peer.hostname),
+                markdown_inline(display_ip(&peer.host_ip)),
+            )
+        },
+    );
+    [
+        format!("#### 候选 #{}", index + 1),
+        format!(
+            "- 受影响 rank: global=`{}`, local=`{}`",
+            candidate.global_rank, candidate.local_rank
+        ),
+        format!(
+            "- 节点: `{}`, IP=`{}`",
+            markdown_inline(&candidate.hostname),
+            markdown_inline(display_ip(&candidate.host_ip)),
+        ),
+        format!(
+            "- 拓扑: PP=`{}`, EP=`{}`, expert-DP=`{}`",
+            candidate.pp_rank, candidate.ep_rank, candidate.expert_dp_rank,
+        ),
+        peer,
+        format!(
+            "- 观测: region=`{}`, scope=`{}`",
+            markdown_inline(&candidate.region),
+            markdown_inline(attribution_scope_label(candidate.attribution_scope)),
+        ),
+        format!(
+            "- 判定: ratio=`{:.3}`, 单次额外=`{:.3} ms`",
+            candidate.ratio, candidate.estimated_excess_ms,
+        ),
+        format!(
+            "- 迭代影响: 投影额外=`{:.3} ms`, 解释度=`{:.2}%`",
+            candidate.projected_iteration_excess_ms,
+            candidate.explanation_ratio * 100.0,
+        ),
+        format!(
+            "- 置信度: 连续坏窗口=`{}`, signal=`{}`, impact=`{}`",
+            candidate.bad_windows, candidate.high_confidence, candidate.impact_confidence,
+        ),
+    ]
+    .join("\n")
+}
+
+struct RankTextEntry<'a> {
     hostname: &'a str,
     host_ip: &'a str,
     global_rank: i64,
@@ -668,65 +670,57 @@ struct RankTableEntry<'a> {
     elapsed_ms: f64,
 }
 
-fn node_rank_table(alert: &NodeAlert) -> String {
-    rank_pair_table(
-        RankTableEntry {
-            role: "受影响",
-            hostname: &alert.hostname,
-            host_ip: &alert.host_ip,
-            global_rank: alert.global_rank,
-            local_rank: alert.local_rank,
-            pp_rank: alert.pp_rank,
-            ep_rank: alert.ep_rank,
-            expert_dp_rank: alert.expert_dp_rank,
-            elapsed_ms: alert.elapsed_ms,
-        },
-        alert.pair_peer.as_ref(),
-    )
-}
-
-fn rank_pair_table(affected: RankTableEntry<'_>, peer: Option<&RankPeer>) -> String {
-    let mut rows = vec![
-        "| 角色 | global/local | PP/EP/eDP | 节点 | IP | 耗时(ms) |".to_string(),
-        "| --- | --- | --- | --- | --- | ---: |".to_string(),
-        rank_table_row(&affected),
-    ];
-    if let Some(peer) = peer {
-        rows.push(rank_table_row(&RankTableEntry {
-            role: "pair peer",
-            hostname: &peer.hostname,
-            host_ip: &peer.host_ip,
-            global_rank: peer.global_rank,
-            local_rank: peer.local_rank,
-            pp_rank: peer.pp_rank,
-            ep_rank: peer.ep_rank,
-            expert_dp_rank: peer.expert_dp_rank,
-            elapsed_ms: peer.elapsed_ms,
-        }));
+fn node_rank_text(alert: &NodeAlert) -> String {
+    let affected = RankTextEntry {
+        hostname: &alert.hostname,
+        host_ip: &alert.host_ip,
+        global_rank: alert.global_rank,
+        local_rank: alert.local_rank,
+        pp_rank: alert.pp_rank,
+        ep_rank: alert.ep_rank,
+        expert_dp_rank: alert.expert_dp_rank,
+        elapsed_ms: alert.elapsed_ms,
+    };
+    let mut sections = vec![rank_text_section("受影响 rank", &affected)];
+    sections.push(if let Some(peer) = alert.pair_peer.as_ref() {
+        rank_text_section(
+            "Pair peer",
+            &RankTextEntry {
+                hostname: &peer.hostname,
+                host_ip: &peer.host_ip,
+                global_rank: peer.global_rank,
+                local_rank: peer.local_rank,
+                pp_rank: peer.pp_rank,
+                ep_rank: peer.ep_rank,
+                expert_dp_rank: peer.expert_dp_rank,
+                elapsed_ms: peer.elapsed_ms,
+            },
+        )
     } else {
-        rows.push(String::new());
-        rows.push("- Pair: `无固定 pair（median/MAD cohort）`".to_string());
-    }
-    rows.join("\n")
+        "#### Pair peer\n- 无固定 pair（median/MAD cohort）".to_string()
+    });
+    sections.join("\n\n")
 }
 
-fn rank_table_row(entry: &RankTableEntry<'_>) -> String {
-    format!(
-        "| {} | {} / {} | {} / {} / {} | {} | {} | {:.3} |",
-        entry.role,
-        entry.global_rank,
-        entry.local_rank,
-        entry.pp_rank,
-        entry.ep_rank,
-        entry.expert_dp_rank,
-        markdown_table_cell(entry.hostname),
-        markdown_table_cell(display_ip(entry.host_ip)),
-        entry.elapsed_ms,
-    )
-}
-
-fn markdown_table_cell(value: &str) -> String {
-    one_line(value).replace('|', "\\|").replace('`', "'")
+fn rank_text_section(title: &str, entry: &RankTextEntry<'_>) -> String {
+    [
+        format!("#### {title}"),
+        format!(
+            "- Rank: global=`{}`, local=`{}`",
+            entry.global_rank, entry.local_rank
+        ),
+        format!(
+            "- 节点: `{}`, IP=`{}`",
+            markdown_inline(entry.hostname),
+            markdown_inline(display_ip(entry.host_ip)),
+        ),
+        format!(
+            "- 拓扑: PP=`{}`, EP=`{}`, expert-DP=`{}`",
+            entry.pp_rank, entry.ep_rank, entry.expert_dp_rank,
+        ),
+        format!("- 耗时: `{:.3} ms`", entry.elapsed_ms),
+    ]
+    .join("\n")
 }
 
 fn attribution_scope_label(scope: &str) -> &str {
@@ -1037,18 +1031,25 @@ mod tests {
         assert!(payload.markdown.title.contains("发现"));
         assert!(payload.markdown.text.contains("发现受影响 rank"));
         assert!(payload.markdown.text.contains("JOB_ID: `job-123`"));
+        assert!(payload.markdown.text.contains("#### 受影响 rank"));
         assert!(payload
             .markdown
             .text
-            .contains("| 角色 | global/local | PP/EP/eDP | 节点 | IP | 耗时(ms) |"));
+            .contains("- Rank: global=`10`, local=`2`"));
         assert!(payload
             .markdown
             .text
-            .contains("| 受影响 | 10 / 2 | 0 / 1 / 1 | train-02 | 10.0.0.26 | 12.800 |"));
+            .contains("- 节点: `train-02`, IP=`10.0.0.26`"));
+        assert!(payload.markdown.text.contains("#### Pair peer"));
         assert!(payload
             .markdown
             .text
-            .contains("| pair peer | 2 / 2 | 0 / 1 / 0 | train-01 | 10.0.0.18 | 10.100 |"));
+            .contains("- Rank: global=`2`, local=`2`"));
+        assert!(payload
+            .markdown
+            .text
+            .contains("- 节点: `train-01`, IP=`10.0.0.18`"));
+        assert!(!payload.markdown.text.contains("| ---"));
         assert!(!payload.markdown.text.contains('\u{2194}'));
         assert!(!payload.markdown.text.contains("2194"));
         assert!(payload.markdown.text.contains("cohort 覆盖=`2/2`"));
@@ -1125,20 +1126,32 @@ mod tests {
         assert!(payload.markdown.title.contains("发现"));
         assert!(payload.markdown.text.contains("实际=`48200.000 ms`"));
         assert!(payload.markdown.text.contains("连续慢迭代: `3/3`"));
+        assert!(payload.markdown.text.contains("#### 候选 #1"));
         assert!(payload
             .markdown
             .text
-            .contains("| # | 受影响 global/local |"));
-        assert!(payload.markdown.text.contains(
-            "| 1 | 10 / 2 | 0 / 1 / 1 | train-02 | 10.0.0.26 | 2 / 2 | train-01 | 10.0.0.18 |"
-        ));
+            .contains("- 受影响 rank: global=`10`, local=`2`"));
         assert!(payload
             .markdown
             .text
-            .contains("| # | region | scope | ratio | 单次额外(ms) | 投影额外(ms) | 解释度 | 坏窗口 | signal/impact |"));
-        assert!(payload.markdown.text.contains(
-            "| 1 | local_expert_compute | 直接计算观测 | 1.250 | 2.700 | 10800.000 | 49.00% | 3 | true/true |"
-        ));
+            .contains("- Pair peer: global=`2`, local=`2`, 节点=`train-01`, IP=`10.0.0.18`"));
+        assert!(payload
+            .markdown
+            .text
+            .contains("- 观测: region=`local_expert_compute`, scope=`直接计算观测`"));
+        assert!(payload
+            .markdown
+            .text
+            .contains("- 判定: ratio=`1.250`, 单次额外=`2.700 ms`"));
+        assert!(payload
+            .markdown
+            .text
+            .contains("- 迭代影响: 投影额外=`10800.000 ms`, 解释度=`49.00%`"));
+        assert!(payload
+            .markdown
+            .text
+            .contains("- 置信度: 连续坏窗口=`3`, signal=`true`, impact=`true`"));
+        assert!(!payload.markdown.text.contains("| ---"));
         assert!(!payload.markdown.text.contains('\u{2194}'));
         assert!(!payload.markdown.text.contains("2194"));
     }
