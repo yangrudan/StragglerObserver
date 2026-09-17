@@ -533,11 +533,14 @@ H2D/D2H：effective_ratio_threshold = transfer_ratio_threshold（默认 2.0）
 其他区域：effective_ratio_threshold = ratio_threshold（默认 1.30）
 ```
 
-`pairwise_ratio` 的告警与慢迭代候选携带 `pair_peer`，与候选自身共同表达
-`受影响 rank ↔ peer rank`，两端包含 global/local/PP/EP/expert-DP rank、hostname、
-`host_ip`、elapsed 和 work units。median/MAD cohort 没有唯一 pair，因此 `pair_peer` 为空或省略，
-并在钉钉中显示“无固定 pair”。`host_ip` 由 Analyzer 以 UDP 数据报源地址覆盖填充；它是
+`pairwise_ratio` 的告警与慢迭代候选携带 `pair_peer`。钉钉慢迭代告警以两张 Markdown
+表分别展示身份与判定数据：身份表包含受影响 rank、global/local/PP/EP/expert-DP rank、
+hostname、`host_ip` 及 peer；判定表包含 region、scope、ratio、额外耗时、解释度、坏窗口
+和 signal/impact 置信度。单项 NodeAlert 以受影响 rank 与 pair peer 两行表格展示。
+median/MAD cohort 没有唯一 pair，因此 `pair_peer` 为空或省略，并在钉钉中显示“无固定 pair”。
+`host_ip` 由 Analyzer 以 UDP 数据报源地址覆盖填充；它是
 Analyzer 实际观察到的源 IP，在 NAT 或代理环境下不保证等于物理机管理 IP。
+表格采用标准管道语法；客户端不支持表格渲染时仍可按 `|` 分隔阅读，且不使用 emoji 箭头。
 
 ### 设备计算退化融合
 
@@ -1009,10 +1012,13 @@ job 级通知，带实际/理论耗时、超出比例和 Top-K hostname/rank/reg
 
 发送路径与检测路径隔离：检测线程只向 256 条有界 Tokio channel 执行非阻塞
 `try_send`，HTTP 由单独 worker 处理；队列满或 worker 关闭时只丢通知，不丢 JSON
-告警，也不回压 Agent/训练。HTTP 请求超时 10 秒，失败最多再重试两次，退避为
-500 ms 和 1500 ms。旧 NodeAlert 按
-`(JOB_ID, hostname, global_rank, region, alert_type)` 冷却，iteration slowdown 按
-`JOB_ID` 冷却。可用以下变量调整，设为 0 可关闭冷却：
+告警，也不回压 Agent/训练。每轮 HTTP 请求单次超时 10 秒，失败最多再重试两次，
+轮内退避为 500 ms 和 1500 ms。整轮失败后消息仍保留在 worker 中，轮间按 5 秒开始
+指数退避并封顶 60 秒，直到同一消息发送成功。worker 使用 FIFO，因此当前消息恢复前，
+后续不同 key 的已入队消息会等待；同 key 在 pending 期间不会重复入队。
+
+旧 NodeAlert 按 `(JOB_ID, hostname, global_rank, region, alert_type)` 冷却，iteration slowdown
+按 `JOB_ID` 冷却。可用以下变量调整，设为 0 可关闭冷却：
 
 ```bash
 export STRAGGLER_DINGTALK_WEBHOOK='https://oapi.dingtalk.com/robot/send?access_token=<secret>'
@@ -1020,11 +1026,14 @@ export STRAGGLER_DINGTALK_COOLDOWN_SECONDS=300
 ```
 
 `straggler_analyzer_stats.dingtalk` 提供 `enabled`、`enqueued`、`sent`、`failed`、
-`suppressed_cooldown`、`dropped_queue_full`、`dropped_queue_closed`。应重点监控
-`failed` 和两个 `dropped_*` 是否增长；`enqueued - sent - failed` 可近似观察队列中及
-正在发送的数量，`suppressed_cooldown` 是入队前单独统计的抑制量。若初次发送及两次
-退避重试全部失败，worker 会释放该通知的 cooldown reservation，使相同告警 key 的
-下一条通知可立即入队；发送成功时 reservation 才会继续承担正常的 cooldown 抑制。
+`recovered_after_retry`、`pending_delivery`、`suppressed_cooldown`、
+`suppressed_pending`、`dropped_queue_full`、`dropped_queue_closed`。`failed`
+累计“耗尽三次 HTTP 请求”的失败轮数，不再表示消息永久失败；`recovered_after_retry`
+表示经历过失败后最终补发成功的消息数，`pending_delivery` 是正在重试或排队的条数。
+`suppressed_pending` 表示 cooldown 已过或关闭、但相同 key 仍待发送而被合并的次数。
+
+可靠补发仅覆盖已被 channel 接纳且 Analyzer 进程仍存活的消息；它不是磁盘 outbox。
+进程重启不会恢复内存队列，队列已满时的新通知仍会被丢弃并计入 `dropped_queue_full`。
 
 告警解释顺序：
 

@@ -360,11 +360,13 @@ export MCORE_STRAGGLER_EXTRA_HOOKS='[
 | `direct_transfer_observation` | 名称含 H2D/D2H 的 region | 直接测到该调用变慢；外部竞争进程本身不在采集范围内 |
 | `region_observation` | 自定义 region | 取决于 hook 是否包含通信、wait 或同步 |
 
-DP2 的 `pairwise_ratio` 会同时输出 `pair_peer`，钉钉中显示
-`受影响 rank ↔ peer rank` 两端的 global rank、hostname 和 IP。更大 cohort 使用
-median/MAD，没有唯一 pair，因此明确显示“无固定 pair”，不会伪造配对。`host_ip` 由
+DP2 的 `pairwise_ratio` 会同时输出 `pair_peer`。钉钉慢迭代告警使用“受影响 rank / Pair”
+和“判定明细”两张 Markdown 表，显示受影响 rank、节点、IP、拓扑 rank、peer、ratio、额外耗时、
+解释度与置信度；单项 NodeAlert 使用受影响 rank 与 pair peer 两行表格。更大 cohort 使用
+median/MAD，没有唯一 pair，因此表格明确显示“无固定 pair”，不会伪造配对。`host_ip` 由
 Analyzer 接收 UDP 数据报时读取源地址并覆盖填充，不依赖 hostname DNS；在 NAT/代理网络下
 它表示 Analyzer 实际看到的源 IP。
+表格使用标准管道语法；不支持表格渲染的客户端仍可按 `|` 分隔阅读，不包含 emoji 箭头。
 
 大于两个样本的 cohort 需同时满足相对中位数倍率、MAD robust-z 和连续窗口
 次数。DP2 使用 peer ratio。H2D/D2H 默认只分析单次工作量不小于
@@ -525,10 +527,15 @@ rank 检测条件的 `NodeAlert` 直接通知。配置理论迭代时间后，ra
 
 HTTP 发送运行在独立 worker 中，Analyzer 检测主循环只做非阻塞 `try_send`。队列固定
 为 256 条；满时只丢弃通知，不影响 JSON 告警、指标接收或训练。单次请求超时 10 秒，
-失败后按 500 ms、1500 ms 退避重试。stats 的 `dingtalk` 对象会输出 `enabled`、
-`enqueued`、`sent`、`failed`、`suppressed_cooldown`、`dropped_queue_full` 和
-`dropped_queue_closed`。三次请求最终仍失败时会释放该通知的 cooldown reservation，
-同一告警 key 的后续通知可以立即重新入队；发送成功时才保留正常的 cooldown 抑制。
+每轮失败后按 500 ms、1500 ms 完成三次请求；整轮仍失败时不会丢弃已入队消息，而是按
+5、10、20、40、60 秒（封顶）继续下一轮，直到发送成功。待发送期间同 key 只保留一条，
+不会因 cooldown 到期重复堆积；成功后再从成功时间开始正常 cooldown。
+
+stats 的 `dingtalk` 对象会输出 `enabled`、`enqueued`、`sent`、`failed`、
+`recovered_after_retry`、`pending_delivery`、`suppressed_cooldown`、
+`suppressed_pending`、`dropped_queue_full` 和 `dropped_queue_closed`。`failed`
+表示耗尽三次 HTTP 请求的失败轮数，并非消息已永久丢弃。补发是进程内 FIFO 语义；
+Analyzer 重启不会恢复内存队列，队列满时尚未接纳的新通知仍会计入 `dropped_queue_full`。
 
 ## 性能与失效边界
 

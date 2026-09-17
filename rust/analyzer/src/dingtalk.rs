@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Context, Result};
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
-use straggler_protocol::NodeAlert;
+use straggler_protocol::{NodeAlert, RankPeer};
 use tokio::sync::mpsc;
 use tokio::time;
 
@@ -20,13 +20,24 @@ const QUEUE_CAPACITY: usize = 256;
 const MAX_COOLDOWN_KEYS: usize = 100_000;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(500), Duration::from_millis(1_500)];
+const DELIVERY_RETRY_INITIAL_DELAY: Duration = Duration::from_secs(5);
+const DELIVERY_RETRY_MAX_DELAY: Duration = Duration::from_secs(60);
+#[derive(Clone, Copy)]
+struct DeliveryRetryPolicy<'a> {
+    request_retry_delays: &'a [Duration],
+    initial_delay: Duration,
+    max_delay: Duration,
+}
 
 #[derive(Debug, Default)]
 struct DingTalkCounters {
     enqueued: AtomicU64,
     sent: AtomicU64,
     failed: AtomicU64,
+    recovered_after_retry: AtomicU64,
+    pending_delivery: AtomicU64,
     suppressed_cooldown: AtomicU64,
+    suppressed_pending: AtomicU64,
     dropped_queue_full: AtomicU64,
     dropped_queue_closed: AtomicU64,
 }
@@ -37,7 +48,10 @@ pub(crate) struct DingTalkCountersSnapshot {
     enqueued: u64,
     sent: u64,
     failed: u64,
+    recovered_after_retry: u64,
+    pending_delivery: u64,
     suppressed_cooldown: u64,
+    suppressed_pending: u64,
     dropped_queue_full: u64,
     dropped_queue_closed: u64,
 }
@@ -85,9 +99,11 @@ impl DingTalkNotifier {
             Arc::clone(&cooldown_state),
         ));
         eprintln!(
-            "straggler-analyzer dingtalk_enabled=true cooldown_seconds={} queue_capacity={}",
+            "straggler-analyzer dingtalk_enabled=true cooldown_seconds={} queue_capacity={} delivery_retry_initial_seconds={} delivery_retry_max_seconds={}",
             cooldown.as_secs(),
-            QUEUE_CAPACITY
+            QUEUE_CAPACITY,
+            DELIVERY_RETRY_INITIAL_DELAY.as_secs(),
+            DELIVERY_RETRY_MAX_DELAY.as_secs(),
         );
         Ok(Self {
             sender: Some(sender),
@@ -123,10 +139,11 @@ impl DingTalkNotifier {
             return;
         };
         let key = AlertKey::from(&notification);
+        let now = Instant::now();
         let mut reserved_at = None;
-        if self.cooldown > Duration::ZERO {
-            let now = Instant::now();
-            if let Ok(mut state) = self.cooldown_state.lock() {
+        let mut pending_reserved = false;
+        if let Ok(mut state) = self.cooldown_state.lock() {
+            if self.cooldown > Duration::ZERO {
                 if now.saturating_duration_since(state.last_cleanup) >= Duration::from_secs(60) {
                     let retention = self
                         .cooldown
@@ -145,10 +162,19 @@ impl DingTalkNotifier {
                         .fetch_add(1, Ordering::Relaxed);
                     return;
                 }
+            }
+            if state.pending.contains(&key) {
+                self.counters
+                    .suppressed_pending
+                    .fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            if self.cooldown > Duration::ZERO {
                 if state.last_enqueued.len() >= MAX_COOLDOWN_KEYS {
                     if let Some(oldest) = state
                         .last_enqueued
                         .iter()
+                        .filter(|(key, _)| !state.pending.contains(*key))
                         .min_by_key(|(_, enqueued_at)| **enqueued_at)
                         .map(|(key, _)| key.clone())
                     {
@@ -158,24 +184,46 @@ impl DingTalkNotifier {
                 state.last_enqueued.insert(key.clone(), now);
                 reserved_at = Some(now);
             }
+            state.pending.insert(key.clone());
+            pending_reserved = true;
         }
         let queued = QueuedNotification {
             notification,
             cooldown_key: key.clone(),
             cooldown_reserved_at: reserved_at,
+            pending_reserved,
         };
+        self.counters
+            .pending_delivery
+            .fetch_add(1, Ordering::Relaxed);
         match sender.try_send(queued) {
             Ok(()) => {
                 self.counters.enqueued.fetch_add(1, Ordering::Relaxed);
             }
             Err(mpsc::error::TrySendError::Full(_)) => {
-                release_cooldown_reservation(&self.cooldown_state, &key, reserved_at);
+                self.counters
+                    .pending_delivery
+                    .fetch_sub(1, Ordering::Relaxed);
+                release_enqueue_reservations(
+                    &self.cooldown_state,
+                    &key,
+                    reserved_at,
+                    pending_reserved,
+                );
                 self.counters
                     .dropped_queue_full
                     .fetch_add(1, Ordering::Relaxed);
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
-                release_cooldown_reservation(&self.cooldown_state, &key, reserved_at);
+                self.counters
+                    .pending_delivery
+                    .fetch_sub(1, Ordering::Relaxed);
+                release_enqueue_reservations(
+                    &self.cooldown_state,
+                    &key,
+                    reserved_at,
+                    pending_reserved,
+                );
                 self.counters
                     .dropped_queue_closed
                     .fetch_add(1, Ordering::Relaxed);
@@ -189,7 +237,10 @@ impl DingTalkNotifier {
             enqueued: self.counters.enqueued.load(Ordering::Relaxed),
             sent: self.counters.sent.load(Ordering::Relaxed),
             failed: self.counters.failed.load(Ordering::Relaxed),
+            recovered_after_retry: self.counters.recovered_after_retry.load(Ordering::Relaxed),
+            pending_delivery: self.counters.pending_delivery.load(Ordering::Relaxed),
             suppressed_cooldown: self.counters.suppressed_cooldown.load(Ordering::Relaxed),
+            suppressed_pending: self.counters.suppressed_pending.load(Ordering::Relaxed),
             dropped_queue_full: self.counters.dropped_queue_full.load(Ordering::Relaxed),
             dropped_queue_closed: self.counters.dropped_queue_closed.load(Ordering::Relaxed),
         }
@@ -207,6 +258,7 @@ struct QueuedNotification {
     notification: DingTalkNotification,
     cooldown_key: AlertKey,
     cooldown_reserved_at: Option<Instant>,
+    pending_reserved: bool,
 }
 
 impl DingTalkNotification {
@@ -260,6 +312,7 @@ impl From<&DingTalkNotification> for AlertKey {
 
 struct CooldownState {
     last_enqueued: HashMap<AlertKey, Instant>,
+    pending: HashSet<AlertKey>,
     last_cleanup: Instant,
 }
 
@@ -267,22 +320,42 @@ impl CooldownState {
     fn new() -> Self {
         Self {
             last_enqueued: HashMap::new(),
+            pending: HashSet::new(),
             last_cleanup: Instant::now(),
         }
     }
 }
 
-fn release_cooldown_reservation(
+fn release_enqueue_reservations(
     cooldown_state: &Mutex<CooldownState>,
     key: &AlertKey,
     reserved_at: Option<Instant>,
+    pending_reserved: bool,
 ) {
-    let Some(reserved_at) = reserved_at else {
-        return;
-    };
     if let Ok(mut state) = cooldown_state.lock() {
-        if state.last_enqueued.get(key) == Some(&reserved_at) {
-            state.last_enqueued.remove(key);
+        if pending_reserved {
+            state.pending.remove(key);
+        }
+        if let Some(reserved_at) = reserved_at {
+            if state.last_enqueued.get(key) == Some(&reserved_at) {
+                state.last_enqueued.remove(key);
+            }
+        }
+    }
+}
+
+fn complete_delivery_reservations(
+    cooldown_state: &Mutex<CooldownState>,
+    key: &AlertKey,
+    reserved_at: Option<Instant>,
+    pending_reserved: bool,
+) {
+    if let Ok(mut state) = cooldown_state.lock() {
+        if pending_reserved {
+            state.pending.remove(key);
+        }
+        if reserved_at.is_some() {
+            state.last_enqueued.insert(key.clone(), Instant::now());
         }
     }
 }
@@ -290,28 +363,82 @@ fn release_cooldown_reservation(
 async fn run_worker(
     client: Client,
     webhook: Url,
-    mut receiver: mpsc::Receiver<QueuedNotification>,
+    receiver: mpsc::Receiver<QueuedNotification>,
     counters: Arc<DingTalkCounters>,
     cooldown_state: Arc<Mutex<CooldownState>>,
 ) {
+    run_worker_with_policy(
+        client,
+        webhook,
+        receiver,
+        counters,
+        cooldown_state,
+        DeliveryRetryPolicy {
+            request_retry_delays: &RETRY_DELAYS,
+            initial_delay: DELIVERY_RETRY_INITIAL_DELAY,
+            max_delay: DELIVERY_RETRY_MAX_DELAY,
+        },
+    )
+    .await;
+}
+
+async fn run_worker_with_policy(
+    client: Client,
+    webhook: Url,
+    mut receiver: mpsc::Receiver<QueuedNotification>,
+    counters: Arc<DingTalkCounters>,
+    cooldown_state: Arc<Mutex<CooldownState>>,
+    retry_policy: DeliveryRetryPolicy<'_>,
+) {
     while let Some(queued) = receiver.recv().await {
         let payload = build_payload(&queued.notification);
-        match send_notification(&client, &webhook, &payload).await {
-            Ok(()) => {
-                counters.sent.fetch_add(1, Ordering::Relaxed);
-            }
-            Err(reason) => {
-                release_cooldown_reservation(
-                    &cooldown_state,
-                    &queued.cooldown_key,
-                    queued.cooldown_reserved_at,
-                );
-                counters.failed.fetch_add(1, Ordering::Relaxed);
-                eprintln!(
-                    "straggler-analyzer dingtalk_notification_failed {} reason={}",
-                    queued.notification.failure_context(),
-                    reason
-                );
+        let mut failed_rounds = 0_u64;
+        let mut retry_delay = retry_policy.initial_delay;
+        loop {
+            match send_notification(
+                &client,
+                &webhook,
+                &payload,
+                retry_policy.request_retry_delays,
+            )
+            .await
+            {
+                Ok(()) => {
+                    complete_delivery_reservations(
+                        &cooldown_state,
+                        &queued.cooldown_key,
+                        queued.cooldown_reserved_at,
+                        queued.pending_reserved,
+                    );
+                    counters.pending_delivery.fetch_sub(1, Ordering::Relaxed);
+                    counters.sent.fetch_add(1, Ordering::Relaxed);
+                    if failed_rounds > 0 {
+                        counters
+                            .recovered_after_retry
+                            .fetch_add(1, Ordering::Relaxed);
+                        eprintln!(
+                            "straggler-analyzer dingtalk_notification_sent_after_retry {} failed_rounds={}",
+                            queued.notification.failure_context(),
+                            failed_rounds,
+                        );
+                    }
+                    break;
+                }
+                Err(reason) => {
+                    failed_rounds = failed_rounds.saturating_add(1);
+                    counters.failed.fetch_add(1, Ordering::Relaxed);
+                    eprintln!(
+                        "straggler-analyzer dingtalk_notification_retrying {} failed_round={} retry_in_ms={} reason={}",
+                        queued.notification.failure_context(),
+                        failed_rounds,
+                        retry_delay.as_millis(),
+                        reason,
+                    );
+                    time::sleep(retry_delay).await;
+                    retry_delay = retry_delay
+                        .saturating_mul(2)
+                        .min(retry_policy.max_delay.max(retry_policy.initial_delay));
+                }
             }
         }
     }
@@ -353,18 +480,16 @@ fn build_node_payload(alert: &NodeAlert) -> DingTalkPayload {
         "### 发现受影响 rank".to_string(),
         String::new(),
         format!("- JOB_ID: `{}`", markdown_inline(&alert.job_id)),
-        format!(
-            "- 受影响 rank: 节点=`{}`, IP=`{}`, global=`{}`, local=`{}`, PP=`{}`, EP=`{}`, expert-DP=`{}`",
-            markdown_inline(&alert.hostname), display_ip(&alert.host_ip), alert.global_rank,
-            alert.local_rank, alert.pp_rank, alert.ep_rank, alert.expert_dp_rank
-        ),
-        format!("- Pair: {}", node_pair_description(alert)),
+        node_rank_table(alert),
         format!(
             "- 异常: `{}` / `{}`",
             markdown_inline(&alert.alert_type),
             markdown_inline(&alert.region)
         ),
-        format!("- 归因范围: `{}`", attribution_scope_label(&alert.attribution_scope)),
+        format!(
+            "- 归因范围: `{}`",
+            attribution_scope_label(&alert.attribution_scope)
+        ),
         format!(
             "- 分析: mode=`{}`, method=`{}`",
             markdown_inline(&alert.analysis_mode),
@@ -454,9 +579,7 @@ fn build_iteration_payload(alert: &IterationSlowdownAlert) -> DingTalkPayload {
             "- 弱相关受影响 rank: Top `{}`",
             alert.candidates.len()
         ));
-        for (index, candidate) in alert.candidates.iter().enumerate() {
-            lines.push(iteration_candidate_line(index, candidate));
-        }
+        lines.push(iteration_candidates_tables(&alert.candidates));
     } else {
         lines.push(format!(
             "- 影响定位: Top `{}` 受影响 rank，高解释度关联=`{}`, 统计信号高置信度=`{}`, 最大解释度=`{:.2}%`",
@@ -465,9 +588,7 @@ fn build_iteration_payload(alert: &IterationSlowdownAlert) -> DingTalkPayload {
             alert.signal_confidence_candidates,
             alert.max_candidate_explanation_ratio * 100.0,
         ));
-        for (index, candidate) in alert.candidates.iter().enumerate() {
-            lines.push(iteration_candidate_line(index, candidate));
-        }
+        lines.push(iteration_candidates_tables(&alert.candidates));
     }
     DingTalkPayload {
         msgtype: "markdown",
@@ -478,62 +599,134 @@ fn build_iteration_payload(alert: &IterationSlowdownAlert) -> DingTalkPayload {
     }
 }
 
-fn iteration_candidate_line(index: usize, candidate: &IterationCandidate) -> String {
+fn iteration_candidates_tables(candidates: &[IterationCandidate]) -> String {
+    let mut identities = vec![
+        "| # | 受影响 global/local | PP/EP/eDP | 节点 | IP | peer global/local | peer 节点 | peer IP |".to_string(),
+        "| ---: | --- | --- | --- | --- | --- | --- | --- |".to_string(),
+    ];
+    let mut decisions = vec![
+        "| # | region | scope | ratio | 单次额外(ms) | 投影额外(ms) | 解释度 | 坏窗口 | signal/impact |".to_string(),
+        "| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |".to_string(),
+    ];
+
+    for (index, candidate) in candidates.iter().enumerate() {
+        let (peer_rank, peer_hostname, peer_ip) = candidate.pair_peer.as_ref().map_or_else(
+            || ("-".to_string(), "无固定 pair".to_string(), "-".to_string()),
+            |peer| {
+                (
+                    format!("{} / {}", peer.global_rank, peer.local_rank),
+                    markdown_table_cell(&peer.hostname),
+                    markdown_table_cell(display_ip(&peer.host_ip)),
+                )
+            },
+        );
+        identities.push(format!(
+            "| {} | {} / {} | {} / {} / {} | {} | {} | {} | {} | {} |",
+            index + 1,
+            candidate.global_rank,
+            candidate.local_rank,
+            candidate.pp_rank,
+            candidate.ep_rank,
+            candidate.expert_dp_rank,
+            markdown_table_cell(&candidate.hostname),
+            markdown_table_cell(display_ip(&candidate.host_ip)),
+            peer_rank,
+            peer_hostname,
+            peer_ip,
+        ));
+        decisions.push(format!(
+            "| {} | {} | {} | {:.3} | {:.3} | {:.3} | {:.2}% | {} | {}/{} |",
+            index + 1,
+            markdown_table_cell(&candidate.region),
+            markdown_table_cell(attribution_scope_label(candidate.attribution_scope)),
+            candidate.ratio,
+            candidate.estimated_excess_ms,
+            candidate.projected_iteration_excess_ms,
+            candidate.explanation_ratio * 100.0,
+            candidate.bad_windows,
+            candidate.high_confidence,
+            candidate.impact_confidence,
+        ));
+    }
+
     format!(
-        "  {}. 受影响 rank: 节点=`{}`, IP=`{}`, global=`{}`, local=`{}`, PP=`{}`, EP=`{}`, expert-DP=`{}`, region=`{}`, scope=`{}`, pair={}, ratio=`{:.3}`, 单次额外=`{:.3} ms`, 投影迭代额外=`{:.3} ms`, 解释度=`{:.2}%`, 连续坏窗口=`{}`, signal_confidence=`{}`, impact_confidence=`{}`",
-        index + 1,
-        markdown_inline(&candidate.hostname),
-        display_ip(&candidate.host_ip),
-        candidate.global_rank,
-        candidate.local_rank,
-        candidate.pp_rank,
-        candidate.ep_rank,
-        candidate.expert_dp_rank,
-        markdown_inline(&candidate.region),
-        attribution_scope_label(candidate.attribution_scope),
-        candidate_pair_description(candidate),
-        candidate.ratio,
-        candidate.estimated_excess_ms,
-        candidate.projected_iteration_excess_ms,
-        candidate.explanation_ratio * 100.0,
-        candidate.bad_windows,
-        candidate.high_confidence,
-        candidate.impact_confidence,
+        "#### 受影响 rank / Pair\n\n{}\n\n#### 判定明细\n\n{}",
+        identities.join("\n"),
+        decisions.join("\n"),
     )
 }
 
-fn candidate_pair_description(candidate: &IterationCandidate) -> String {
-    candidate.pair_peer.as_ref().map_or_else(
-        || "`无固定 pair（median/MAD cohort）`".to_string(),
-        |peer| {
-            format!(
-                "`global {} ({} / {}) ↔ global {} ({} / {})`",
-                candidate.global_rank,
-                markdown_inline(&candidate.hostname),
-                display_ip(&candidate.host_ip),
-                peer.global_rank,
-                markdown_inline(&peer.hostname),
-                display_ip(&peer.host_ip),
-            )
+struct RankTableEntry<'a> {
+    role: &'static str,
+    hostname: &'a str,
+    host_ip: &'a str,
+    global_rank: i64,
+    local_rank: i32,
+    pp_rank: i32,
+    ep_rank: i32,
+    expert_dp_rank: i32,
+    elapsed_ms: f64,
+}
+
+fn node_rank_table(alert: &NodeAlert) -> String {
+    rank_pair_table(
+        RankTableEntry {
+            role: "受影响",
+            hostname: &alert.hostname,
+            host_ip: &alert.host_ip,
+            global_rank: alert.global_rank,
+            local_rank: alert.local_rank,
+            pp_rank: alert.pp_rank,
+            ep_rank: alert.ep_rank,
+            expert_dp_rank: alert.expert_dp_rank,
+            elapsed_ms: alert.elapsed_ms,
         },
+        alert.pair_peer.as_ref(),
     )
 }
 
-fn node_pair_description(alert: &NodeAlert) -> String {
-    alert.pair_peer.as_ref().map_or_else(
-        || "`无固定 pair（median/MAD cohort）`".to_string(),
-        |peer| {
-            format!(
-                "`global {} ({} / {}) ↔ global {} ({} / {})`",
-                alert.global_rank,
-                markdown_inline(&alert.hostname),
-                display_ip(&alert.host_ip),
-                peer.global_rank,
-                markdown_inline(&peer.hostname),
-                display_ip(&peer.host_ip),
-            )
-        },
+fn rank_pair_table(affected: RankTableEntry<'_>, peer: Option<&RankPeer>) -> String {
+    let mut rows = vec![
+        "| 角色 | global/local | PP/EP/eDP | 节点 | IP | 耗时(ms) |".to_string(),
+        "| --- | --- | --- | --- | --- | ---: |".to_string(),
+        rank_table_row(&affected),
+    ];
+    if let Some(peer) = peer {
+        rows.push(rank_table_row(&RankTableEntry {
+            role: "pair peer",
+            hostname: &peer.hostname,
+            host_ip: &peer.host_ip,
+            global_rank: peer.global_rank,
+            local_rank: peer.local_rank,
+            pp_rank: peer.pp_rank,
+            ep_rank: peer.ep_rank,
+            expert_dp_rank: peer.expert_dp_rank,
+            elapsed_ms: peer.elapsed_ms,
+        }));
+    } else {
+        rows.push(String::new());
+        rows.push("- Pair: `无固定 pair（median/MAD cohort）`".to_string());
+    }
+    rows.join("\n")
+}
+
+fn rank_table_row(entry: &RankTableEntry<'_>) -> String {
+    format!(
+        "| {} | {} / {} | {} / {} / {} | {} | {} | {:.3} |",
+        entry.role,
+        entry.global_rank,
+        entry.local_rank,
+        entry.pp_rank,
+        entry.ep_rank,
+        entry.expert_dp_rank,
+        markdown_table_cell(entry.hostname),
+        markdown_table_cell(display_ip(entry.host_ip)),
+        entry.elapsed_ms,
     )
+}
+
+fn markdown_table_cell(value: &str) -> String {
+    one_line(value).replace('|', "\\|").replace('`', "'")
 }
 
 fn attribution_scope_label(scope: &str) -> &str {
@@ -572,11 +765,12 @@ async fn send_notification(
     client: &Client,
     webhook: &Url,
     payload: &DingTalkPayload,
+    retry_delays: &[Duration],
 ) -> std::result::Result<(), String> {
     let mut last_error = "request was not attempted".to_string();
-    for attempt in 0..=RETRY_DELAYS.len() {
+    for attempt in 0..=retry_delays.len() {
         if attempt > 0 {
-            time::sleep(RETRY_DELAYS[attempt - 1]).await;
+            time::sleep(retry_delays[attempt - 1]).await;
         }
         let response = match client.post(webhook.clone()).json(payload).send().await {
             Ok(response) => response,
@@ -618,6 +812,8 @@ async fn send_notification(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
 
     fn alert() -> NodeAlert {
         NodeAlert {
@@ -729,23 +925,109 @@ mod tests {
     }
 
     #[test]
-    fn failed_send_releases_cooldown_reservation_for_next_alert() {
-        let (notifier, mut receiver) = notifier_with_capacity(2, Duration::from_secs(300));
+    fn pending_delivery_suppresses_duplicate_until_success() {
+        let (notifier, mut receiver) = notifier_with_capacity(2, Duration::ZERO);
         let alert = alert();
         notifier.enqueue(&alert);
 
-        let failed = receiver.try_recv().unwrap();
-        release_cooldown_reservation(
+        let pending = receiver.try_recv().unwrap();
+        notifier.enqueue(&alert);
+        let counters = notifier.snapshot();
+        assert_eq!(counters.enqueued, 1);
+        assert_eq!(counters.suppressed_pending, 1);
+        assert!(receiver.try_recv().is_err());
+
+        complete_delivery_reservations(
             &notifier.cooldown_state,
-            &failed.cooldown_key,
-            failed.cooldown_reserved_at,
+            &pending.cooldown_key,
+            pending.cooldown_reserved_at,
+            pending.pending_reserved,
         );
+        notifier
+            .counters
+            .pending_delivery
+            .fetch_sub(1, Ordering::Relaxed);
         notifier.enqueue(&alert);
 
         let counters = notifier.snapshot();
         assert_eq!(counters.enqueued, 2);
         assert_eq!(counters.suppressed_cooldown, 0);
         assert!(receiver.try_recv().is_ok());
+    }
+
+    #[tokio::test]
+    async fn worker_keeps_failed_message_and_sends_it_after_recovery() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for request_index in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(1)))
+                    .unwrap();
+                let mut request = [0_u8; 8192];
+                let _ = stream.read(&mut request);
+                let (status, body) = if request_index == 0 {
+                    ("500 Internal Server Error", "")
+                } else {
+                    ("200 OK", r#"{"errcode":0,"errmsg":"ok"}"#)
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+                stream.flush().unwrap();
+            }
+        });
+
+        let notification = DingTalkNotification::Node(Box::new(alert()));
+        let key = AlertKey::from(&notification);
+        let cooldown_state = Arc::new(Mutex::new(CooldownState::new()));
+        cooldown_state.lock().unwrap().pending.insert(key.clone());
+        let counters = Arc::new(DingTalkCounters::default());
+        counters.pending_delivery.store(1, Ordering::Relaxed);
+        let (sender, receiver) = mpsc::channel(1);
+        sender
+            .send(QueuedNotification {
+                notification,
+                cooldown_key: key.clone(),
+                cooldown_reserved_at: None,
+                pending_reserved: true,
+            })
+            .await
+            .unwrap();
+        drop(sender);
+
+        let client = Client::builder()
+            .timeout(Duration::from_secs(1))
+            .build()
+            .unwrap();
+        time::timeout(
+            Duration::from_secs(3),
+            run_worker_with_policy(
+                client,
+                Url::parse(&format!("http://{address}")).unwrap(),
+                receiver,
+                Arc::clone(&counters),
+                Arc::clone(&cooldown_state),
+                DeliveryRetryPolicy {
+                    request_retry_delays: &[],
+                    initial_delay: Duration::from_millis(1),
+                    max_delay: Duration::from_millis(1),
+                },
+            ),
+        )
+        .await
+        .expect("worker should deliver after the server recovers");
+        server.join().unwrap();
+
+        assert_eq!(counters.sent.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.failed.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.recovered_after_retry.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.pending_delivery.load(Ordering::Relaxed), 0);
+        assert!(!cooldown_state.lock().unwrap().pending.contains(&key));
     }
 
     #[test]
@@ -755,11 +1037,20 @@ mod tests {
         assert!(payload.markdown.title.contains("发现"));
         assert!(payload.markdown.text.contains("发现受影响 rank"));
         assert!(payload.markdown.text.contains("JOB_ID: `job-123`"));
-        assert!(payload.markdown.text.contains("IP=`10.0.0.26`"));
         assert!(payload
             .markdown
             .text
-            .contains("global 10 (train-02 / 10.0.0.26) ↔ global 2 (train-01 / 10.0.0.18)"));
+            .contains("| 角色 | global/local | PP/EP/eDP | 节点 | IP | 耗时(ms) |"));
+        assert!(payload
+            .markdown
+            .text
+            .contains("| 受影响 | 10 / 2 | 0 / 1 / 1 | train-02 | 10.0.0.26 | 12.800 |"));
+        assert!(payload
+            .markdown
+            .text
+            .contains("| pair peer | 2 / 2 | 0 / 1 / 0 | train-01 | 10.0.0.18 | 10.100 |"));
+        assert!(!payload.markdown.text.contains('\u{2194}'));
+        assert!(!payload.markdown.text.contains("2194"));
         assert!(payload.markdown.text.contains("cohort 覆盖=`2/2`"));
     }
 
@@ -834,16 +1125,22 @@ mod tests {
         assert!(payload.markdown.title.contains("发现"));
         assert!(payload.markdown.text.contains("实际=`48200.000 ms`"));
         assert!(payload.markdown.text.contains("连续慢迭代: `3/3`"));
-        assert!(payload.markdown.text.contains("受影响 rank"));
-        assert!(payload.markdown.text.contains("global=`10`"));
-        assert!(payload.markdown.text.contains("IP=`10.0.0.26`"));
         assert!(payload
             .markdown
             .text
-            .contains("global 10 (train-02 / 10.0.0.26) ↔ global 2 (train-01 / 10.0.0.18)"));
-        assert!(payload.markdown.text.contains("signal_confidence=`true`"));
-        assert!(payload.markdown.text.contains("impact_confidence=`true`"));
-        assert!(payload.markdown.text.contains("解释度=`49.00%`"));
+            .contains("| # | 受影响 global/local |"));
+        assert!(payload.markdown.text.contains(
+            "| 1 | 10 / 2 | 0 / 1 / 1 | train-02 | 10.0.0.26 | 2 / 2 | train-01 | 10.0.0.18 |"
+        ));
+        assert!(payload
+            .markdown
+            .text
+            .contains("| # | region | scope | ratio | 单次额外(ms) | 投影额外(ms) | 解释度 | 坏窗口 | signal/impact |"));
+        assert!(payload.markdown.text.contains(
+            "| 1 | local_expert_compute | 直接计算观测 | 1.250 | 2.700 | 10800.000 | 49.00% | 3 | true/true |"
+        ));
+        assert!(!payload.markdown.text.contains('\u{2194}'));
+        assert!(!payload.markdown.text.contains("2194"));
     }
 
     #[test]

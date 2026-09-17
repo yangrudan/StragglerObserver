@@ -101,17 +101,24 @@ This can multiply `analyzer.log` volume and adds serialization/stdout work to th
 disable it after collecting a short diagnostic interval.
 
 All ranked alert entries mean **affected rank**, not proven fault source. DP2 pairwise output carries
-`pair_peer`; DingTalk shows both endpoints as `affected rank ↔ peer rank`, including global rank,
-hostname, and IP. `forward_device_span` and `iteration_device_span` are synchronization-coupled and
-may identify a waiter on the peer path. Larger median/MAD cohorts have no single fixed pair.
+`pair_peer`. DingTalk payloads use standard Markdown pipe tables for the affected rank, node, IP, topology
+ranks, peer, ratio, projected excess time, explanation ratio, and signal/impact confidence.
+`forward_device_span` and `iteration_device_span` are synchronization-coupled and may identify
+a waiter on the peer path. Larger median/MAD cohorts have no single fixed pair.
+Clients without table rendering still receive readable pipe-delimited text; no emoji arrow is used.
 
 The separate suppressed-anomaly JSONL contains confirmed hook episode starts whose iteration
 stayed below the slowdown threshold. It does not trigger DingTalk, rotates at the configured size,
 and retains the configured number of numbered backups.
 
-DingTalk delivery runs in an asynchronous worker and makes at most three HTTP attempts. If all
-attempts fail, the worker releases that notification's cooldown reservation so a later alert with
-the same key can be enqueued immediately. Successful delivery keeps the normal cooldown behavior.
+DingTalk delivery runs in an asynchronous FIFO worker. Each delivery round makes at most three HTTP
+attempts. If a round fails, the accepted message remains pending and is retried after exponential
+backoff starting at 5 seconds and capped at 60 seconds, until delivery succeeds. A pending key is
+coalesced instead of being enqueued repeatedly; successful delivery starts its normal cooldown.
+Stats expose failed rounds, recovered messages, pending deliveries, and pending-key suppression.
+
+This retry guarantee is process-local: restarting Analyzer loses the in-memory queue, and a new
+notification can still be dropped when the bounded channel is full.
 
 To make rank-level detection auxiliary evidence for a job-level slowdown, set the
 following variables in the training container before sourcing the installer:
