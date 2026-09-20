@@ -19,12 +19,36 @@ from .sink import UnixDatagramSink
 logger = logging.getLogger(__name__)
 
 
+def _env_int(name: str, default: int) -> int:
+    """Parse an integer env var, falling back to ``default`` on a bad value."""
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        logger.warning("env %s=%r is not an integer; using %d", name, raw, default)
+        return default
+
+
+def _env_float(name: str, default: float) -> float:
+    """Parse a float env var, falling back to ``default`` on a bad value."""
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        logger.warning("env %s=%r is not a number; using %g", name, raw, default)
+        return default
+
+
 class StragglerDetector:
     """Singleton facade preserving Megatron's public StragglerDetector shape."""
 
-    _instance: "StragglerDetector | None" = None
+    _instance: StragglerDetector | None = None
 
-    def __new__(cls) -> "StragglerDetector":
+    def __new__(cls) -> StragglerDetector:
         if cls._instance is None:
             cls._instance = super().__new__(cls)
         return cls._instance
@@ -81,14 +105,14 @@ class StragglerDetector:
             provider,
             sink,
             topology,
-            queue_capacity=int(os.getenv("MCORE_STRAGGLER_QUEUE_CAPACITY", "32")),
-            sample_every_windows=int(os.getenv("MCORE_STRAGGLER_SAMPLE_EVERY_WINDOWS", "1")),
-            event_timeout_s=float(os.getenv("MCORE_STRAGGLER_EVENT_TIMEOUT_SECONDS", "30")),
+            queue_capacity=_env_int("MCORE_STRAGGLER_QUEUE_CAPACITY", 32),
+            sample_every_windows=_env_int("MCORE_STRAGGLER_SAMPLE_EVERY_WINDOWS", 1),
+            event_timeout_s=_env_float("MCORE_STRAGGLER_EVENT_TIMEOUT_SECONDS", 30.0),
             iteration_timing=iteration_timing,
         )
         self._enabled = bool(enabled)
         self._sampler.enabled = self._enabled
-        self._stats_every_windows = max(0, int(os.getenv("MCORE_STRAGGLER_STATS_EVERY_WINDOWS", "100")))
+        self._stats_every_windows = max(0, _env_int("MCORE_STRAGGLER_STATS_EVERY_WINDOWS", 100))
 
     @property
     def enabled(self) -> bool:
@@ -105,6 +129,18 @@ class StragglerDetector:
     @property
     def world_size(self) -> int:
         return self.world
+
+    @property
+    def accelerator(self) -> Any | None:
+        """The resolved accelerator module (torch.musa / torch.cuda), if any.
+
+        Stream-aware hooks use this instead of hardcoding ``torch.cuda`` so the
+        X1W MUSA platform follows the same path as CUDA.
+        """
+        sampler = self._sampler
+        if sampler is None:
+            return None
+        return getattr(sampler.provider, "accelerator", None)
 
     def enable(self) -> None:
         self._enabled = True
@@ -232,11 +268,11 @@ class StragglerDetector:
             self._local.compat_context = None
             ctx.__exit__(None, None, None)
 
-    def __call__(self, bdata: bool = False) -> "StragglerDetector":
+    def __call__(self, bdata: bool = False) -> StragglerDetector:
         self.bdata = bool(bdata)
         return self
 
-    def __enter__(self) -> "StragglerDetector":
+    def __enter__(self) -> StragglerDetector:
         self.start()
         return self
 

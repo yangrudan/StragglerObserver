@@ -2,17 +2,42 @@
 
 from __future__ import annotations
 
+import functools
 import inspect
 import json
+import os
 import socket
 import subprocess
 import sys
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
 from .device import TorchEventProvider
 
 
+def _git_probe_enabled() -> bool:
+    """Return whether this process should spawn git to resolve the revision.
+
+    Every training rank shares one Megatron checkout, so the revision is
+    identical across the job. Only the coordinator rank runs the subprocess;
+    the rest skip it to avoid a thundering herd of git invocations against
+    shared storage at job start. ``MCORE_STRAGGLER_SKIP_GIT_PROBE=1`` disables
+    the probe everywhere.
+    """
+    if os.getenv("MCORE_STRAGGLER_SKIP_GIT_PROBE", "").strip().lower() in {"1", "true", "yes", "on"}:
+        return False
+    for var in ("RANK", "SLURM_PROCID", "PMI_RANK"):
+        value = os.getenv(var, "").strip()
+        if value:
+            try:
+                return int(value) == 0
+            except ValueError:
+                pass
+    return True
+
+
+@functools.lru_cache(maxsize=1)
 def megatron_revision() -> dict[str, str | None]:
     """Resolve the imported Megatron checkout and exact Git revision when available."""
     try:
@@ -24,6 +49,8 @@ def megatron_revision() -> dict[str, str | None]:
     root = next((parent for parent in location.parents if (parent / ".git").exists()), None)
     if root is None:
         return {"root": str(location.parent), "revision": None}
+    if not _git_probe_enabled():
+        return {"root": str(root), "revision": None}
     try:
         result = subprocess.run(
             ["git", "-C", str(root), "rev-parse", "HEAD"],

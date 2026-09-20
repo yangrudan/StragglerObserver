@@ -28,8 +28,13 @@ class TorchEventProvider:
         self._accelerator = accelerator
         self.name = name
 
+    @property
+    def accelerator(self) -> Any:
+        """The resolved torch accelerator module (torch.musa or torch.cuda)."""
+        return self._accelerator
+
     @classmethod
-    def detect(cls) -> "TorchEventProvider | None":
+    def detect(cls) -> TorchEventProvider | None:
         try:
             import torch
         except ImportError:

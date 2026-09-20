@@ -16,6 +16,10 @@ megatron-straggler-x1w-launch = "megatron_straggler_patch.x1w_launcher:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+
 [tool.black]
 line-length = 119
 

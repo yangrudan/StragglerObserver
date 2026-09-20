@@ -1,5 +1,4 @@
 import contextlib
-import sys
 import types
 import unittest
 from unittest.mock import MagicMock, patch
@@ -63,8 +62,9 @@ class FakeCuda:
 
 
 class FakeDetector:
-    def __init__(self, calls):
+    def __init__(self, calls, accelerator=None):
         self.calls = calls
+        self.accelerator = accelerator
 
     def claim_region(self, region, require_execution_context=False):
         self.calls.append(("claim", region, require_execution_context))
@@ -181,13 +181,12 @@ class TestX1WMusaAdapter(unittest.TestCase):
         owner = HybridOptimizer()
         owner.cpu_optimizers = [optimizer]
         owner._h2d_stream = FakeStream(calls)
-        detector = FakeDetector(calls)
-        fake_torch = types.SimpleNamespace(cuda=FakeCuda(calls))
+        detector = FakeDetector(calls, accelerator=FakeCuda(calls))
 
         with patch(
             "megatron_straggler_patch.transfer_hooks.get_detector",
             return_value=detector,
-        ), patch.dict(sys.modules, {"torch": fake_torch}):
+        ):
             self.assertTrue(_wrap_optimizer_h2d_registration(HybridOptimizer))
             owner._register_param_copy_back_gpu_hook()
             self.assertEqual(len(optimizer.hooks), 3)
@@ -209,6 +208,62 @@ class TestX1WMusaAdapter(unittest.TestCase):
             ],
         )
         self.assertEqual(calls[-2], ("finish", "active", 38))
+
+    def test_optimizer_h2d_uses_detector_accelerator_not_hardcoded_cuda(self):
+        # The hook must follow the detector's resolved accelerator module so
+        # the X1W MUSA path (torch.musa) works instead of silently no-oping.
+        calls = []
+        optimizer = FakeOptimizer()
+
+        class HybridOptimizer:
+            def _register_param_copy_back_gpu_hook(self):
+                for sub_optimizer in self.cpu_optimizers:
+                    sub_optimizer.register_step_post_hook(lambda _optimizer, _args, _kwargs: calls.append(("copy",)))
+
+        owner = HybridOptimizer()
+        owner.cpu_optimizers = [optimizer]
+        owner._h2d_stream = FakeStream(calls)
+        # FakeCuda stands in for whichever module the provider resolved (musa/cuda).
+        detector = FakeDetector(calls, accelerator=FakeCuda(calls))
+
+        with patch(
+            "megatron_straggler_patch.transfer_hooks.get_detector",
+            return_value=detector,
+        ):
+            self.assertTrue(_wrap_optimizer_h2d_registration(HybridOptimizer))
+            owner._register_param_copy_back_gpu_hook()
+            for hook in optimizer.hooks:
+                hook(optimizer, (), {})
+
+        self.assertIn(("start", "ticket"), calls)
+        self.assertIn(("finish", "active", 38), calls)
+
+    def test_optimizer_h2d_skips_when_accelerator_unavailable(self):
+        calls = []
+        optimizer = FakeOptimizer()
+
+        class HybridOptimizer:
+            def _register_param_copy_back_gpu_hook(self):
+                for sub_optimizer in self.cpu_optimizers:
+                    sub_optimizer.register_step_post_hook(lambda _optimizer, _args, _kwargs: calls.append(("copy",)))
+
+        owner = HybridOptimizer()
+        owner.cpu_optimizers = [optimizer]
+        owner._h2d_stream = FakeStream(calls)
+        detector = FakeDetector(calls, accelerator=None)
+
+        with patch(
+            "megatron_straggler_patch.transfer_hooks.get_detector",
+            return_value=detector,
+        ):
+            self.assertTrue(_wrap_optimizer_h2d_registration(HybridOptimizer))
+            owner._register_param_copy_back_gpu_hook()
+            for hook in optimizer.hooks:
+                hook(optimizer, (), {})
+
+        self.assertNotIn(("claim", "optimizer_h2d", False), calls)
+        self.assertNotIn(("start", "ticket"), calls)
+        self.assertNotIn(("finish", "active", 38), calls)
 
     def test_checkpoint_wrapper_preserves_staticmethod(self):
         class Writer:

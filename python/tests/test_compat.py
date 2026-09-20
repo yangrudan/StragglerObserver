@@ -1,7 +1,8 @@
+import os
 import unittest
 from unittest.mock import MagicMock, patch
 
-from megatron_straggler_patch.compat import StragglerDetector
+from megatron_straggler_patch.compat import StragglerDetector, _env_float, _env_int
 
 
 class StragglerDetectorCompatibilityTest(unittest.TestCase):
@@ -86,12 +87,8 @@ class StragglerDetectorCompatibilityTest(unittest.TestCase):
         with patch("megatron_straggler_patch.compat.execution_scope") as scope:
             self.assertIs(detector.start_iteration_device_span(11), active)
 
-        scope.assert_called_once_with(
-            iteration_id=11, microbatch_id=0, num_microbatches=1, vp_stage=-1
-        )
-        detector._sampler.claim.assert_called_once_with(
-            "iteration_device_span", require_execution_context=True
-        )
+        scope.assert_called_once_with(iteration_id=11, microbatch_id=0, num_microbatches=1, vp_stage=-1)
+        detector._sampler.claim.assert_called_once_with("iteration_device_span", require_execution_context=True)
         detector.finish_iteration_device_span(active)
         detector._sampler.finish.assert_called_once_with(active, 0)
 
@@ -107,6 +104,20 @@ class StragglerDetectorCompatibilityTest(unittest.TestCase):
         detector._sampler.report_iteration.return_value = True
         self.assertTrue(detector.report_iteration(7, 48_000.0))
         detector._sampler.report_iteration.assert_called_once_with(7, 48_000.0)
+
+
+class EnvParsingTest(unittest.TestCase):
+    def test_env_int_falls_back_on_bad_value(self):
+        with patch.dict(os.environ, {"MCORE_STRAGGLER_QUEUE_CAPACITY": "not-an-int"}):
+            self.assertEqual(_env_int("MCORE_STRAGGLER_QUEUE_CAPACITY", 32), 32)
+
+    def test_env_int_parses_valid_value(self):
+        with patch.dict(os.environ, {"MCORE_STRAGGLER_QUEUE_CAPACITY": "64"}):
+            self.assertEqual(_env_int("MCORE_STRAGGLER_QUEUE_CAPACITY", 32), 64)
+
+    def test_env_float_falls_back_on_bad_value(self):
+        with patch.dict(os.environ, {"MCORE_STRAGGLER_EVENT_TIMEOUT_SECONDS": "x"}):
+            self.assertEqual(_env_float("MCORE_STRAGGLER_EVENT_TIMEOUT_SECONDS", 30.0), 30.0)
 
 
 if __name__ == "__main__":

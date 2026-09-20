@@ -233,15 +233,16 @@ def wrap_optimizer_h2d_registration(owner: type[Any]) -> bool:
 
         def start_h2d_sample(optimizer: Any, _args: Any, _kwargs: Any) -> None:
             detector = get_detector()
+            accelerator = detector.accelerator
+            if accelerator is None:
+                return
             ticket = detector.claim_region("optimizer_h2d", require_execution_context=False)
             if ticket is None:
                 return
             try:
-                import torch
-
                 stream = instance._h2d_stream
-                stream.wait_stream(torch.cuda.current_stream())
-                with torch.cuda.stream(stream):
+                stream.wait_stream(accelerator.current_stream())
+                with accelerator.stream(stream):
                     active = detector.start_claimed(ticket)
                 if active is not None:
                     active_samples[id(optimizer)] = active
@@ -253,9 +254,10 @@ def wrap_optimizer_h2d_registration(owner: type[Any]) -> bool:
             if active is None:
                 return
             try:
-                import torch
-
-                with torch.cuda.stream(instance._h2d_stream):
+                accelerator = get_detector().accelerator
+                if accelerator is None:
+                    return
+                with accelerator.stream(instance._h2d_stream):
                     get_detector().finish_claimed(active, optimizer_bytes(optimizer))
             except Exception:
                 return
@@ -270,7 +272,7 @@ def wrap_optimizer_h2d_registration(owner: type[Any]) -> bool:
 
     wrapped.__low_overhead_straggler_hook__ = True
     wrapped.__low_overhead_straggler_original__ = original
-    setattr(owner, "_register_param_copy_back_gpu_hook", wrapped)
+    owner._register_param_copy_back_gpu_hook = wrapped
     return True
 
 
