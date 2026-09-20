@@ -110,6 +110,7 @@ class TestX1WMusaAdapter(unittest.TestCase):
             synchronize_owner.synchronize()
 
         self.assertEqual(synchronize_owner.calls, 1)
+        detector.set_iteration_hook_active.assert_called_once_with(True)
         detector.start_iteration_device_span.assert_called_once_with(8)
         detector.finish_iteration_device_span.assert_called_once_with(
             detector.start_iteration_device_span.return_value
@@ -144,6 +145,7 @@ class TestX1WMusaAdapter(unittest.TestCase):
             detector.report_iteration.assert_not_called()
             synchronize_owner.synchronize()
 
+        detector.set_iteration_hook_active.assert_called_once_with(True)
         detector.report_iteration.assert_called_once_with(0, 100.0)
         detector.advance_iteration.assert_called_once_with(0)
 

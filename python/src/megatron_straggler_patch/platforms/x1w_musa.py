@@ -103,6 +103,7 @@ def _wrap_musa_iteration_timing(owner: Any, synchronize_owner: Any, config: Iter
     """Finish rank-zero iteration timing at X1W's existing post-step synchronization."""
     original = getattr(owner, "train_step")
     if getattr(original, "__low_overhead_straggler_musa_iteration_hook__", False):
+        get_detector().set_iteration_hook_active(True)
         return False
 
     original_synchronize = getattr(synchronize_owner, "synchronize")
@@ -155,6 +156,7 @@ def _wrap_musa_iteration_timing(owner: Any, synchronize_owner: Any, config: Iter
     train_step_wrapped.__low_overhead_straggler_original__ = original
     setattr(synchronize_owner, "synchronize", synchronize_wrapped)
     setattr(owner, "train_step", train_step_wrapped)
+    get_detector().set_iteration_hook_active(True)
     return True
 
 
@@ -192,6 +194,10 @@ def install() -> dict[str, str]:
 
         results = install_generic()
         detector = get_detector()
+        # The generic Megatron train_step may not drive X1W's training loop.
+        # Require the platform-specific wrapper below before suppressing the
+        # report()-driven fallback.
+        detector.set_iteration_hook_active(False)
         results.update(_repair_stimer_globals(detector))
         try:
             iteration_timing = IterationTimingConfig.from_environment()

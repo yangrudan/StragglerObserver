@@ -178,6 +178,7 @@ class TestHooks(unittest.TestCase):
                 self.assertTrue(install_iteration_timing_hook(IterationTimingConfig(26_000.0, 0.8, 5)))
                 self.assertEqual(module.train_step(2), 3)
 
+            detector.set_iteration_hook_active.assert_called_once_with(True)
             detector.start_iteration_device_span.assert_called_once_with(7)
             detector.finish_iteration_device_span.assert_called_once_with(
                 detector.start_iteration_device_span.return_value
@@ -226,6 +227,7 @@ class TestHooks(unittest.TestCase):
                 self.assertTrue(install_iteration_timing_hook(IterationTimingConfig(None, 0.3, 5)))
                 self.assertEqual(module.train_step(), "ok")
 
+            detector.set_iteration_hook_active.assert_called_once_with(True)
             detector.report_iteration.assert_called_once_with(0, 100.0)
             detector.advance_iteration.assert_called_once_with(0)
         finally:

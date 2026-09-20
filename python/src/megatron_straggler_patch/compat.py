@@ -66,6 +66,7 @@ class StragglerDetector:
         self._local = threading.local()
         self._iteration_window_lock = threading.Lock()
         self._last_advanced_iteration = -1
+        self._iteration_hook_active = False
         self._stats_every_windows = 100
         # Preserve attributes callers may invoke directly.
         self.start = self.start_method
@@ -129,6 +130,15 @@ class StragglerDetector:
     @property
     def world_size(self) -> int:
         return self.world
+
+    @property
+    def iteration_hook_active(self) -> bool:
+        """Whether the active training loop has a hook that advances windows."""
+        return self._iteration_hook_active
+
+    def set_iteration_hook_active(self, active: bool = True) -> None:
+        """Record whether the active platform hook owns per-iteration advancement."""
+        self._iteration_hook_active = bool(active)
 
     @property
     def accelerator(self) -> Any | None:
@@ -225,10 +235,11 @@ class StragglerDetector:
     def report(self, total_flops: float = 0.0, log_interval: int = 0) -> bool:
         del total_flops, log_interval
         if self._sampler is not None:
-            # With iteration timing enabled, train_step advances every
-            # iteration. Advancing again here would tie sampling to the log
-            # interval and detach a sample from its originating iteration.
-            if self._sampler.iteration_timing is None:
+            # A successfully installed train_step hook advances every iteration.
+            # If installation failed, retain the timing configuration (including
+            # automatic-baseline settings) but fall back to log-driven windows so
+            # sampling and delayed Event queries do not freeze permanently.
+            if not self._iteration_hook_active:
                 self._sampler.advance_window()
                 self._emit_periodic_stats()
         # No collective and no rank-0 aggregation.

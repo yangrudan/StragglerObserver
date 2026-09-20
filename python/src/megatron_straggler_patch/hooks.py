@@ -175,6 +175,7 @@ def install_iteration_timing_hook(config: IterationTimingConfig) -> bool:
     owner, attribute = _resolve_owner(ITERATION_HOOK_PATH)
     original = getattr(owner, attribute)
     if getattr(original, "__low_overhead_straggler_iteration_hook__", False):
+        get_detector().set_iteration_hook_active(True)
         return False
 
     @functools.wraps(original)
@@ -198,6 +199,7 @@ def install_iteration_timing_hook(config: IterationTimingConfig) -> bool:
     wrapped.__low_overhead_straggler_iteration_hook__ = True
     wrapped.__low_overhead_straggler_original__ = original
     setattr(owner, attribute, wrapped)
+    get_detector().set_iteration_hook_active(True)
     return True
 
 

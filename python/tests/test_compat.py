@@ -3,6 +3,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from megatron_straggler_patch.compat import StragglerDetector, _env_float, _env_int
+from megatron_straggler_patch.iteration import IterationTimingConfig
 
 
 class StragglerDetectorCompatibilityTest(unittest.TestCase):
@@ -50,14 +51,27 @@ class StragglerDetectorCompatibilityTest(unittest.TestCase):
             regions={"mlp_compute": {"hook_calls": 4}},
         )
 
-    def test_iteration_timing_makes_report_skip_log_driven_advance(self):
+    def test_active_iteration_hook_makes_report_skip_log_driven_advance(self):
         detector = StragglerDetector()
         detector._sampler = MagicMock()
         detector._sampler.iteration_timing = object()
+        detector.set_iteration_hook_active(True)
 
         detector.report()
 
         detector._sampler.advance_window.assert_not_called()
+
+    def test_timing_config_without_active_hook_falls_back_without_losing_automatic_baseline(self):
+        detector = StragglerDetector()
+        detector._sampler = MagicMock()
+        config = IterationTimingConfig(None, 0.3, 5)
+        detector._sampler.iteration_timing = config
+
+        detector.report()
+
+        detector._sampler.advance_window.assert_called_once_with()
+        self.assertIs(detector._sampler.iteration_timing, config)
+        self.assertTrue(detector._sampler.iteration_timing.automatic)
 
     def test_advance_iteration_is_enabled_and_idempotent(self):
         detector = StragglerDetector()
