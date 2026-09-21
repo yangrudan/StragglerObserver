@@ -95,9 +95,26 @@ pub struct RankPeer {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct MetricBatch {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u16,
+    #[serde(default)]
+    pub agent_instance_id: String,
+    #[serde(default)]
+    pub batch_seq: u64,
     pub agent_hostname: String,
     pub sent_at_ns: u64,
     pub records: Vec<MetricRecord>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct BatchAck {
+    pub schema_version: u16,
+    pub agent_instance_id: String,
+    pub batch_seq: u64,
+}
+
+fn default_schema_version() -> u16 {
+    1
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

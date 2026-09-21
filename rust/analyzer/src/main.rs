@@ -1,13 +1,17 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
 use serde::Serialize;
-use straggler_protocol::{MetricBatch, MetricRecord, NodeAlert, RankPeer};
-use tokio::net::UdpSocket;
+use straggler_protocol::{BatchAck, MetricBatch, MetricRecord, NodeAlert, RankPeer};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, oneshot, Semaphore};
 use tokio::time;
 
 mod dingtalk;
@@ -23,6 +27,17 @@ const DEFAULT_TRANSFER_MIN_BYTES: u64 = 16 * 1024 * 1024;
 struct Args {
     #[arg(long, default_value = "0.0.0.0:39091")]
     bind: SocketAddr,
+
+    #[arg(long, default_value_t = 65_536)]
+    max_frame_bytes: usize,
+    #[arg(long, default_value_t = 4_096)]
+    ingest_queue_capacity: usize,
+    #[arg(long, default_value_t = 4_096)]
+    max_tcp_connections: usize,
+    #[arg(long, default_value_t = 3_600_000)]
+    agent_sequence_ttl_ms: u64,
+    #[arg(long, default_value_t = 100_000)]
+    max_agent_sequences: usize,
 
     #[arg(long, default_value_t = 48)]
     expected_per_cohort: usize,
@@ -88,12 +103,27 @@ struct Args {
     #[arg(long)]
     debug_records: bool,
 
-    #[arg(long, default_value_t = 50_000)]
+    /// Zero selects the topology-derived automatic limit.
+    #[arg(long, default_value_t = 0)]
     max_pending_cohorts: usize,
-    #[arg(long, default_value_t = 250_000)]
+    /// Zero selects the cohort-rate/TTL-derived automatic limit.
+    #[arg(long, default_value_t = 0)]
     max_finalized_tombstones: usize,
-    #[arg(long, default_value_t = 50_000)]
+    /// Zero selects world-size × region-slots, clamped to 200k..500k.
+    #[arg(long, default_value_t = 0)]
     max_rank_histories: usize,
+    #[arg(long, default_value_t = 1)]
+    topology_world_size: usize,
+    #[arg(long, default_value_t = 1)]
+    topology_pp: usize,
+    #[arg(long, default_value_t = 1)]
+    topology_ep: usize,
+    #[arg(long, default_value_t = 32)]
+    capacity_region_slots: usize,
+    #[arg(long, default_value_t = 8)]
+    capacity_concurrent_windows: usize,
+    #[arg(long, default_value_t = 1_000)]
+    capacity_window_ms: u64,
     #[arg(long, default_value_t = 10_000)]
     max_active_jobs: usize,
     #[arg(long, default_value_t = 60_000)]
@@ -143,9 +173,18 @@ impl Args {
             ("temporal-baseline-windows", self.temporal_baseline_windows),
             ("temporal-min-samples", self.temporal_min_samples),
             ("episode-recovery-windows", self.episode_recovery_windows),
-            ("max-pending-cohorts", self.max_pending_cohorts),
-            ("max-finalized-tombstones", self.max_finalized_tombstones),
-            ("max-rank-histories", self.max_rank_histories),
+            ("max-frame-bytes", self.max_frame_bytes),
+            ("ingest-queue-capacity", self.ingest_queue_capacity),
+            ("max-tcp-connections", self.max_tcp_connections),
+            ("max-agent-sequences", self.max_agent_sequences),
+            ("topology-world-size", self.topology_world_size),
+            ("topology-pp", self.topology_pp),
+            ("topology-ep", self.topology_ep),
+            ("capacity-region-slots", self.capacity_region_slots),
+            (
+                "capacity-concurrent-windows",
+                self.capacity_concurrent_windows,
+            ),
             ("max-active-jobs", self.max_active_jobs),
             ("max-iteration-states", self.max_iteration_states),
             ("required-slow-iterations", self.required_slow_iterations),
@@ -167,6 +206,8 @@ impl Args {
             ("job-idle-ttl-ms", self.job_idle_ttl_ms),
             ("state-gc-interval-ms", self.state_gc_interval_ms),
             ("iteration-state-ttl-ms", self.iteration_state_ttl_ms),
+            ("agent-sequence-ttl-ms", self.agent_sequence_ttl_ms),
+            ("capacity-window-ms", self.capacity_window_ms),
         ] {
             if value == 0 {
                 bail!("--{name} must be greater than zero");
@@ -216,12 +257,53 @@ impl Args {
         if self.suppressed_anomaly_max_bytes == 0 {
             bail!("--suppressed-anomaly-max-bytes must be greater than zero");
         }
+        if self.max_frame_bytes < 256 {
+            bail!("--max-frame-bytes must be at least 256");
+        }
         Ok(())
     }
 
     fn finalized_ttl(&self) -> Duration {
         Duration::from_millis(self.finalized_ttl_ms)
             .max(Duration::from_millis(self.window_timeout_ms).saturating_mul(4))
+    }
+
+    fn cohort_stream_capacity(&self) -> usize {
+        self.topology_pp
+            .saturating_mul(self.topology_ep)
+            .saturating_mul(self.capacity_region_slots)
+    }
+
+    fn resolved_max_pending_cohorts(&self) -> usize {
+        if self.max_pending_cohorts > 0 {
+            return self.max_pending_cohorts;
+        }
+        self.cohort_stream_capacity()
+            .saturating_mul(self.capacity_concurrent_windows)
+            .saturating_mul(2)
+            .max(1_024)
+    }
+
+    fn resolved_max_finalized_tombstones(&self) -> usize {
+        if self.max_finalized_tombstones > 0 {
+            return self.max_finalized_tombstones;
+        }
+        let ttl_ms = self.finalized_ttl().as_millis().min(u64::MAX as u128) as u64;
+        let retained_windows =
+            ttl_ms.saturating_add(self.capacity_window_ms - 1) / self.capacity_window_ms;
+        self.cohort_stream_capacity()
+            .saturating_mul(retained_windows as usize)
+            .saturating_mul(2)
+            .max(10_000)
+    }
+
+    fn resolved_max_rank_histories(&self) -> usize {
+        if self.max_rank_histories > 0 {
+            return self.max_rank_histories;
+        }
+        self.topology_world_size
+            .saturating_mul(self.capacity_region_slots)
+            .clamp(200_000, 500_000)
     }
 }
 
@@ -1164,7 +1246,7 @@ impl DeviceDegradationGate {
     }
 
     fn ensure_rank_capacity(&mut self, resources: &mut ResourceCounters, args: &Args) {
-        if self.ranks.len() < args.max_rank_histories {
+        if self.ranks.len() < args.resolved_max_rank_histories() {
             return;
         }
         if let Some(oldest) = self
@@ -1347,6 +1429,75 @@ struct AnalyzerStateReport {
     device_rank_states: usize,
 }
 
+#[derive(Default)]
+struct TcpTransportCounters {
+    connections_accepted: AtomicU64,
+    connections_rejected: AtomicU64,
+    connections_active: AtomicU64,
+    connections_closed: AtomicU64,
+    frame_read_errors: AtomicU64,
+    invalid_frames: AtomicU64,
+    oversized_frames: AtomicU64,
+    batches_received: AtomicU64,
+    batches_processed: AtomicU64,
+    duplicate_batches: AtomicU64,
+    sequence_gaps: AtomicU64,
+    agent_sequence_evictions: AtomicU64,
+    records_processed: AtomicU64,
+    acks_sent: AtomicU64,
+    ack_write_failures: AtomicU64,
+}
+
+#[derive(Serialize)]
+struct TcpTransportSnapshot {
+    protocol: &'static str,
+    ingest_queue_depth: usize,
+    tracked_agent_sequences: usize,
+    connections_accepted: u64,
+    connections_rejected: u64,
+    connections_active: u64,
+    connections_closed: u64,
+    frame_read_errors: u64,
+    invalid_frames: u64,
+    oversized_frames: u64,
+    batches_received: u64,
+    batches_processed: u64,
+    duplicate_batches: u64,
+    sequence_gaps: u64,
+    agent_sequence_evictions: u64,
+    records_processed: u64,
+    acks_sent: u64,
+    ack_write_failures: u64,
+}
+
+impl TcpTransportCounters {
+    fn snapshot(
+        &self,
+        ingest_queue_depth: usize,
+        tracked_agent_sequences: usize,
+    ) -> TcpTransportSnapshot {
+        TcpTransportSnapshot {
+            protocol: "tcp",
+            ingest_queue_depth,
+            tracked_agent_sequences,
+            connections_accepted: self.connections_accepted.load(Ordering::Relaxed),
+            connections_rejected: self.connections_rejected.load(Ordering::Relaxed),
+            connections_active: self.connections_active.load(Ordering::Relaxed),
+            connections_closed: self.connections_closed.load(Ordering::Relaxed),
+            frame_read_errors: self.frame_read_errors.load(Ordering::Relaxed),
+            invalid_frames: self.invalid_frames.load(Ordering::Relaxed),
+            oversized_frames: self.oversized_frames.load(Ordering::Relaxed),
+            batches_received: self.batches_received.load(Ordering::Relaxed),
+            batches_processed: self.batches_processed.load(Ordering::Relaxed),
+            duplicate_batches: self.duplicate_batches.load(Ordering::Relaxed),
+            sequence_gaps: self.sequence_gaps.load(Ordering::Relaxed),
+            agent_sequence_evictions: self.agent_sequence_evictions.load(Ordering::Relaxed),
+            records_processed: self.records_processed.load(Ordering::Relaxed),
+            acks_sent: self.acks_sent.load(Ordering::Relaxed),
+            ack_write_failures: self.ack_write_failures.load(Ordering::Relaxed),
+        }
+    }
+}
 #[derive(Serialize)]
 struct AnalyzerStatsReport<'a> {
     schema_version: u16,
@@ -1356,6 +1507,7 @@ struct AnalyzerStatsReport<'a> {
     resource_counters: &'a ResourceCounters,
     iteration_gate: &'a IterationGateStats,
     device_gate: &'a DeviceGateStats,
+    transport: TcpTransportSnapshot,
     dingtalk: DingTalkCountersSnapshot,
 }
 
@@ -1383,6 +1535,9 @@ fn emit_analyzer_stats(
     iteration_gate: &IterationGate,
     device_gate: &DeviceDegradationGate,
     dingtalk: &DingTalkNotifier,
+    transport: &TcpTransportCounters,
+    ingest_queue_depth: usize,
+    tracked_agent_sequences: usize,
     args: &Args,
 ) {
     let report = AnalyzerStatsReport {
@@ -1392,11 +1547,11 @@ fn emit_analyzer_stats(
         state: AnalyzerStateReport {
             rss_kib: read_rss_kib(),
             pending_cohorts: windows.len(),
-            max_pending_cohorts: args.max_pending_cohorts,
+            max_pending_cohorts: args.resolved_max_pending_cohorts(),
             finalized_tombstones: finalized.len(),
-            max_finalized_tombstones: args.max_finalized_tombstones,
+            max_finalized_tombstones: args.resolved_max_finalized_tombstones(),
             rank_histories: histories.len(),
-            max_rank_histories: args.max_rank_histories,
+            max_rank_histories: args.resolved_max_rank_histories(),
             active_jobs: jobs.len(),
             max_active_jobs: args.max_active_jobs,
             iteration_states: iteration_gate.states.len(),
@@ -1407,6 +1562,7 @@ fn emit_analyzer_stats(
         resource_counters: resources,
         iteration_gate: &iteration_gate.stats,
         device_gate: &device_gate.stats,
+        transport: transport.snapshot(ingest_queue_depth, tracked_agent_sequences),
         dingtalk: dingtalk.snapshot(),
     };
     if let Ok(line) = serde_json::to_string(&report) {
@@ -1735,10 +1891,11 @@ fn add_finalized(
     now: Instant,
     args: &Args,
 ) {
-    if !finalized.contains_key(&key) && finalized.len() >= args.max_finalized_tombstones {
+    if !finalized.contains_key(&key) && finalized.len() >= args.resolved_max_finalized_tombstones()
+    {
         let remove_count = finalized
             .len()
-            .saturating_sub(low_watermark(args.max_finalized_tombstones))
+            .saturating_sub(low_watermark(args.resolved_max_finalized_tombstones()))
             .max(1);
         let mut ordered: Vec<_> = finalized
             .iter()
@@ -1761,12 +1918,12 @@ fn ensure_pending_capacity(
     now: Instant,
     args: &Args,
 ) {
-    if windows.len() < args.max_pending_cohorts {
+    if windows.len() < args.resolved_max_pending_cohorts() {
         return;
     }
     let remove_count = windows
         .len()
-        .saturating_sub(low_watermark(args.max_pending_cohorts))
+        .saturating_sub(low_watermark(args.resolved_max_pending_cohorts()))
         .max(1);
     let mut ordered: Vec<_> = windows
         .iter()
@@ -1786,12 +1943,12 @@ fn ensure_history_capacity(
     resources: &mut ResourceCounters,
     args: &Args,
 ) {
-    if histories.len() < args.max_rank_histories {
+    if histories.len() < args.resolved_max_rank_histories() {
         return;
     }
     let remove_count = histories
         .len()
-        .saturating_sub(low_watermark(args.max_rank_histories))
+        .saturating_sub(low_watermark(args.resolved_max_rank_histories()))
         .max(1);
     let mut ordered: Vec<_> = histories
         .iter()
@@ -2276,6 +2433,137 @@ fn analyze_window(
     }
 }
 
+struct IncomingBatch {
+    peer: SocketAddr,
+    batch: MetricBatch,
+    processed: oneshot::Sender<()>,
+}
+
+struct AgentSequenceState {
+    highest_processed: u64,
+    last_seen: Instant,
+}
+
+async fn handle_tcp_connection(
+    mut stream: TcpStream,
+    peer: SocketAddr,
+    ingest_tx: mpsc::Sender<IncomingBatch>,
+    counters: Arc<TcpTransportCounters>,
+    max_frame_bytes: usize,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+) {
+    counters.connections_active.fetch_add(1, Ordering::Relaxed);
+    let _ = stream.set_nodelay(true);
+
+    loop {
+        let length = match stream.read_u32().await {
+            Ok(length) => length as usize,
+            Err(error) => {
+                if error.kind() != std::io::ErrorKind::UnexpectedEof {
+                    counters.frame_read_errors.fetch_add(1, Ordering::Relaxed);
+                }
+                break;
+            }
+        };
+        if length == 0 || length > max_frame_bytes {
+            counters.oversized_frames.fetch_add(1, Ordering::Relaxed);
+            break;
+        }
+
+        let mut payload = vec![0_u8; length];
+        if stream.read_exact(&mut payload).await.is_err() {
+            counters.frame_read_errors.fetch_add(1, Ordering::Relaxed);
+            break;
+        }
+        let Ok(batch) = serde_json::from_slice::<MetricBatch>(&payload) else {
+            counters.invalid_frames.fetch_add(1, Ordering::Relaxed);
+            break;
+        };
+        if batch.schema_version != 1
+            || batch.agent_instance_id.is_empty()
+            || batch.agent_instance_id.len() > 512
+            || batch.batch_seq == 0
+            || batch.agent_hostname.is_empty()
+            || batch.records.is_empty()
+        {
+            counters.invalid_frames.fetch_add(1, Ordering::Relaxed);
+            break;
+        }
+
+        let ack = BatchAck {
+            schema_version: 1,
+            agent_instance_id: batch.agent_instance_id.clone(),
+            batch_seq: batch.batch_seq,
+        };
+        let (processed_tx, processed_rx) = oneshot::channel();
+        counters.batches_received.fetch_add(1, Ordering::Relaxed);
+        if ingest_tx
+            .send(IncomingBatch {
+                peer,
+                batch,
+                processed: processed_tx,
+            })
+            .await
+            .is_err()
+        {
+            break;
+        }
+        if processed_rx.await.is_err() {
+            break;
+        }
+
+        let Ok(ack_payload) = serde_json::to_vec(&ack) else {
+            break;
+        };
+        let Ok(ack_length) = u32::try_from(ack_payload.len()) else {
+            break;
+        };
+        if stream.write_u32(ack_length).await.is_err()
+            || stream.write_all(&ack_payload).await.is_err()
+            || stream.flush().await.is_err()
+        {
+            counters.ack_write_failures.fetch_add(1, Ordering::Relaxed);
+            break;
+        }
+        counters.acks_sent.fetch_add(1, Ordering::Relaxed);
+    }
+
+    counters.connections_active.fetch_sub(1, Ordering::Relaxed);
+    counters.connections_closed.fetch_add(1, Ordering::Relaxed);
+}
+
+async fn tcp_accept_loop(
+    listener: TcpListener,
+    ingest_tx: mpsc::Sender<IncomingBatch>,
+    counters: Arc<TcpTransportCounters>,
+    max_frame_bytes: usize,
+    max_connections: usize,
+) {
+    let permits = Arc::new(Semaphore::new(max_connections));
+    loop {
+        let Ok((stream, peer)) = listener.accept().await else {
+            continue;
+        };
+        let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
+            counters
+                .connections_rejected
+                .fetch_add(1, Ordering::Relaxed);
+            drop(stream);
+            continue;
+        };
+        counters
+            .connections_accepted
+            .fetch_add(1, Ordering::Relaxed);
+        tokio::spawn(handle_tcp_connection(
+            stream,
+            peer,
+            ingest_tx.clone(),
+            Arc::clone(&counters),
+            max_frame_bytes,
+            permit,
+        ));
+    }
+}
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
@@ -2293,10 +2581,19 @@ async fn main() -> Result<()> {
         .path()
         .map(|path| path.display().to_string())
         .unwrap_or_else(|| "disabled".to_string());
-    let socket = UdpSocket::bind(args.bind)
+    let listener = TcpListener::bind(args.bind)
         .await
-        .with_context(|| format!("bind analyzer UDP {}", args.bind))?;
-    let mut buffer = vec![0_u8; 65_507];
+        .with_context(|| format!("bind analyzer TCP {}", args.bind))?;
+    let (ingest_tx, mut ingest_rx) = mpsc::channel(args.ingest_queue_capacity);
+    let transport = Arc::new(TcpTransportCounters::default());
+    let accept_task = tokio::spawn(tcp_accept_loop(
+        listener,
+        ingest_tx,
+        Arc::clone(&transport),
+        args.max_frame_bytes,
+        args.max_tcp_connections,
+    ));
+    let mut agent_sequences: HashMap<String, AgentSequenceState> = HashMap::new();
     let mut windows: HashMap<CohortKey, WindowState> = HashMap::new();
     let mut finalized: HashMap<CohortKey, Instant> = HashMap::new();
     let mut histories: HashMap<RankHistoryKey, RankHistory> = HashMap::new();
@@ -2318,8 +2615,8 @@ async fn main() -> Result<()> {
 
     eprintln!(
         "straggler-analyzer bind={} pending_limit={} finalized_limit={} history_limit={} job_limit={} iteration_state_limit={} window_timeout_ms={} finalized_ttl_ms={} history_ttl_ms={} job_idle_ttl_ms={} iteration_state_ttl_ms={} iteration_correlation_wait_ms={} required_slow_iterations={} iteration_top_k={} ratio_threshold={} device_corroborating_ratio_threshold={} transfer_ratio_threshold={} robust_z_threshold={} history_windows={} required_bad_windows={} transfer_min_bytes={} transfer_min_excess_ms={} temporal_baseline_windows={} temporal_min_samples={} temporal_z_threshold={} episode_recovery_windows={} min_explanation_ratio={} debug_records={} dingtalk_enabled={} suppressed_anomaly_log={} suppressed_anomaly_max_bytes={} suppressed_anomaly_retained_files={} suppressed_anomaly_max_candidates_per_iteration={}",
-        args.bind, args.max_pending_cohorts, args.max_finalized_tombstones,
-        args.max_rank_histories, args.max_active_jobs, args.max_iteration_states, args.window_timeout_ms,
+        args.bind, args.resolved_max_pending_cohorts(), args.resolved_max_finalized_tombstones(),
+        args.resolved_max_rank_histories(), args.max_active_jobs, args.max_iteration_states, args.window_timeout_ms,
         args.finalized_ttl().as_millis(), args.rank_history_ttl_ms, args.job_idle_ttl_ms,
         args.iteration_state_ttl_ms, args.iteration_correlation_wait_ms,
         args.required_slow_iterations, args.iteration_top_k, args.ratio_threshold,
@@ -2338,7 +2635,9 @@ async fn main() -> Result<()> {
             _ = tokio::signal::ctrl_c() => break,
             _ = stats_ticker.tick() => emit_analyzer_stats(
                 &observability, &windows, &finalized, &histories, &jobs, &resources,
-                &iteration_gate, &device_gate, &dingtalk, &args
+                &iteration_gate, &device_gate, &dingtalk, &transport,
+                args.ingest_queue_capacity.saturating_sub(ingest_rx.capacity()),
+                agent_sequences.len(), &args
             ),
             _ = gc_ticker.tick() => {
                 let now = Instant::now();
@@ -2366,6 +2665,11 @@ async fn main() -> Result<()> {
                 finalized.shrink_to(finalized.len().saturating_mul(2).max(16));
                 histories.shrink_to(histories.len().saturating_mul(2).max(16));
                 jobs.shrink_to(jobs.len().saturating_mul(2).max(16));
+                agent_sequences.retain(|_, state| {
+                    now.saturating_duration_since(state.last_seen)
+                        < Duration::from_millis(args.agent_sequence_ttl_ms)
+                });
+                agent_sequences.shrink_to(agent_sequences.len().saturating_mul(2).max(16));
                 iteration_gate.gc(now, &mut resources, &args);
                 device_gate.gc(now, &mut resources, &args);
             }
@@ -2395,13 +2699,44 @@ async fn main() -> Result<()> {
                     if let Ok(line) = serde_json::to_string(&alert) { println!("{line}"); }
                 }
             }
-            received = socket.recv_from(&mut buffer) => {
-                let Ok((size, peer)) = received else { continue; };
-                let Ok(batch) = serde_json::from_slice::<MetricBatch>(&buffer[..size]) else { continue; };
-                let MetricBatch { agent_hostname, sent_at_ns, mut records } = batch;
+            incoming = ingest_rx.recv() => {
+                let Some(IncomingBatch { peer, batch, processed }) = incoming else {
+                    break;
+                };
+                let instance_id = batch.agent_instance_id.clone();
+                let batch_seq = batch.batch_seq;
+                let now = Instant::now();
+                if agent_sequences
+                    .get(&instance_id)
+                    .is_some_and(|state| batch_seq <= state.highest_processed)
+                {
+                    transport.duplicate_batches.fetch_add(1, Ordering::Relaxed);
+                    if let Some(state) = agent_sequences.get_mut(&instance_id) {
+                        state.last_seen = now;
+                    }
+                    let _ = processed.send(());
+                    continue;
+                }
+
+                let previous = agent_sequences
+                    .get(&instance_id)
+                    .map_or(0, |state| state.highest_processed);
+                if batch_seq > previous.saturating_add(1) {
+                    transport
+                        .sequence_gaps
+                        .fetch_add(batch_seq - previous - 1, Ordering::Relaxed);
+                }
+
+                let MetricBatch {
+                    agent_hostname,
+                    sent_at_ns,
+                    mut records,
+                    ..
+                } = batch;
                 let source_ip = peer.ip().to_string();
                 stamp_source_ip(&mut records, &source_ip);
                 for record in records.into_iter().filter(MetricRecord::is_valid) {
+                    transport.records_processed.fetch_add(1, Ordering::Relaxed);
                     if args.debug_records {
                         if let Ok(line) = raw_metric_debug_line(&agent_hostname, sent_at_ns, &record) {
                             println!("{line}");
@@ -2424,6 +2759,29 @@ async fn main() -> Result<()> {
                         );
                     }
                 }
+                if !agent_sequences.contains_key(&instance_id)
+                    && agent_sequences.len() >= args.max_agent_sequences
+                {
+                    if let Some(oldest) = agent_sequences
+                        .iter()
+                        .min_by_key(|(_, state)| state.last_seen)
+                        .map(|(key, _)| key.clone())
+                    {
+                        agent_sequences.remove(&oldest);
+                        transport
+                            .agent_sequence_evictions
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                agent_sequences.insert(
+                    instance_id,
+                    AgentSequenceState {
+                        highest_processed: batch_seq,
+                        last_seen: Instant::now(),
+                    },
+                );
+                transport.batches_processed.fetch_add(1, Ordering::Relaxed);
+                let _ = processed.send(());
             }
         }
     }
@@ -2437,8 +2795,13 @@ async fn main() -> Result<()> {
         &iteration_gate,
         &device_gate,
         &dingtalk,
+        &transport,
+        args.ingest_queue_capacity
+            .saturating_sub(ingest_rx.capacity()),
+        agent_sequences.len(),
         &args,
     );
+    accept_task.abort();
     Ok(())
 }
 
@@ -2536,6 +2899,11 @@ mod tests {
     fn args() -> Args {
         Args {
             bind: "127.0.0.1:0".parse().unwrap(),
+            max_frame_bytes: 1_048_576,
+            ingest_queue_capacity: 4_096,
+            max_tcp_connections: 4_096,
+            agent_sequence_ttl_ms: 3_600_000,
+            max_agent_sequences: 100_000,
             expected_per_cohort: 4,
             min_samples: 4,
             window_timeout_ms: 5_000,
@@ -2557,6 +2925,12 @@ mod tests {
             max_pending_cohorts: 50_000,
             max_finalized_tombstones: 250_000,
             max_rank_histories: 50_000,
+            topology_world_size: 32,
+            topology_pp: 2,
+            topology_ep: 8,
+            capacity_region_slots: 32,
+            capacity_concurrent_windows: 8,
+            capacity_window_ms: 1_000,
             max_active_jobs: 10_000,
             finalized_ttl_ms: 60_000,
             rank_history_ttl_ms: 1_800_000,
@@ -2589,6 +2963,76 @@ mod tests {
         record
     }
 
+    #[tokio::test]
+    async fn tcp_batch_is_acked_only_after_processing() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (ingest_tx, mut ingest_rx) = mpsc::channel(1);
+        let counters = Arc::new(TcpTransportCounters::default());
+        let permit = Arc::new(Semaphore::new(1)).acquire_owned().await.unwrap();
+        let server_counters = Arc::clone(&counters);
+        let server = tokio::spawn(async move {
+            let (stream, peer) = listener.accept().await.unwrap();
+            handle_tcp_connection(stream, peer, ingest_tx, server_counters, 65_536, permit).await;
+        });
+
+        let mut client = TcpStream::connect(address).await.unwrap();
+        let batch = MetricBatch {
+            schema_version: 1,
+            agent_instance_id: "agent-test".into(),
+            batch_seq: 7,
+            agent_hostname: "node-test".into(),
+            sent_at_ns: 1,
+            records: vec![metric(1.0)],
+        };
+        let payload = serde_json::to_vec(&batch).unwrap();
+        client.write_u32(payload.len() as u32).await.unwrap();
+        client.write_all(&payload).await.unwrap();
+        client.flush().await.unwrap();
+
+        let incoming = ingest_rx.recv().await.unwrap();
+        assert_eq!(incoming.batch.batch_seq, 7);
+        assert!(time::timeout(Duration::from_millis(20), client.read_u32())
+            .await
+            .is_err());
+
+        incoming.processed.send(()).unwrap();
+        let ack_length = client.read_u32().await.unwrap() as usize;
+        let mut ack_payload = vec![0_u8; ack_length];
+        client.read_exact(&mut ack_payload).await.unwrap();
+        let ack: BatchAck = serde_json::from_slice(&ack_payload).unwrap();
+        assert_eq!(ack.agent_instance_id, "agent-test");
+        assert_eq!(ack.batch_seq, 7);
+
+        drop(client);
+        server.await.unwrap();
+        assert_eq!(counters.batches_received.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.acks_sent.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn automatic_capacity_defaults_scale_for_ten_thousand_ranks() {
+        let mut args = args();
+        args.max_pending_cohorts = 0;
+        args.max_finalized_tombstones = 0;
+        args.max_rank_histories = 0;
+        args.topology_world_size = 10_000;
+        args.topology_pp = 2;
+        args.topology_ep = 8;
+        args.capacity_region_slots = 32;
+        args.capacity_concurrent_windows = 8;
+        args.capacity_window_ms = 1_000;
+        args.finalized_ttl_ms = 60_000;
+
+        assert_eq!(args.resolved_max_pending_cohorts(), 8_192);
+        assert_eq!(args.resolved_max_finalized_tombstones(), 61_440);
+        assert_eq!(args.resolved_max_rank_histories(), 320_000);
+
+        args.topology_world_size = 32;
+        assert_eq!(args.resolved_max_rank_histories(), 200_000);
+        args.topology_world_size = 100_000;
+        assert_eq!(args.resolved_max_rank_histories(), 500_000);
+    }
     #[test]
     fn transfer_threshold_defaults_are_production_values() {
         let args = Args::try_parse_from(["straggler-analyzer"]).unwrap();
@@ -3703,7 +4147,7 @@ mod tests {
         assert_eq!(parse_rss_kib("Name:\ta\nVmRSS:\t 9876 kB\n"), Some(9876));
         assert_eq!(parse_rss_kib("Name:\ta\n"), None);
         let mut invalid_args = args();
-        invalid_args.max_pending_cohorts = 0;
+        invalid_args.max_tcp_connections = 0;
         assert!(invalid_args.validate().is_err());
 
         let mut pairwise_args = args();

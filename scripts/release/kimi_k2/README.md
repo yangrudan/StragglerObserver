@@ -75,7 +75,24 @@ Logs default to `$OUTPUT_DIR/straggler-logs/$JOB_ID`, or to
 - `STRAGGLER_SUPPRESSED_ANOMALY_MAX_BYTES` (default 67108864)
 - `STRAGGLER_SUPPRESSED_ANOMALY_RETAINED_FILES` (default 5)
 - `STRAGGLER_SUPPRESSED_ANOMALY_MAX_CANDIDATES_PER_ITERATION` (default 64)
-- `STRAGGLER_ANALYZER_PORT` (default 39091/UDP)
+- `STRAGGLER_ANALYZER_PORT` (default 39091/TCP)
+- `STRAGGLER_MAX_FRAME_BYTES` (default 65536)
+- `STRAGGLER_SEND_QUEUE_CAPACITY` (default 256 normal batches)
+- `STRAGGLER_PRIORITY_QUEUE_CAPACITY` (default 64 iteration-timing batches)
+- `STRAGGLER_INGEST_QUEUE_CAPACITY` (default 4096)
+- `STRAGGLER_MAX_TCP_CONNECTIONS` (default 4096)
+- `STRAGGLER_MAX_AGENT_SEQUENCES` (default 100000)
+- `STRAGGLER_AGENT_SEQUENCE_TTL_MS` (default 3600000)
+- `STRAGGLER_AGENT_STATS_INTERVAL_MS` (default 5000)
+- `STRAGGLER_RECONNECT_INITIAL_MS` / `STRAGGLER_RECONNECT_MAX_MS` (defaults 100/5000)
+- `STRAGGLER_ACK_TIMEOUT_MS` (default 5000)
+- `STRAGGLER_CAPACITY_REGION_SLOTS` (default 32)
+- `STRAGGLER_CAPACITY_CONCURRENT_WINDOWS` (default 8)
+- `STRAGGLER_CAPACITY_WINDOW_MS` (default 1000)
+- `STRAGGLER_MAX_PENDING_COHORTS` (default 0 = topology-derived)
+- `STRAGGLER_MAX_FINALIZED_TOMBSTONES` (default 0 = cohort-rate/TTL-derived)
+- `STRAGGLER_MAX_RANK_HISTORIES` (default 0 = world-size-derived, clamped to 200000..500000)
+- `STRAGGLER_ITERATION_TOP_K` (default 3)
 - `STRAGGLER_EXPECTED_PER_COHORT`
 - `STRAGGLER_MIN_SAMPLES`
 - `STRAGGLER_RATIO_THRESHOLD` (default 1.30; non-transfer regions)
@@ -96,7 +113,7 @@ Logs default to `$OUTPUT_DIR/straggler-logs/$JOB_ID`, or to
 With `STRAGGLER_DEBUG_RECORDS=1`, Analyzer adds one `straggler_raw_metric` JSON line for every
 valid incoming `MetricRecord`, including all normal peer ranks rather than only anomaly output.
 The complete wire record is nested under `record`, with `agent_hostname` and `batch_sent_at_ns`
-on the outer object. Analyzer adds `host_ip` from the UDP source address it actually observes.
+on the outer object. Analyzer adds `host_ip` from the TCP peer address it actually observes.
 This can multiply `analyzer.log` volume and adds serialization/stdout work to the receive loop, so
 disable it after collecting a short diagnostic interval.
 
@@ -164,4 +181,4 @@ synchronization.
 
 Only the rank-0 process starts Analyzer, and it inherits these variables from the
 sourced installer. Do not put the webhook value in the release archive or training
-script. DingTalk delivery is asynchronous and does not block Analyzer's UDP loop.
+script. DingTalk delivery is asynchronous and does not block Analyzer's TCP ingest loop.

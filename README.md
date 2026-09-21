@@ -51,7 +51,7 @@ region；连续 3 个窗口满足“一处至少慢 30%，另一处至少慢 10%
 异常候选只写日志，只有实际迭代耗时超过配置门槛才发送钉钉通知。
 
 ```text
-training ranks --UDS--> one node-agent per host --UDP--> analyzer
+training ranks --UDS--> one node-agent per host --TCP/ACK--> analyzer
        |                                               |
        +-- no collective / no barrier                  +-- JSON alert
 ```
@@ -364,7 +364,7 @@ DP2 的 `pairwise_ratio` 会同时输出 `pair_peer`。钉钉慢迭代告警使�
 纵向 Markdown 文字块：每个候选单独显示受影响 rank、节点、IP、拓扑 rank、peer、ratio、
 额外耗时、解释度与置信度；单项 NodeAlert 分别显示受影响 rank 与 pair peer。更大 cohort
 使用 median/MAD，没有唯一 pair，因此文字中明确显示“无固定 pair”，不会伪造配对。`host_ip` 由
-Analyzer 接收 UDP 数据报时读取源地址并覆盖填充，不依赖 hostname DNS；在 NAT/代理网络下
+Analyzer 接收 TCP 连接时读取对端地址并覆盖填充，不依赖 hostname DNS；在 NAT/代理网络下
 它表示 Analyzer 实际看到的源 IP。
 告警正文不使用 Markdown 表格、图片或 emoji 箭头，便于在桌面端与移动端直接阅读、搜索和复制。
 
@@ -552,7 +552,7 @@ Analyzer 重启不会恢复内存队列，队列满时尚未接纳的新通知�
 - rank 侧队列和 UDS 均有界、非阻塞；队列满、socket 不存在、Agent/Analyzer
   宕机时直接丢指标。
 - 没有 `torch.distributed` 通信、world barrier、rank 0 聚合和 pynvml。
-- UDP 不保证送达。告警会携带 `cohort_received`，生产上应监控样本覆盖率。
+- Agent→Analyzer 使用持久 TCP、处理后 ACK 和序号重试；训练 rank→Agent 的非阻塞 UDS 仍可在过载时丢样本，应监控两端 transport 统计和 cohort 覆盖率。
 - Analyzer v1 是单进程内存状态且无鉴权；应只绑定受控管理网地址。pending、墓碑、
   rank history、iteration gate 和活跃 job 已有默认 TTL/硬上限并输出 RSS/淘汰计数；超大规模长期
   多作业部署仍应增加持久队列和双实例容灾。
