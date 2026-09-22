@@ -2444,17 +2444,17 @@ struct AgentSequenceState {
     last_seen: Instant,
 }
 
-async fn handle_tcp_connection(
-    mut stream: TcpStream,
+async fn handle_framed_connection<S>(
+    mut stream: S,
     peer: SocketAddr,
     ingest_tx: mpsc::Sender<IncomingBatch>,
     counters: Arc<TcpTransportCounters>,
     max_frame_bytes: usize,
     _permit: tokio::sync::OwnedSemaphorePermit,
-) {
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     counters.connections_active.fetch_add(1, Ordering::Relaxed);
-    let _ = stream.set_nodelay(true);
-
     loop {
         let length = match stream.read_u32().await {
             Ok(length) => length as usize,
@@ -2530,6 +2530,18 @@ async fn handle_tcp_connection(
 
     counters.connections_active.fetch_sub(1, Ordering::Relaxed);
     counters.connections_closed.fetch_add(1, Ordering::Relaxed);
+}
+
+async fn handle_tcp_connection(
+    stream: TcpStream,
+    peer: SocketAddr,
+    ingest_tx: mpsc::Sender<IncomingBatch>,
+    counters: Arc<TcpTransportCounters>,
+    max_frame_bytes: usize,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) {
+    let _ = stream.set_nodelay(true);
+    handle_framed_connection(stream, peer, ingest_tx, counters, max_frame_bytes, permit).await;
 }
 
 async fn tcp_accept_loop(
@@ -2963,6 +2975,88 @@ mod tests {
         record
     }
 
+    fn tcp_test_batch(instance_id: &str, batch_seq: u64) -> MetricBatch {
+        MetricBatch {
+            schema_version: 1,
+            agent_instance_id: instance_id.to_string(),
+            batch_seq,
+            agent_hostname: format!("node-{instance_id}"),
+            sent_at_ns: 1,
+            records: vec![metric(1.0)],
+        }
+    }
+
+    async fn write_test_batch<S>(stream: &mut S, batch: &MetricBatch)
+    where
+        S: tokio::io::AsyncWrite + Unpin,
+    {
+        let payload = serde_json::to_vec(batch).unwrap();
+        stream.write_u32(payload.len() as u32).await.unwrap();
+        stream.write_all(&payload).await.unwrap();
+        stream.flush().await.unwrap();
+    }
+
+    async fn read_test_ack<S>(stream: &mut S) -> BatchAck
+    where
+        S: tokio::io::AsyncRead + Unpin,
+    {
+        let length = stream.read_u32().await.unwrap() as usize;
+        let mut payload = vec![0_u8; length];
+        stream.read_exact(&mut payload).await.unwrap();
+        serde_json::from_slice(&payload).unwrap()
+    }
+
+    async fn try_test_batch_round_trip(
+        address: SocketAddr,
+        batch: &MetricBatch,
+    ) -> Option<BatchAck> {
+        let mut stream = TcpStream::connect(address).await.ok()?;
+        let result = async {
+            let payload = serde_json::to_vec(batch).ok()?;
+            stream.write_u32(payload.len() as u32).await.ok()?;
+            stream.write_all(&payload).await.ok()?;
+            stream.flush().await.ok()?;
+
+            let length = stream.read_u32().await.ok()? as usize;
+            if length > 65_536 {
+                return None;
+            }
+            let mut payload = vec![0_u8; length];
+            stream.read_exact(&mut payload).await.ok()?;
+            serde_json::from_slice(&payload).ok()
+        }
+        .await;
+        let _ = stream.shutdown().await;
+        result
+    }
+
+    fn spawn_duplex_connection(
+        ingest_tx: mpsc::Sender<IncomingBatch>,
+        counters: Arc<TcpTransportCounters>,
+        max_frame_bytes: usize,
+    ) -> (tokio::io::DuplexStream, tokio::task::JoinHandle<()>) {
+        let (client, server_stream) = tokio::io::duplex(max_frame_bytes * 2);
+        let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+        let task = tokio::spawn(handle_framed_connection(
+            server_stream,
+            "127.0.0.1:12345".parse().unwrap(),
+            ingest_tx,
+            counters,
+            max_frame_bytes,
+            permit,
+        ));
+        (client, task)
+    }
+
+    async fn wait_for_counter(counter: &AtomicU64, expected: u64) {
+        time::timeout(Duration::from_secs(10), async {
+            while counter.load(Ordering::Relaxed) < expected {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
     #[tokio::test]
     async fn tcp_batch_is_acked_only_after_processing() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3008,6 +3102,326 @@ mod tests {
         server.await.unwrap();
         assert_eq!(counters.batches_received.load(Ordering::Relaxed), 1);
         assert_eq!(counters.acks_sent.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn disconnect_after_send_before_processing_is_fail_safe() {
+        let (ingest_tx, mut ingest_rx) = mpsc::channel(1);
+        let counters = Arc::new(TcpTransportCounters::default());
+        let (mut client, server) =
+            spawn_duplex_connection(ingest_tx, Arc::clone(&counters), 65_536);
+
+        write_test_batch(&mut client, &tcp_test_batch("before-processing", 1)).await;
+        drop(client);
+
+        let incoming = ingest_rx.recv().await.unwrap();
+        assert_eq!(incoming.batch.agent_instance_id, "before-processing");
+        incoming.processed.send(()).unwrap();
+        server.await.unwrap();
+
+        assert_eq!(counters.batches_received.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.acks_sent.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.ack_write_failures.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn disconnect_after_processing_before_ack_is_fail_safe() {
+        let (ingest_tx, mut ingest_rx) = mpsc::channel(1);
+        let counters = Arc::new(TcpTransportCounters::default());
+        let (mut client, server) =
+            spawn_duplex_connection(ingest_tx, Arc::clone(&counters), 65_536);
+
+        write_test_batch(&mut client, &tcp_test_batch("before-ack", 2)).await;
+        let incoming = ingest_rx.recv().await.unwrap();
+        assert_eq!(incoming.batch.batch_seq, 2);
+
+        drop(client);
+        incoming.processed.send(()).unwrap();
+        server.await.unwrap();
+
+        assert_eq!(counters.batches_received.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.acks_sent.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.ack_write_failures.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn ack_received_then_disconnect_completes_cleanly() {
+        let (ingest_tx, mut ingest_rx) = mpsc::channel(1);
+        let counters = Arc::new(TcpTransportCounters::default());
+        let (mut client, server) =
+            spawn_duplex_connection(ingest_tx, Arc::clone(&counters), 65_536);
+
+        write_test_batch(&mut client, &tcp_test_batch("after-ack", 3)).await;
+        let incoming = ingest_rx.recv().await.unwrap();
+        incoming.processed.send(()).unwrap();
+
+        let ack = read_test_ack(&mut client).await;
+        assert_eq!(ack.agent_instance_id, "after-ack");
+        assert_eq!(ack.batch_seq, 3);
+        drop(client);
+        server.await.unwrap();
+
+        assert_eq!(counters.acks_sent.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.ack_write_failures.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.connections_active.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.connections_closed.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn half_frame_is_rejected_without_ingest() {
+        let (ingest_tx, mut ingest_rx) = mpsc::channel(1);
+        let counters = Arc::new(TcpTransportCounters::default());
+        let (mut client, server) =
+            spawn_duplex_connection(ingest_tx, Arc::clone(&counters), 65_536);
+
+        client.write_u32(100).await.unwrap();
+        client.write_all(b"{").await.unwrap();
+        drop(client);
+        server.await.unwrap();
+
+        assert!(ingest_rx.try_recv().is_err());
+        assert_eq!(counters.frame_read_errors.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.batches_received.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn oversized_frame_is_rejected_before_allocation() {
+        let (ingest_tx, mut ingest_rx) = mpsc::channel(1);
+        let counters = Arc::new(TcpTransportCounters::default());
+        let (mut client, server) = spawn_duplex_connection(ingest_tx, Arc::clone(&counters), 256);
+
+        client.write_u32(257).await.unwrap();
+        client.flush().await.unwrap();
+        server.await.unwrap();
+
+        assert!(ingest_rx.try_recv().is_err());
+        assert_eq!(counters.oversized_frames.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.batches_received.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn full_ingest_queue_backpressures_instead_of_dropping() {
+        let (ingest_tx, mut ingest_rx) = mpsc::channel(1);
+        let counters = Arc::new(TcpTransportCounters::default());
+        let (mut client_one, server_one) =
+            spawn_duplex_connection(ingest_tx.clone(), Arc::clone(&counters), 65_536);
+        let (mut client_two, server_two) =
+            spawn_duplex_connection(ingest_tx, Arc::clone(&counters), 65_536);
+
+        write_test_batch(&mut client_one, &tcp_test_batch("queue-one", 1)).await;
+        wait_for_counter(&counters.batches_received, 1).await;
+        write_test_batch(&mut client_two, &tcp_test_batch("queue-two", 1)).await;
+        wait_for_counter(&counters.batches_received, 2).await;
+        tokio::task::yield_now().await;
+
+        assert_eq!(ingest_rx.len(), 1);
+        let first = ingest_rx.recv().await.unwrap();
+        let second = time::timeout(Duration::from_secs(1), ingest_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut instances = [
+            first.batch.agent_instance_id.clone(),
+            second.batch.agent_instance_id.clone(),
+        ];
+        instances.sort();
+        assert_eq!(instances, ["queue-one", "queue-two"]);
+
+        first.processed.send(()).unwrap();
+        second.processed.send(()).unwrap();
+        assert_eq!(read_test_ack(&mut client_one).await.batch_seq, 1);
+        assert_eq!(read_test_ack(&mut client_two).await.batch_seq, 1);
+        drop(client_one);
+        drop(client_two);
+        server_one.await.unwrap();
+        server_two.await.unwrap();
+
+        assert_eq!(counters.batches_received.load(Ordering::Relaxed), 2);
+        assert_eq!(counters.acks_sent.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn thousand_agents_can_reconnect_concurrently() {
+        time::timeout(Duration::from_secs(30), async {
+            const AGENTS: usize = 1_000;
+            const FRAME_LIMIT: usize = 65_536;
+            const TEST_STREAM_CAPACITY: usize = 4_096;
+            let (ingest_tx, mut ingest_rx) = mpsc::channel(AGENTS);
+            let counters = Arc::new(TcpTransportCounters::default());
+
+            let mut disconnected_servers = Vec::with_capacity(AGENTS);
+            for agent in 0..AGENTS {
+                let (client, server_stream) = tokio::io::duplex(TEST_STREAM_CAPACITY);
+                let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+                counters
+                    .connections_accepted
+                    .fetch_add(1, Ordering::Relaxed);
+                disconnected_servers.push(tokio::spawn(handle_framed_connection(
+                    server_stream,
+                    format!("127.0.0.1:{}", 10_000 + agent).parse().unwrap(),
+                    ingest_tx.clone(),
+                    Arc::clone(&counters),
+                    FRAME_LIMIT,
+                    permit,
+                )));
+                drop(client);
+            }
+            for task in disconnected_servers {
+                task.await.unwrap();
+            }
+
+            let processor = tokio::spawn(async move {
+                for _ in 0..AGENTS {
+                    let incoming = ingest_rx.recv().await.unwrap();
+                    incoming.processed.send(()).unwrap();
+                }
+            });
+            let mut reconnected_clients = Vec::with_capacity(AGENTS);
+            let mut reconnected_servers = Vec::with_capacity(AGENTS);
+            for agent in 0..AGENTS {
+                let (mut client, server_stream) = tokio::io::duplex(TEST_STREAM_CAPACITY);
+                let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+                counters
+                    .connections_accepted
+                    .fetch_add(1, Ordering::Relaxed);
+                reconnected_servers.push(tokio::spawn(handle_framed_connection(
+                    server_stream,
+                    format!("127.0.0.1:{}", 20_000 + agent).parse().unwrap(),
+                    ingest_tx.clone(),
+                    Arc::clone(&counters),
+                    FRAME_LIMIT,
+                    permit,
+                )));
+                reconnected_clients.push(tokio::spawn(async move {
+                    let instance_id = format!("reconnected-{agent}");
+                    write_test_batch(&mut client, &tcp_test_batch(&instance_id, 1)).await;
+                    let ack = read_test_ack(&mut client).await;
+                    assert_eq!(ack.agent_instance_id, instance_id);
+                    assert_eq!(ack.batch_seq, 1);
+                }));
+            }
+            drop(ingest_tx);
+            for task in reconnected_clients {
+                task.await.unwrap();
+            }
+            processor.await.unwrap();
+            for task in reconnected_servers {
+                task.await.unwrap();
+            }
+
+            assert_eq!(
+                counters.connections_accepted.load(Ordering::Relaxed),
+                (AGENTS * 2) as u64
+            );
+            assert_eq!(
+                counters.connections_closed.load(Ordering::Relaxed),
+                (AGENTS * 2) as u64
+            );
+            assert_eq!(counters.connections_active.load(Ordering::Relaxed), 0);
+            assert_eq!(
+                counters.batches_received.load(Ordering::Relaxed),
+                AGENTS as u64
+            );
+            assert_eq!(counters.acks_sent.load(Ordering::Relaxed), AGENTS as u64);
+            assert_eq!(counters.invalid_frames.load(Ordering::Relaxed), 0);
+            assert_eq!(counters.frame_read_errors.load(Ordering::Relaxed), 0);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "scale test requires a soft nofile limit of at least 4096"]
+    async fn thousand_real_tcp_connections_can_reconnect_concurrently() {
+        time::timeout(Duration::from_secs(60), async {
+            const AGENTS: usize = 1_000;
+            const FRAME_LIMIT: usize = 65_536;
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let (ingest_tx, mut ingest_rx) = mpsc::channel(AGENTS);
+            let counters = Arc::new(TcpTransportCounters::default());
+            let permits = Arc::new(Semaphore::new(4_096));
+
+            let server_counters = Arc::clone(&counters);
+            let server = tokio::spawn(async move {
+                loop {
+                    let (stream, peer) = match listener.accept().await {
+                        Ok(connection) => connection,
+                        Err(_) => break,
+                    };
+                    let permit = Arc::clone(&permits).acquire_owned().await.unwrap();
+                    server_counters
+                        .connections_accepted
+                        .fetch_add(1, Ordering::Relaxed);
+                    tokio::spawn(handle_tcp_connection(
+                        stream,
+                        peer,
+                        ingest_tx.clone(),
+                        Arc::clone(&server_counters),
+                        FRAME_LIMIT,
+                        permit,
+                    ));
+                }
+            });
+
+            let processor = tokio::spawn(async move {
+                while let Some(incoming) = ingest_rx.recv().await {
+                    let _ = incoming.processed.send(());
+                }
+            });
+
+            let mut initial_connections = Vec::with_capacity(AGENTS);
+            for _ in 0..AGENTS {
+                initial_connections.push(tokio::spawn(async move {
+                    drop(TcpStream::connect(address).await.unwrap());
+                }));
+            }
+            for connection in initial_connections {
+                connection.await.unwrap();
+            }
+            wait_for_counter(&counters.connections_accepted, AGENTS as u64).await;
+            wait_for_counter(&counters.connections_closed, AGENTS as u64).await;
+
+            let mut reconnected_agents = Vec::with_capacity(AGENTS);
+            for agent in 0..AGENTS {
+                reconnected_agents.push(tokio::spawn(async move {
+                    let instance_id = format!("real-reconnected-{agent}");
+                    let batch = tcp_test_batch(&instance_id, 1);
+                    for attempt in 0..50 {
+                        if let Some(ack) = try_test_batch_round_trip(address, &batch).await {
+                            if ack.agent_instance_id == instance_id && ack.batch_seq == 1 {
+                                return attempt;
+                            }
+                        }
+                        time::sleep(Duration::from_millis(1)).await;
+                    }
+                    panic!("agent {agent} did not receive a valid ACK after 50 attempts");
+                }));
+            }
+            let mut retry_count = 0_usize;
+            for agent in reconnected_agents {
+                retry_count += agent.await.unwrap();
+            }
+
+            wait_for_counter(&counters.acks_sent, AGENTS as u64).await;
+            tokio::task::yield_now().await;
+            server.abort();
+            processor.abort();
+
+            let accepted = counters.connections_accepted.load(Ordering::Relaxed);
+            let closed = counters.connections_closed.load(Ordering::Relaxed);
+            let active = counters.connections_active.load(Ordering::Relaxed);
+            assert!(accepted >= (AGENTS * 2) as u64);
+            assert!(closed >= (AGENTS * 2) as u64);
+            assert_eq!(accepted - closed, active);
+            assert!(counters.batches_received.load(Ordering::Relaxed) >= AGENTS as u64);
+            assert!(counters.acks_sent.load(Ordering::Relaxed) >= AGENTS as u64);
+            eprintln!(
+                "1,000-agent reconnect storm completed with {retry_count} retries and {active} connections awaiting peer-close detection"
+            );
+        })
+        .await
+        .unwrap();
     }
 
     #[test]

@@ -504,6 +504,67 @@ mod tests {
         ))
     }
 
+    fn queued_batch(instance_id: &str, label: &str) -> QueuedBatch {
+        QueuedBatch {
+            batch: MetricBatch {
+                schema_version: 1,
+                agent_instance_id: instance_id.to_string(),
+                batch_seq: u64::MAX,
+                agent_hostname: label.to_string(),
+                sent_at_ns: 1,
+                records: Vec::new(),
+            },
+        }
+    }
+
+    async fn read_wire_batch(stream: &mut TcpStream) -> MetricBatch {
+        let length = stream.read_u32().await.unwrap() as usize;
+        let mut payload = vec![0_u8; length];
+        stream.read_exact(&mut payload).await.unwrap();
+        serde_json::from_slice(&payload).unwrap()
+    }
+
+    async fn write_wire_ack(stream: &mut TcpStream, instance_id: &str, batch_seq: u64) {
+        let payload = serde_json::to_vec(&BatchAck {
+            schema_version: 1,
+            agent_instance_id: instance_id.to_string(),
+            batch_seq,
+        })
+        .unwrap();
+        stream.write_u32(payload.len() as u32).await.unwrap();
+        stream.write_all(&payload).await.unwrap();
+        stream.flush().await.unwrap();
+    }
+
+    fn spawn_test_writer(
+        address: SocketAddr,
+        priority: Vec<QueuedBatch>,
+        normal: Vec<QueuedBatch>,
+        counters: Arc<TransportCounters>,
+    ) -> tokio::task::JoinHandle<()> {
+        let (priority_tx, priority_rx) = mpsc::channel(priority.len().max(1));
+        let (normal_tx, normal_rx) = mpsc::channel(normal.len().max(1));
+        for batch in priority {
+            priority_tx.try_send(batch).unwrap();
+        }
+        for batch in normal {
+            normal_tx.try_send(batch).unwrap();
+        }
+        drop(priority_tx);
+        drop(normal_tx);
+        tokio::spawn(tcp_writer(
+            TcpWriterConfig {
+                analyzer_addr: address,
+                reconnect_initial_ms: 1,
+                reconnect_max_ms: 5,
+                ack_timeout_ms: 1_000,
+                max_frame_bytes: 65_536,
+            },
+            priority_rx,
+            normal_rx,
+            counters,
+        ))
+    }
     #[test]
     fn refuses_to_remove_regular_file() {
         let path = test_path("regular");
@@ -540,5 +601,216 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
         std::fs::remove_file(path).unwrap();
         drop(socket);
+    }
+
+    #[tokio::test]
+    async fn wrong_ack_reconnects_and_retries_the_same_batch() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut first_stream, _) = listener.accept().await.unwrap();
+            let first = read_wire_batch(&mut first_stream).await;
+            write_wire_ack(&mut first_stream, "wrong-instance", first.batch_seq).await;
+            drop(first_stream);
+
+            let (mut second_stream, _) = listener.accept().await.unwrap();
+            let second = read_wire_batch(&mut second_stream).await;
+            write_wire_ack(
+                &mut second_stream,
+                &second.agent_instance_id,
+                second.batch_seq,
+            )
+            .await;
+            (first, second)
+        });
+
+        let counters = Arc::new(TransportCounters::default());
+        let writer = spawn_test_writer(
+            address,
+            Vec::new(),
+            vec![queued_batch("agent-wrong-ack", "normal")],
+            Arc::clone(&counters),
+        );
+        time::timeout(Duration::from_secs(5), writer)
+            .await
+            .unwrap()
+            .unwrap();
+        let (first, second) = server.await.unwrap();
+
+        assert_eq!(first.agent_instance_id, second.agent_instance_id);
+        assert_eq!(first.batch_seq, 1);
+        assert_eq!(second.batch_seq, 1);
+        assert_eq!(counters.batches_retried.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.protocol_errors.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.batches_acked.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.connect_successes.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn analyzer_restart_retries_unacked_batch() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut before_restart, _) = listener.accept().await.unwrap();
+            let first = read_wire_batch(&mut before_restart).await;
+            drop(before_restart);
+
+            let (mut after_restart, _) = listener.accept().await.unwrap();
+            let retried = read_wire_batch(&mut after_restart).await;
+            write_wire_ack(
+                &mut after_restart,
+                &retried.agent_instance_id,
+                retried.batch_seq,
+            )
+            .await;
+            (first, retried)
+        });
+
+        let counters = Arc::new(TransportCounters::default());
+        let writer = spawn_test_writer(
+            address,
+            Vec::new(),
+            vec![queued_batch("agent-analyzer-restart", "normal")],
+            Arc::clone(&counters),
+        );
+        time::timeout(Duration::from_secs(5), writer)
+            .await
+            .unwrap()
+            .unwrap();
+        let (first, retried) = server.await.unwrap();
+
+        assert_eq!(first.agent_instance_id, retried.agent_instance_id);
+        assert_eq!(first.batch_seq, retried.batch_seq);
+        assert_eq!(first.batch_seq, 1);
+        assert_eq!(counters.batches_retried.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.batches_acked.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn ack_then_disconnect_reconnects_for_the_next_batch() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut first_stream, _) = listener.accept().await.unwrap();
+            let first = read_wire_batch(&mut first_stream).await;
+            write_wire_ack(&mut first_stream, &first.agent_instance_id, first.batch_seq).await;
+            drop(first_stream);
+
+            let (mut second_stream, _) = listener.accept().await.unwrap();
+            let second = read_wire_batch(&mut second_stream).await;
+            write_wire_ack(
+                &mut second_stream,
+                &second.agent_instance_id,
+                second.batch_seq,
+            )
+            .await;
+            (first, second)
+        });
+
+        let counters = Arc::new(TransportCounters::default());
+        let writer = spawn_test_writer(
+            address,
+            Vec::new(),
+            vec![
+                queued_batch("agent-after-ack", "first"),
+                queued_batch("agent-after-ack", "second"),
+            ],
+            Arc::clone(&counters),
+        );
+        time::timeout(Duration::from_secs(5), writer)
+            .await
+            .unwrap()
+            .unwrap();
+        let (first, second) = server.await.unwrap();
+
+        assert_eq!(first.batch_seq, 1);
+        assert_eq!(second.batch_seq, 2);
+        assert_eq!(first.agent_hostname, "first");
+        assert_eq!(second.agent_hostname, "second");
+        assert_eq!(counters.batches_acked.load(Ordering::Relaxed), 2);
+        assert!(counters.batches_retried.load(Ordering::Relaxed) >= 1);
+        assert_eq!(counters.connect_successes.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn agent_restart_uses_a_new_instance_and_resets_wire_sequence() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut old_stream, _) = listener.accept().await.unwrap();
+            let old = read_wire_batch(&mut old_stream).await;
+            write_wire_ack(&mut old_stream, &old.agent_instance_id, old.batch_seq).await;
+            drop(old_stream);
+
+            let (mut new_stream, _) = listener.accept().await.unwrap();
+            let new = read_wire_batch(&mut new_stream).await;
+            write_wire_ack(&mut new_stream, &new.agent_instance_id, new.batch_seq).await;
+            (old, new)
+        });
+
+        let old_counters = Arc::new(TransportCounters::default());
+        let old_writer = spawn_test_writer(
+            address,
+            Vec::new(),
+            vec![queued_batch("agent-old-instance", "old")],
+            Arc::clone(&old_counters),
+        );
+        time::timeout(Duration::from_secs(5), old_writer)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let new_counters = Arc::new(TransportCounters::default());
+        let new_writer = spawn_test_writer(
+            address,
+            Vec::new(),
+            vec![queued_batch("agent-new-instance", "new")],
+            Arc::clone(&new_counters),
+        );
+        time::timeout(Duration::from_secs(5), new_writer)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let (old, new) = server.await.unwrap();
+        assert_ne!(old.agent_instance_id, new.agent_instance_id);
+        assert_eq!(old.batch_seq, 1);
+        assert_eq!(new.batch_seq, 1);
+        assert_eq!(old_counters.batches_acked.load(Ordering::Relaxed), 1);
+        assert_eq!(new_counters.batches_acked.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn priority_queue_order_defines_monotonic_wire_sequence() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let first = read_wire_batch(&mut stream).await;
+            write_wire_ack(&mut stream, &first.agent_instance_id, first.batch_seq).await;
+            let second = read_wire_batch(&mut stream).await;
+            write_wire_ack(&mut stream, &second.agent_instance_id, second.batch_seq).await;
+            (first, second)
+        });
+
+        let counters = Arc::new(TransportCounters::default());
+        let writer = spawn_test_writer(
+            address,
+            vec![queued_batch("agent-priority", "priority")],
+            vec![queued_batch("agent-priority", "normal")],
+            Arc::clone(&counters),
+        );
+        time::timeout(Duration::from_secs(5), writer)
+            .await
+            .unwrap()
+            .unwrap();
+        let (first, second) = server.await.unwrap();
+
+        assert_eq!(first.agent_hostname, "priority");
+        assert_eq!(first.batch_seq, 1);
+        assert_eq!(second.agent_hostname, "normal");
+        assert_eq!(second.batch_seq, 2);
+        assert_eq!(counters.batches_acked.load(Ordering::Relaxed), 2);
+        assert_eq!(counters.batches_retried.load(Ordering::Relaxed), 0);
     }
 }
