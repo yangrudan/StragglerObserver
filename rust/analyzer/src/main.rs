@@ -100,8 +100,24 @@ struct Args {
     stats_interval_ms: u64,
 
     /// Emit every valid incoming MetricRecord as a straggler_raw_metric JSON line.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "auto_debug_records")]
     debug_records: bool,
+
+    /// Buffer raw records and emit one job automatically when a slow iteration appears.
+    #[arg(long, conflicts_with = "debug_records")]
+    auto_debug_records: bool,
+
+    /// Global byte limit for the automatic debug pre-trigger ring buffer.
+    #[arg(long, default_value_t = 64 * 1024 * 1024)]
+    auto_debug_buffer_bytes: usize,
+
+    /// Consecutive clean iterations that stop an automatic debug session.
+    #[arg(long, default_value_t = 3)]
+    auto_debug_recovery_iterations: usize,
+
+    /// Iterations retained after the configured slow-streak confirmation point.
+    #[arg(long, default_value_t = 3)]
+    auto_debug_post_alert_iterations: usize,
 
     /// Zero selects the topology-derived automatic limit.
     #[arg(long, default_value_t = 0)]
@@ -189,6 +205,15 @@ impl Args {
             ("max-iteration-states", self.max_iteration_states),
             ("required-slow-iterations", self.required_slow_iterations),
             ("iteration-top-k", self.iteration_top_k),
+            ("auto-debug-buffer-bytes", self.auto_debug_buffer_bytes),
+            (
+                "auto-debug-recovery-iterations",
+                self.auto_debug_recovery_iterations,
+            ),
+            (
+                "auto-debug-post-alert-iterations",
+                self.auto_debug_post_alert_iterations,
+            ),
             (
                 "suppressed-anomaly-max-candidates-per-iteration",
                 self.suppressed_anomaly_max_candidates_per_iteration,
@@ -575,6 +600,279 @@ fn raw_metric_debug_line(
     })
 }
 
+struct BufferedRawMetric {
+    job_id: String,
+    line: String,
+    retained_bytes: usize,
+}
+
+struct AutoDebugSession {
+    trigger_iteration_id: i64,
+    last_iteration_id: i64,
+    consecutive_clean_iterations: usize,
+}
+
+#[derive(Serialize)]
+struct AutoDebugLifecycleReport<'a> {
+    schema_version: u16,
+    event: &'static str,
+    job_id: &'a str,
+    trigger_iteration_id: i64,
+    current_iteration_id: i64,
+    reason: &'static str,
+    buffered_records_emitted: usize,
+    buffered_bytes_emitted: usize,
+    buffer_records_dropped_total: u64,
+    buffer_bytes_dropped_total: u64,
+    active_jobs: usize,
+}
+
+#[derive(Serialize)]
+struct AutoDebugDropReport {
+    schema_version: u16,
+    event: &'static str,
+    buffer_records_dropped_total: u64,
+    buffer_bytes_dropped_total: u64,
+    buffered_records: usize,
+    buffered_bytes: usize,
+    max_buffer_bytes: usize,
+}
+
+struct AutoDebugController {
+    max_buffer_bytes: usize,
+    buffer_bytes: usize,
+    buffer: VecDeque<BufferedRawMetric>,
+    active: HashMap<String, AutoDebugSession>,
+    cooldowns: HashMap<String, usize>,
+    buffer_records_dropped: u64,
+    buffer_bytes_dropped: u64,
+    next_drop_report: u64,
+}
+
+impl AutoDebugController {
+    fn new(max_buffer_bytes: usize) -> Self {
+        Self {
+            max_buffer_bytes,
+            buffer_bytes: 0,
+            buffer: VecDeque::new(),
+            active: HashMap::new(),
+            cooldowns: HashMap::new(),
+            buffer_records_dropped: 0,
+            buffer_bytes_dropped: 0,
+            next_drop_report: 1,
+        }
+    }
+
+    fn retained_bytes(job_id: &str, line: &str) -> usize {
+        std::mem::size_of::<BufferedRawMetric>()
+            .saturating_add(job_id.len())
+            .saturating_add(line.len())
+    }
+
+    fn observe_record(
+        &mut self,
+        agent_hostname: &str,
+        batch_sent_at_ns: u64,
+        record: &MetricRecord,
+    ) -> Option<String> {
+        if self.cooldowns.contains_key(&record.job_id) {
+            return None;
+        }
+        let line = raw_metric_debug_line(agent_hostname, batch_sent_at_ns, record).ok()?;
+        if self.active.contains_key(&record.job_id) {
+            return Some(line);
+        }
+
+        let retained_bytes = Self::retained_bytes(&record.job_id, &line);
+        if retained_bytes > self.max_buffer_bytes {
+            self.buffer_records_dropped = self.buffer_records_dropped.saturating_add(1);
+            self.buffer_bytes_dropped = self
+                .buffer_bytes_dropped
+                .saturating_add(retained_bytes as u64);
+            return self.take_drop_report();
+        }
+        while self.buffer_bytes.saturating_add(retained_bytes) > self.max_buffer_bytes {
+            let Some(expired) = self.buffer.pop_front() else {
+                break;
+            };
+            self.buffer_bytes = self.buffer_bytes.saturating_sub(expired.retained_bytes);
+            self.buffer_records_dropped = self.buffer_records_dropped.saturating_add(1);
+            self.buffer_bytes_dropped = self
+                .buffer_bytes_dropped
+                .saturating_add(expired.retained_bytes as u64);
+        }
+        self.buffer_bytes = self.buffer_bytes.saturating_add(retained_bytes);
+        self.buffer.push_back(BufferedRawMetric {
+            job_id: record.job_id.clone(),
+            line,
+            retained_bytes,
+        });
+        self.take_drop_report()
+    }
+
+    fn take_drop_report(&mut self) -> Option<String> {
+        if self.buffer_records_dropped < self.next_drop_report {
+            return None;
+        }
+        while self.next_drop_report <= self.buffer_records_dropped {
+            self.next_drop_report = self.next_drop_report.saturating_mul(2);
+            if self.next_drop_report == u64::MAX {
+                break;
+            }
+        }
+        Some(
+            serde_json::to_string(&AutoDebugDropReport {
+                schema_version: 1,
+                event: "straggler_auto_debug_records_dropped",
+                buffer_records_dropped_total: self.buffer_records_dropped,
+                buffer_bytes_dropped_total: self.buffer_bytes_dropped,
+                buffered_records: self.buffer.len(),
+                buffered_bytes: self.buffer_bytes,
+                max_buffer_bytes: self.max_buffer_bytes,
+            })
+            .expect("auto debug drop report is serializable"),
+        )
+    }
+
+    fn observe_timing(
+        &mut self,
+        job_id: &str,
+        iteration_id: i64,
+        slow: bool,
+        required_slow_iterations: usize,
+        recovery_iterations: usize,
+        post_alert_iterations: usize,
+    ) -> Vec<String> {
+        if let Some(clean_iterations) = self.cooldowns.get_mut(job_id) {
+            if slow {
+                *clean_iterations = 0;
+            } else {
+                *clean_iterations = clean_iterations.saturating_add(1);
+                if *clean_iterations >= recovery_iterations {
+                    self.cooldowns.remove(job_id);
+                }
+            }
+            return Vec::new();
+        }
+
+        if self.active.contains_key(job_id) {
+            let (trigger_iteration_id, stop_reason) = {
+                let session = self.active.get_mut(job_id).expect("active session exists");
+                if iteration_id <= session.last_iteration_id {
+                    return Vec::new();
+                }
+                session.last_iteration_id = iteration_id;
+                session.consecutive_clean_iterations = if slow {
+                    0
+                } else {
+                    session.consecutive_clean_iterations.saturating_add(1)
+                };
+                let captured_iterations = iteration_id
+                    .saturating_sub(session.trigger_iteration_id)
+                    .saturating_add(1) as usize;
+                let capture_limit = required_slow_iterations.saturating_add(post_alert_iterations);
+                let reason = if session.consecutive_clean_iterations >= recovery_iterations {
+                    Some("recovered")
+                } else if captured_iterations >= capture_limit {
+                    Some("capture_limit")
+                } else {
+                    None
+                };
+                (session.trigger_iteration_id, reason)
+            };
+            let Some(reason) = stop_reason else {
+                return Vec::new();
+            };
+            self.active.remove(job_id);
+            if reason == "capture_limit" {
+                self.cooldowns.insert(job_id.to_string(), 0);
+            }
+            return vec![self.lifecycle_line(
+                "straggler_auto_debug_stopped",
+                job_id,
+                trigger_iteration_id,
+                iteration_id,
+                reason,
+                0,
+                0,
+            )];
+        }
+
+        if !slow {
+            return Vec::new();
+        }
+
+        let mut retained = VecDeque::with_capacity(self.buffer.len());
+        let mut buffered_lines = Vec::new();
+        let mut buffered_bytes = 0_usize;
+        while let Some(entry) = self.buffer.pop_front() {
+            if entry.job_id == job_id {
+                self.buffer_bytes = self.buffer_bytes.saturating_sub(entry.retained_bytes);
+                buffered_bytes = buffered_bytes.saturating_add(entry.retained_bytes);
+                buffered_lines.push(entry.line);
+            } else {
+                retained.push_back(entry);
+            }
+        }
+        self.buffer = retained;
+        self.active.insert(
+            job_id.to_string(),
+            AutoDebugSession {
+                trigger_iteration_id: iteration_id,
+                last_iteration_id: iteration_id,
+                consecutive_clean_iterations: 0,
+            },
+        );
+
+        let mut output = Vec::with_capacity(buffered_lines.len().saturating_add(1));
+        output.push(self.lifecycle_line(
+            "straggler_auto_debug_started",
+            job_id,
+            iteration_id,
+            iteration_id,
+            "slow_iteration",
+            buffered_lines.len(),
+            buffered_bytes,
+        ));
+        output.extend(buffered_lines);
+        output
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lifecycle_line(
+        &self,
+        event: &'static str,
+        job_id: &str,
+        trigger_iteration_id: i64,
+        current_iteration_id: i64,
+        reason: &'static str,
+        buffered_records_emitted: usize,
+        buffered_bytes_emitted: usize,
+    ) -> String {
+        serde_json::to_string(&AutoDebugLifecycleReport {
+            schema_version: 1,
+            event,
+            job_id,
+            trigger_iteration_id,
+            current_iteration_id,
+            reason,
+            buffered_records_emitted,
+            buffered_bytes_emitted,
+            buffer_records_dropped_total: self.buffer_records_dropped,
+            buffer_bytes_dropped_total: self.buffer_bytes_dropped,
+            active_jobs: self.active.len(),
+        })
+        .expect("auto debug lifecycle report is serializable")
+    }
+
+    fn remove_jobs(&mut self, jobs: &HashSet<String>) {
+        self.active.retain(|job_id, _| !jobs.contains(job_id));
+        self.cooldowns.retain(|job_id, _| !jobs.contains(job_id));
+        self.buffer.retain(|entry| !jobs.contains(&entry.job_id));
+        self.buffer_bytes = self.buffer.iter().map(|entry| entry.retained_bytes).sum();
+    }
+}
+
 fn stamp_source_ip(records: &mut [MetricRecord], source_ip: &str) {
     for record in records {
         record.host_ip.clear();
@@ -677,6 +975,12 @@ impl<'a> SuppressedHookAnomalyReport<'a> {
         }
     }
 }
+
+enum TimingObservation {
+    Ignored,
+    Observed { slow: bool },
+}
+
 #[derive(Default)]
 struct IterationGate {
     states: HashMap<IterationKey, IterationState>,
@@ -792,11 +1096,11 @@ impl IterationGate {
         now: Instant,
         resources: &mut ResourceCounters,
         args: &Args,
-    ) {
+    ) -> TimingObservation {
         let (Some(expected_ms), Some(threshold)) =
             (record.expected_iteration_ms, record.iteration_overrun_ratio)
         else {
-            return;
+            return TimingObservation::Ignored;
         };
         let overrun_ratio = record.elapsed_ms / expected_ms - 1.0;
         let slow = overrun_ratio >= threshold;
@@ -805,7 +1109,7 @@ impl IterationGate {
             self.observe_slow_streak(&record.job_id, record.iteration_id, slow, now, args)
         else {
             self.stats.timing_records_ignored_out_of_order += 1;
-            return;
+            return TimingObservation::Ignored;
         };
         if slow {
             self.stats.slow_iterations += 1;
@@ -858,6 +1162,7 @@ impl IterationGate {
             }
         };
         self.stats.candidates_suppressed_normal_iteration += suppressed;
+        TimingObservation::Observed { slow }
     }
 
     fn upsert_suppressed_candidate(
@@ -2616,6 +2921,9 @@ async fn main() -> Result<()> {
         suppressed_log,
         ..IterationGate::default()
     };
+    let mut auto_debug = args
+        .auto_debug_records
+        .then(|| AutoDebugController::new(args.auto_debug_buffer_bytes));
     let mut device_gate = DeviceDegradationGate::default();
     let mut ticker = time::interval(Duration::from_millis(200));
     ticker.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
@@ -2625,8 +2933,15 @@ async fn main() -> Result<()> {
     gc_ticker.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let timeout = Duration::from_millis(args.window_timeout_ms);
 
+    let debug_records_mode = if args.debug_records {
+        "always"
+    } else if args.auto_debug_records {
+        "auto"
+    } else {
+        "off"
+    };
     eprintln!(
-        "straggler-analyzer bind={} pending_limit={} finalized_limit={} history_limit={} job_limit={} iteration_state_limit={} window_timeout_ms={} finalized_ttl_ms={} history_ttl_ms={} job_idle_ttl_ms={} iteration_state_ttl_ms={} iteration_correlation_wait_ms={} required_slow_iterations={} iteration_top_k={} ratio_threshold={} device_corroborating_ratio_threshold={} transfer_ratio_threshold={} robust_z_threshold={} history_windows={} required_bad_windows={} transfer_min_bytes={} transfer_min_excess_ms={} temporal_baseline_windows={} temporal_min_samples={} temporal_z_threshold={} episode_recovery_windows={} min_explanation_ratio={} debug_records={} dingtalk_enabled={} suppressed_anomaly_log={} suppressed_anomaly_max_bytes={} suppressed_anomaly_retained_files={} suppressed_anomaly_max_candidates_per_iteration={}",
+        "straggler-analyzer bind={} pending_limit={} finalized_limit={} history_limit={} job_limit={} iteration_state_limit={} window_timeout_ms={} finalized_ttl_ms={} history_ttl_ms={} job_idle_ttl_ms={} iteration_state_ttl_ms={} iteration_correlation_wait_ms={} required_slow_iterations={} iteration_top_k={} ratio_threshold={} device_corroborating_ratio_threshold={} transfer_ratio_threshold={} robust_z_threshold={} history_windows={} required_bad_windows={} transfer_min_bytes={} transfer_min_excess_ms={} temporal_baseline_windows={} temporal_min_samples={} temporal_z_threshold={} episode_recovery_windows={} min_explanation_ratio={} debug_records_mode={} auto_debug_buffer_bytes={} auto_debug_recovery_iterations={} auto_debug_post_alert_iterations={} dingtalk_enabled={} suppressed_anomaly_log={} suppressed_anomaly_max_bytes={} suppressed_anomaly_retained_files={} suppressed_anomaly_max_candidates_per_iteration={}",
         args.bind, args.resolved_max_pending_cohorts(), args.resolved_max_finalized_tombstones(),
         args.resolved_max_rank_histories(), args.max_active_jobs, args.max_iteration_states, args.window_timeout_ms,
         args.finalized_ttl().as_millis(), args.rank_history_ttl_ms, args.job_idle_ttl_ms,
@@ -2637,7 +2952,9 @@ async fn main() -> Result<()> {
         args.history_windows, args.required_bad_windows, args.transfer_min_bytes,
         args.transfer_min_excess_ms, args.temporal_baseline_windows, args.temporal_min_samples,
         args.temporal_z_threshold, args.episode_recovery_windows, args.min_explanation_ratio,
-        args.debug_records, dingtalk.enabled(), suppressed_log_path,
+        debug_records_mode, args.auto_debug_buffer_bytes,
+        args.auto_debug_recovery_iterations, args.auto_debug_post_alert_iterations,
+        dingtalk.enabled(), suppressed_log_path,
         args.suppressed_anomaly_max_bytes, args.suppressed_anomaly_retained_files,
         args.suppressed_anomaly_max_candidates_per_iteration,
     );
@@ -2664,6 +2981,9 @@ async fn main() -> Result<()> {
                 histories.retain(|key, _| !expired_jobs.contains(&key.job_id));
                 iteration_gate.remove_jobs(&expired_jobs);
                 device_gate.remove_jobs(&expired_jobs);
+                if let Some(controller) = auto_debug.as_mut() {
+                    controller.remove_jobs(&expired_jobs);
+                }
 
                 let before = finalized.len();
                 finalized.retain(|_, at| now.saturating_duration_since(*at) < args.finalized_ttl());
@@ -2753,14 +3073,39 @@ async fn main() -> Result<()> {
                         if let Ok(line) = raw_metric_debug_line(&agent_hostname, sent_at_ns, &record) {
                             println!("{line}");
                         }
+                    } else if let Some(controller) = auto_debug.as_mut() {
+                        if let Some(line) =
+                            controller.observe_record(&agent_hostname, sent_at_ns, &record)
+                        {
+                            println!("{line}");
+                        }
                     }
                     let now = Instant::now();
                     if record.is_iteration_timing() {
+                        let job_id = record.job_id.clone();
+                        let iteration_id = record.iteration_id;
                         touch_job(
                             &mut jobs, &mut windows, &mut finalized, &mut histories,
                             &mut resources, &record.job_id, now, &args,
                         );
-                        iteration_gate.observe_timing(record, now, &mut resources, &args);
+                        let observation =
+                            iteration_gate.observe_timing(record, now, &mut resources, &args);
+                        if let (
+                            Some(controller),
+                            TimingObservation::Observed { slow },
+                        ) = (auto_debug.as_mut(), observation)
+                        {
+                            for line in controller.observe_timing(
+                                &job_id,
+                                iteration_id,
+                                slow,
+                                args.required_slow_iterations,
+                                args.auto_debug_recovery_iterations,
+                                args.auto_debug_post_alert_iterations,
+                            ) {
+                                println!("{line}");
+                            }
+                        }
                     } else {
                         if !admit_record_for_analysis(&mut observability, &record, &args) {
                             continue;
@@ -2934,6 +3279,10 @@ mod tests {
             min_explanation_ratio: 0.05,
             stats_interval_ms: 5_000,
             debug_records: false,
+            auto_debug_records: false,
+            auto_debug_buffer_bytes: 64 * 1024 * 1024,
+            auto_debug_recovery_iterations: 3,
+            auto_debug_post_alert_iterations: 3,
             max_pending_cohorts: 50_000,
             max_finalized_tombstones: 250_000,
             max_rank_histories: 50_000,
@@ -3547,17 +3896,25 @@ mod tests {
     }
 
     #[test]
-    fn debug_records_default_off_and_flag_enables_it() {
-        assert!(
-            !Args::try_parse_from(["straggler-analyzer"])
-                .unwrap()
-                .debug_records
-        );
-        assert!(
-            Args::try_parse_from(["straggler-analyzer", "--debug-records"])
-                .unwrap()
-                .debug_records
-        );
+    fn debug_records_modes_are_off_always_or_auto() {
+        let defaults = Args::try_parse_from(["straggler-analyzer"]).unwrap();
+        assert!(!defaults.debug_records);
+        assert!(!defaults.auto_debug_records);
+
+        let always = Args::try_parse_from(["straggler-analyzer", "--debug-records"]).unwrap();
+        assert!(always.debug_records);
+        assert!(!always.auto_debug_records);
+
+        let auto = Args::try_parse_from(["straggler-analyzer", "--auto-debug-records"]).unwrap();
+        assert!(!auto.debug_records);
+        assert!(auto.auto_debug_records);
+
+        assert!(Args::try_parse_from([
+            "straggler-analyzer",
+            "--debug-records",
+            "--auto-debug-records",
+        ])
+        .is_err());
     }
 
     #[test]
@@ -3574,6 +3931,120 @@ mod tests {
         assert_eq!(value["record"]["region"], "mlp_compute");
         assert_eq!(value["record"]["elapsed_ms"], 12.5);
         assert_eq!(value["record"]["work_units"], 10);
+    }
+
+    #[test]
+    fn auto_debug_replays_only_the_slow_jobs_buffer_then_streams_it() {
+        let mut controller = AutoDebugController::new(1024 * 1024);
+        let mut alpha = metric(10.0);
+        alpha.job_id = "alpha".into();
+        alpha.iteration_id = 41;
+        let mut beta = metric(11.0);
+        beta.job_id = "beta".into();
+        beta.iteration_id = 41;
+        assert!(controller.observe_record("agent-a", 1, &alpha).is_none());
+        assert!(controller.observe_record("agent-b", 2, &beta).is_none());
+
+        let mut timing = iteration_record(41, 48_000.0);
+        timing.job_id = "alpha".into();
+        assert!(controller.observe_record("agent-a", 3, &timing).is_none());
+        let output = controller.observe_timing("alpha", 41, true, 5, 3, 3);
+
+        assert_eq!(output.len(), 3);
+        let started: serde_json::Value = serde_json::from_str(&output[0]).unwrap();
+        assert_eq!(started["event"], "straggler_auto_debug_started");
+        assert_eq!(started["job_id"], "alpha");
+        assert_eq!(started["buffered_records_emitted"], 2);
+        for line in &output[1..] {
+            let value: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(value["event"], "straggler_raw_metric");
+            assert_eq!(value["record"]["job_id"], "alpha");
+        }
+        assert_eq!(controller.buffer.len(), 1);
+        assert_eq!(controller.buffer.front().unwrap().job_id, "beta");
+
+        let streamed = controller
+            .observe_record("agent-a", 4, &alpha)
+            .expect("active job streams raw records");
+        let streamed: serde_json::Value = serde_json::from_str(&streamed).unwrap();
+        assert_eq!(streamed["record"]["job_id"], "alpha");
+    }
+
+    #[test]
+    fn auto_debug_stops_after_three_clean_iterations() {
+        let mut controller = AutoDebugController::new(1024 * 1024);
+        controller.observe_timing("job", 10, true, 5, 3, 3);
+        assert!(controller.active.contains_key("job"));
+
+        assert!(controller
+            .observe_timing("job", 11, false, 5, 3, 3)
+            .is_empty());
+        assert!(controller
+            .observe_timing("job", 12, false, 5, 3, 3)
+            .is_empty());
+        let stopped = controller.observe_timing("job", 13, false, 5, 3, 3);
+
+        assert_eq!(stopped.len(), 1);
+        let stopped: serde_json::Value = serde_json::from_str(&stopped[0]).unwrap();
+        assert_eq!(stopped["event"], "straggler_auto_debug_stopped");
+        assert_eq!(stopped["reason"], "recovered");
+        assert!(!controller.active.contains_key("job"));
+        assert!(!controller.cooldowns.contains_key("job"));
+    }
+
+    #[test]
+    fn auto_debug_capture_limit_requires_recovery_before_retrigger() {
+        let mut controller = AutoDebugController::new(1024 * 1024);
+        controller.observe_timing("job", 10, true, 2, 3, 1);
+        assert!(controller
+            .observe_timing("job", 11, true, 2, 3, 1)
+            .is_empty());
+        let stopped = controller.observe_timing("job", 12, true, 2, 3, 1);
+        let stopped: serde_json::Value = serde_json::from_str(&stopped[0]).unwrap();
+        assert_eq!(stopped["reason"], "capture_limit");
+        assert!(controller.cooldowns.contains_key("job"));
+
+        assert!(controller
+            .observe_timing("job", 13, true, 2, 3, 1)
+            .is_empty());
+        for iteration_id in 14..=16 {
+            assert!(controller
+                .observe_timing("job", iteration_id, false, 2, 3, 1)
+                .is_empty());
+        }
+        assert!(!controller.cooldowns.contains_key("job"));
+
+        let restarted = controller.observe_timing("job", 17, true, 2, 3, 1);
+        assert_eq!(restarted.len(), 1);
+        let restarted: serde_json::Value = serde_json::from_str(&restarted[0]).unwrap();
+        assert_eq!(restarted["event"], "straggler_auto_debug_started");
+    }
+
+    #[test]
+    fn auto_debug_buffer_is_bounded_and_reports_evictions() {
+        let mut first = metric(10.0);
+        first.job_id = "job".into();
+        first.iteration_id = 1;
+        let first_line = raw_metric_debug_line("agent", 1, &first).unwrap();
+        let capacity = AutoDebugController::retained_bytes(&first.job_id, &first_line);
+        let mut controller = AutoDebugController::new(capacity);
+        assert!(controller.observe_record("agent", 1, &first).is_none());
+
+        let mut second = first.clone();
+        second.iteration_id = 2;
+        let dropped = controller
+            .observe_record("agent", 2, &second)
+            .expect("first eviction emits an aggregate event");
+        let dropped: serde_json::Value = serde_json::from_str(&dropped).unwrap();
+        assert_eq!(dropped["event"], "straggler_auto_debug_records_dropped");
+        assert_eq!(controller.buffer.len(), 1);
+        assert_eq!(controller.buffer_records_dropped, 1);
+        assert!(controller.buffer_bytes <= capacity);
+
+        let output = controller.observe_timing("job", 2, true, 5, 3, 3);
+        let started: serde_json::Value = serde_json::from_str(&output[0]).unwrap();
+        assert_eq!(started["buffered_records_emitted"], 1);
+        assert_eq!(started["buffer_records_dropped_total"], 1);
     }
 
     #[test]

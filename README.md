@@ -417,12 +417,25 @@ export STRAGGLER_REQUIRED_SLOW_ITERATIONS=5
 历史 `median(excess)+k*MAD(excess)` 的较大者。持续异常只在 episode 首次确认时
 输出，连续 3 个干净观测后才允许下一次告警。
 
-需要比较异常 rank 与同 cohort 的全部正常 peer 时，可临时为 Analyzer 增加
-`--debug-records`；默认关闭。发布安装脚本可在 source 前设置：
+需要比较异常 rank 与同 cohort 的全部正常 peer 时，推荐让 Analyzer 在首次慢 iteration
+出现时自动采集对应 JOB。发布安装脚本可在 source 前设置：
 
 ```bash
-export STRAGGLER_DEBUG_RECORDS=1
+export STRAGGLER_DEBUG_RECORDS=auto
 ```
+
+auto 模式始终维护一个默认 64 MiB 的全局有界前置缓冲，但不会常态写出 raw 日志。
+现有 iteration 状态机接受某个 JOB 的首次慢 iteration 后，Analyzer 输出
+`straggler_auto_debug_started`，回放缓冲中该 JOB 的记录，并只继续输出该 JOB。
+连续 3 个正常 iteration，或采集达到“告警确认阈值 + 3 个 iteration”后输出
+`straggler_auto_debug_stopped` 并停止。持续慢触发采集上限后会进入冷却，恢复前不会
+反复开启。缓冲淘汰累计数包含在启停事件的 `buffer_records_dropped_total` 和
+`buffer_bytes_dropped_total` 字段中；累计淘汰数跨越 1、2、4、8…阈值时还会输出
+`straggler_auto_debug_records_dropped` 聚合事件，避免逐条淘汰刷屏。
+
+`STRAGGLER_DEBUG_RECORDS=0` 完全关闭，`1` 保留原有的始终输出行为。auto 参数可通过
+`STRAGGLER_AUTO_DEBUG_BUFFER_BYTES`、`STRAGGLER_AUTO_DEBUG_RECOVERY_ITERATIONS`
+和 `STRAGGLER_AUTO_DEBUG_POST_ALERT_ITERATIONS` 调整。
 
 Debug 模式仍输出通过协议校验的小传输 raw record；stats 中的
 `records_filtered_below_min_bytes` 表示其中有多少条没有进入分析。

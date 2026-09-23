@@ -117,12 +117,16 @@ if (( _straggler_rank == 0 )); then
       --suppressed-anomaly-max-bytes "${STRAGGLER_SUPPRESSED_ANOMALY_MAX_BYTES:-67108864}"
       --suppressed-anomaly-retained-files "${STRAGGLER_SUPPRESSED_ANOMALY_RETAINED_FILES:-5}"
       --suppressed-anomaly-max-candidates-per-iteration "${STRAGGLER_SUPPRESSED_ANOMALY_MAX_CANDIDATES_PER_ITERATION:-64}"
+      --auto-debug-buffer-bytes "${STRAGGLER_AUTO_DEBUG_BUFFER_BYTES:-67108864}"
+      --auto-debug-recovery-iterations "${STRAGGLER_AUTO_DEBUG_RECOVERY_ITERATIONS:-3}"
+      --auto-debug-post-alert-iterations "${STRAGGLER_AUTO_DEBUG_POST_ALERT_ITERATIONS:-3}"
     )
     case "${STRAGGLER_DEBUG_RECORDS:-0}" in
       1|true|TRUE|yes|YES|on|ON) _straggler_analyzer_args+=(--debug-records) ;;
+      auto|AUTO|Auto) _straggler_analyzer_args+=(--auto-debug-records) ;;
       0|false|FALSE|no|NO|off|OFF|"") ;;
       *)
-        _straggler_fail "STRAGGLER_DEBUG_RECORDS must be a boolean (0/1, false/true, no/yes, off/on)"
+        _straggler_fail "STRAGGLER_DEBUG_RECORDS must be 0, 1, or auto"
         return 1
         ;;
     esac

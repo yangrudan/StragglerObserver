@@ -108,7 +108,10 @@ Logs default to `$OUTPUT_DIR/straggler-logs/$JOB_ID`, or to
 - `STRAGGLER_REQUIRED_SLOW_ITERATIONS` (default 5; Analyzer alert gate)
 - `STRAGGLER_DINGTALK_WEBHOOK` (optional; inject the robot URL through a Secret)
 - `STRAGGLER_DINGTALK_COOLDOWN_SECONDS` (default 300; 0 disables cooldown)
-- `STRAGGLER_DEBUG_RECORDS` (default 0; set to 1 only for short raw-record diagnostics)
+- `STRAGGLER_DEBUG_RECORDS` (`0`, `1`, or `auto`; default 0)
+- `STRAGGLER_AUTO_DEBUG_BUFFER_BYTES` (default 67108864)
+- `STRAGGLER_AUTO_DEBUG_RECOVERY_ITERATIONS` (default 3)
+- `STRAGGLER_AUTO_DEBUG_POST_ALERT_ITERATIONS` (default 3)
 
 With `STRAGGLER_DEBUG_RECORDS=1`, Analyzer adds one `straggler_raw_metric` JSON line for every
 valid incoming `MetricRecord`, including all normal peer ranks rather than only anomaly output.
@@ -116,6 +119,13 @@ The complete wire record is nested under `record`, with `agent_hostname` and `ba
 on the outer object. Analyzer adds `host_ip` from the TCP peer address it actually observes.
 This can multiply `analyzer.log` volume and adds serialization/stdout work to the receive loop, so
 disable it after collecting a short diagnostic interval.
+
+With `STRAGGLER_DEBUG_RECORDS=auto`, Analyzer keeps a bounded 64 MiB pre-trigger ring buffer.
+The first accepted slow iteration starts output only for that JOB and replays that JOB's buffered
+records. Collection stops after three consecutive normal iterations or after the alert confirmation
+window plus three iterations. A sustained slowdown then stays in cooldown until recovery, preventing
+repeated unbounded log bursts. Search for `straggler_auto_debug_started`, `straggler_auto_debug_stopped`, and
+`straggler_auto_debug_records_dropped` to see the exact range and buffer eviction counters.
 
 All ranked alert entries mean **affected rank**, not proven fault source. DP2 pairwise output carries
 `pair_peer`. DingTalk payloads use one vertical Markdown text block per candidate for the affected rank,

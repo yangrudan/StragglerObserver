@@ -391,6 +391,18 @@ Analyzer 将告警输出为一行 JSON，包含原始 rank 信息、原始耗时
 
 ### 9.4 原始 rank 记录调试
 
+发布环境使用 `STRAGGLER_DEBUG_RECORDS=0|1|auto`。0 完全关闭；1 对每条有效记录始终
+输出；auto 在内存中维护默认 64 MiB 的全局环形缓冲，首次收到已通过 iteration
+状态机顺序检查的慢 iteration 后，只回放并继续输出对应 JOB。它连续看到默认 3 个正常
+iteration 后关闭；持续慢时最多采集 `required_slow_iterations + auto_debug_post_alert_iterations` 个 iteration，然后进入冷却，直至连续正常恢复。
+
+auto 启停分别输出 `straggler_auto_debug_started` 和
+`straggler_auto_debug_stopped`。事件包含触发/当前 iteration、停止原因、回放记录数与
+字节数，以及因容量被淘汰的累计记录数和字节数。前置缓冲按估算的字符串及条目保留字节
+严格淘汰最旧记录；不会无界增长。累计淘汰数跨越 1、2、4、8…阈值时输出
+`straggler_auto_debug_records_dropped` 聚合事件。JOB 过期 GC 同时清理其缓冲、
+活动会话和冷却状态。
+
 Analyzer 的 `--debug-records` 默认关闭。打开后，每条通过 `MetricRecord::is_valid()`
 校验的输入都会在进入 iteration/cohort/history 处理前，以
 `event=straggler_raw_metric` 额外输出一行 JSON。原始协议对象保存在 `record` 字段中，
@@ -897,6 +909,10 @@ python -m megatron_straggler_patch.launcher \
 | `--episode-recovery-windows` | 3 | 激活 episode 关闭前所需连续干净观测数 |
 | `--min-explanation-ratio` | 0.05 | 受影响 rank 成为慢迭代高解释度关联所需最低比例 |
 | `--debug-records` | false | 输出每条有效原始 rank 记录；仅用于短时诊断 |
+| `--auto-debug-records` | false | 首次慢 iteration 自动回放并采集对应 JOB；与 `--debug-records` 互斥 |
+| `--auto-debug-buffer-bytes` | 67108864 | auto 模式全局前置环形缓冲字节上限 |
+| `--auto-debug-recovery-iterations` | 3 | auto 会话关闭及冷却解除所需连续正常 iteration |
+| `--auto-debug-post-alert-iterations` | 3 | 告警确认阈值之后继续采集的 iteration 数 |
 | `--max-pending-cohorts` | 0（自动） | `PP × EP × region_slots × concurrent_windows × 2`，最小 1024；正值显式覆盖 |
 | `--max-finalized-tombstones` | 0（自动） | `PP × EP × region_slots × ceil(finalized_TTL/window_ms) × 2`，最小 10000 |
 | `--max-rank-histories` | 0（自动） | `world_size × region_slots`，默认限制在 200000～500000；正值显式覆盖 |
