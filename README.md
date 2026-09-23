@@ -51,7 +51,7 @@ region；连续 3 个窗口满足“一处至少慢 30%，另一处至少慢 10%
 异常候选只写日志，只有实际迭代耗时超过配置门槛才发送钉钉通知。
 
 ```text
-training ranks --UDS--> one node-agent per host --UDP--> analyzer
+training ranks --UDS--> one node-agent per host --TCP/ACK--> analyzer
        |                                               |
        +-- no collective / no barrier                  +-- JSON alert
 ```
@@ -364,7 +364,7 @@ DP2 的 `pairwise_ratio` 会同时输出 `pair_peer`。钉钉慢迭代告警使�
 纵向 Markdown 文字块：每个候选单独显示受影响 rank、节点、IP、拓扑 rank、peer、ratio、
 额外耗时、解释度与置信度；单项 NodeAlert 分别显示受影响 rank 与 pair peer。更大 cohort
 使用 median/MAD，没有唯一 pair，因此文字中明确显示“无固定 pair”，不会伪造配对。`host_ip` 由
-Analyzer 接收 UDP 数据报时读取源地址并覆盖填充，不依赖 hostname DNS；在 NAT/代理网络下
+Analyzer 接收 TCP 连接时读取对端地址并覆盖填充，不依赖 hostname DNS；在 NAT/代理网络下
 它表示 Analyzer 实际看到的源 IP。
 告警正文不使用 Markdown 表格、图片或 emoji 箭头，便于在桌面端与移动端直接阅读、搜索和复制。
 
@@ -417,12 +417,25 @@ export STRAGGLER_REQUIRED_SLOW_ITERATIONS=5
 历史 `median(excess)+k*MAD(excess)` 的较大者。持续异常只在 episode 首次确认时
 输出，连续 3 个干净观测后才允许下一次告警。
 
-需要比较异常 rank 与同 cohort 的全部正常 peer 时，可临时为 Analyzer 增加
-`--debug-records`；默认关闭。发布安装脚本可在 source 前设置：
+需要比较异常 rank 与同 cohort 的全部正常 peer 时，推荐让 Analyzer 在首次慢 iteration
+出现时自动采集对应 JOB。发布安装脚本可在 source 前设置：
 
 ```bash
-export STRAGGLER_DEBUG_RECORDS=1
+export STRAGGLER_DEBUG_RECORDS=auto
 ```
+
+auto 模式始终维护一个默认 64 MiB 的全局有界前置缓冲，但不会常态写出 raw 日志。
+现有 iteration 状态机接受某个 JOB 的首次慢 iteration 后，Analyzer 输出
+`straggler_auto_debug_started`，回放缓冲中该 JOB 的记录，并只继续输出该 JOB。
+连续 3 个正常 iteration，或采集达到“告警确认阈值 + 3 个 iteration”后输出
+`straggler_auto_debug_stopped` 并停止。持续慢触发采集上限后会进入冷却，恢复前不会
+反复开启。缓冲淘汰累计数包含在启停事件的 `buffer_records_dropped_total` 和
+`buffer_bytes_dropped_total` 字段中；累计淘汰数跨越 1、2、4、8…阈值时还会输出
+`straggler_auto_debug_records_dropped` 聚合事件，避免逐条淘汰刷屏。
+
+`STRAGGLER_DEBUG_RECORDS=0` 完全关闭，`1` 保留原有的始终输出行为。auto 参数可通过
+`STRAGGLER_AUTO_DEBUG_BUFFER_BYTES`、`STRAGGLER_AUTO_DEBUG_RECOVERY_ITERATIONS`
+和 `STRAGGLER_AUTO_DEBUG_POST_ALERT_ITERATIONS` 调整。
 
 Debug 模式仍输出通过协议校验的小传输 raw record；stats 中的
 `records_filtered_below_min_bytes` 表示其中有多少条没有进入分析。
@@ -552,7 +565,7 @@ Analyzer 重启不会恢复内存队列，队列满时尚未接纳的新通知�
 - rank 侧队列和 UDS 均有界、非阻塞；队列满、socket 不存在、Agent/Analyzer
   宕机时直接丢指标。
 - 没有 `torch.distributed` 通信、world barrier、rank 0 聚合和 pynvml。
-- UDP 不保证送达。告警会携带 `cohort_received`，生产上应监控样本覆盖率。
+- Agent→Analyzer 使用持久 TCP、处理后 ACK 和序号重试；训练 rank→Agent 的非阻塞 UDS 仍可在过载时丢样本，应监控两端 transport 统计和 cohort 覆盖率。
 - Analyzer v1 是单进程内存状态且无鉴权；应只绑定受控管理网地址。pending、墓碑、
   rank history、iteration gate 和活跃 job 已有默认 TTL/硬上限并输出 RSS/淘汰计数；超大规模长期
   多作业部署仍应增加持久队列和双实例容灾。

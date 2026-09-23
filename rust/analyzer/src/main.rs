@@ -1,13 +1,17 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
 use serde::Serialize;
-use straggler_protocol::{MetricBatch, MetricRecord, NodeAlert, RankPeer};
-use tokio::net::UdpSocket;
+use straggler_protocol::{BatchAck, MetricBatch, MetricRecord, NodeAlert, RankPeer};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, oneshot, Semaphore};
 use tokio::time;
 
 mod dingtalk;
@@ -23,6 +27,17 @@ const DEFAULT_TRANSFER_MIN_BYTES: u64 = 16 * 1024 * 1024;
 struct Args {
     #[arg(long, default_value = "0.0.0.0:39091")]
     bind: SocketAddr,
+
+    #[arg(long, default_value_t = 65_536)]
+    max_frame_bytes: usize,
+    #[arg(long, default_value_t = 4_096)]
+    ingest_queue_capacity: usize,
+    #[arg(long, default_value_t = 4_096)]
+    max_tcp_connections: usize,
+    #[arg(long, default_value_t = 3_600_000)]
+    agent_sequence_ttl_ms: u64,
+    #[arg(long, default_value_t = 100_000)]
+    max_agent_sequences: usize,
 
     #[arg(long, default_value_t = 48)]
     expected_per_cohort: usize,
@@ -85,15 +100,46 @@ struct Args {
     stats_interval_ms: u64,
 
     /// Emit every valid incoming MetricRecord as a straggler_raw_metric JSON line.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "auto_debug_records")]
     debug_records: bool,
 
-    #[arg(long, default_value_t = 50_000)]
+    /// Buffer raw records and emit one job automatically when a slow iteration appears.
+    #[arg(long, conflicts_with = "debug_records")]
+    auto_debug_records: bool,
+
+    /// Global byte limit for the automatic debug pre-trigger ring buffer.
+    #[arg(long, default_value_t = 64 * 1024 * 1024)]
+    auto_debug_buffer_bytes: usize,
+
+    /// Consecutive clean iterations that stop an automatic debug session.
+    #[arg(long, default_value_t = 3)]
+    auto_debug_recovery_iterations: usize,
+
+    /// Iterations retained after the configured slow-streak confirmation point.
+    #[arg(long, default_value_t = 3)]
+    auto_debug_post_alert_iterations: usize,
+
+    /// Zero selects the topology-derived automatic limit.
+    #[arg(long, default_value_t = 0)]
     max_pending_cohorts: usize,
-    #[arg(long, default_value_t = 250_000)]
+    /// Zero selects the cohort-rate/TTL-derived automatic limit.
+    #[arg(long, default_value_t = 0)]
     max_finalized_tombstones: usize,
-    #[arg(long, default_value_t = 50_000)]
+    /// Zero selects world-size × region-slots, clamped to 200k..500k.
+    #[arg(long, default_value_t = 0)]
     max_rank_histories: usize,
+    #[arg(long, default_value_t = 1)]
+    topology_world_size: usize,
+    #[arg(long, default_value_t = 1)]
+    topology_pp: usize,
+    #[arg(long, default_value_t = 1)]
+    topology_ep: usize,
+    #[arg(long, default_value_t = 32)]
+    capacity_region_slots: usize,
+    #[arg(long, default_value_t = 8)]
+    capacity_concurrent_windows: usize,
+    #[arg(long, default_value_t = 1_000)]
+    capacity_window_ms: u64,
     #[arg(long, default_value_t = 10_000)]
     max_active_jobs: usize,
     #[arg(long, default_value_t = 60_000)]
@@ -143,13 +189,31 @@ impl Args {
             ("temporal-baseline-windows", self.temporal_baseline_windows),
             ("temporal-min-samples", self.temporal_min_samples),
             ("episode-recovery-windows", self.episode_recovery_windows),
-            ("max-pending-cohorts", self.max_pending_cohorts),
-            ("max-finalized-tombstones", self.max_finalized_tombstones),
-            ("max-rank-histories", self.max_rank_histories),
+            ("max-frame-bytes", self.max_frame_bytes),
+            ("ingest-queue-capacity", self.ingest_queue_capacity),
+            ("max-tcp-connections", self.max_tcp_connections),
+            ("max-agent-sequences", self.max_agent_sequences),
+            ("topology-world-size", self.topology_world_size),
+            ("topology-pp", self.topology_pp),
+            ("topology-ep", self.topology_ep),
+            ("capacity-region-slots", self.capacity_region_slots),
+            (
+                "capacity-concurrent-windows",
+                self.capacity_concurrent_windows,
+            ),
             ("max-active-jobs", self.max_active_jobs),
             ("max-iteration-states", self.max_iteration_states),
             ("required-slow-iterations", self.required_slow_iterations),
             ("iteration-top-k", self.iteration_top_k),
+            ("auto-debug-buffer-bytes", self.auto_debug_buffer_bytes),
+            (
+                "auto-debug-recovery-iterations",
+                self.auto_debug_recovery_iterations,
+            ),
+            (
+                "auto-debug-post-alert-iterations",
+                self.auto_debug_post_alert_iterations,
+            ),
             (
                 "suppressed-anomaly-max-candidates-per-iteration",
                 self.suppressed_anomaly_max_candidates_per_iteration,
@@ -167,6 +231,8 @@ impl Args {
             ("job-idle-ttl-ms", self.job_idle_ttl_ms),
             ("state-gc-interval-ms", self.state_gc_interval_ms),
             ("iteration-state-ttl-ms", self.iteration_state_ttl_ms),
+            ("agent-sequence-ttl-ms", self.agent_sequence_ttl_ms),
+            ("capacity-window-ms", self.capacity_window_ms),
         ] {
             if value == 0 {
                 bail!("--{name} must be greater than zero");
@@ -216,12 +282,53 @@ impl Args {
         if self.suppressed_anomaly_max_bytes == 0 {
             bail!("--suppressed-anomaly-max-bytes must be greater than zero");
         }
+        if self.max_frame_bytes < 256 {
+            bail!("--max-frame-bytes must be at least 256");
+        }
         Ok(())
     }
 
     fn finalized_ttl(&self) -> Duration {
         Duration::from_millis(self.finalized_ttl_ms)
             .max(Duration::from_millis(self.window_timeout_ms).saturating_mul(4))
+    }
+
+    fn cohort_stream_capacity(&self) -> usize {
+        self.topology_pp
+            .saturating_mul(self.topology_ep)
+            .saturating_mul(self.capacity_region_slots)
+    }
+
+    fn resolved_max_pending_cohorts(&self) -> usize {
+        if self.max_pending_cohorts > 0 {
+            return self.max_pending_cohorts;
+        }
+        self.cohort_stream_capacity()
+            .saturating_mul(self.capacity_concurrent_windows)
+            .saturating_mul(2)
+            .max(1_024)
+    }
+
+    fn resolved_max_finalized_tombstones(&self) -> usize {
+        if self.max_finalized_tombstones > 0 {
+            return self.max_finalized_tombstones;
+        }
+        let ttl_ms = self.finalized_ttl().as_millis().min(u64::MAX as u128) as u64;
+        let retained_windows =
+            ttl_ms.saturating_add(self.capacity_window_ms - 1) / self.capacity_window_ms;
+        self.cohort_stream_capacity()
+            .saturating_mul(retained_windows as usize)
+            .saturating_mul(2)
+            .max(10_000)
+    }
+
+    fn resolved_max_rank_histories(&self) -> usize {
+        if self.max_rank_histories > 0 {
+            return self.max_rank_histories;
+        }
+        self.topology_world_size
+            .saturating_mul(self.capacity_region_slots)
+            .clamp(200_000, 500_000)
     }
 }
 
@@ -493,6 +600,279 @@ fn raw_metric_debug_line(
     })
 }
 
+struct BufferedRawMetric {
+    job_id: String,
+    line: String,
+    retained_bytes: usize,
+}
+
+struct AutoDebugSession {
+    trigger_iteration_id: i64,
+    last_iteration_id: i64,
+    consecutive_clean_iterations: usize,
+}
+
+#[derive(Serialize)]
+struct AutoDebugLifecycleReport<'a> {
+    schema_version: u16,
+    event: &'static str,
+    job_id: &'a str,
+    trigger_iteration_id: i64,
+    current_iteration_id: i64,
+    reason: &'static str,
+    buffered_records_emitted: usize,
+    buffered_bytes_emitted: usize,
+    buffer_records_dropped_total: u64,
+    buffer_bytes_dropped_total: u64,
+    active_jobs: usize,
+}
+
+#[derive(Serialize)]
+struct AutoDebugDropReport {
+    schema_version: u16,
+    event: &'static str,
+    buffer_records_dropped_total: u64,
+    buffer_bytes_dropped_total: u64,
+    buffered_records: usize,
+    buffered_bytes: usize,
+    max_buffer_bytes: usize,
+}
+
+struct AutoDebugController {
+    max_buffer_bytes: usize,
+    buffer_bytes: usize,
+    buffer: VecDeque<BufferedRawMetric>,
+    active: HashMap<String, AutoDebugSession>,
+    cooldowns: HashMap<String, usize>,
+    buffer_records_dropped: u64,
+    buffer_bytes_dropped: u64,
+    next_drop_report: u64,
+}
+
+impl AutoDebugController {
+    fn new(max_buffer_bytes: usize) -> Self {
+        Self {
+            max_buffer_bytes,
+            buffer_bytes: 0,
+            buffer: VecDeque::new(),
+            active: HashMap::new(),
+            cooldowns: HashMap::new(),
+            buffer_records_dropped: 0,
+            buffer_bytes_dropped: 0,
+            next_drop_report: 1,
+        }
+    }
+
+    fn retained_bytes(job_id: &str, line: &str) -> usize {
+        std::mem::size_of::<BufferedRawMetric>()
+            .saturating_add(job_id.len())
+            .saturating_add(line.len())
+    }
+
+    fn observe_record(
+        &mut self,
+        agent_hostname: &str,
+        batch_sent_at_ns: u64,
+        record: &MetricRecord,
+    ) -> Option<String> {
+        if self.cooldowns.contains_key(&record.job_id) {
+            return None;
+        }
+        let line = raw_metric_debug_line(agent_hostname, batch_sent_at_ns, record).ok()?;
+        if self.active.contains_key(&record.job_id) {
+            return Some(line);
+        }
+
+        let retained_bytes = Self::retained_bytes(&record.job_id, &line);
+        if retained_bytes > self.max_buffer_bytes {
+            self.buffer_records_dropped = self.buffer_records_dropped.saturating_add(1);
+            self.buffer_bytes_dropped = self
+                .buffer_bytes_dropped
+                .saturating_add(retained_bytes as u64);
+            return self.take_drop_report();
+        }
+        while self.buffer_bytes.saturating_add(retained_bytes) > self.max_buffer_bytes {
+            let Some(expired) = self.buffer.pop_front() else {
+                break;
+            };
+            self.buffer_bytes = self.buffer_bytes.saturating_sub(expired.retained_bytes);
+            self.buffer_records_dropped = self.buffer_records_dropped.saturating_add(1);
+            self.buffer_bytes_dropped = self
+                .buffer_bytes_dropped
+                .saturating_add(expired.retained_bytes as u64);
+        }
+        self.buffer_bytes = self.buffer_bytes.saturating_add(retained_bytes);
+        self.buffer.push_back(BufferedRawMetric {
+            job_id: record.job_id.clone(),
+            line,
+            retained_bytes,
+        });
+        self.take_drop_report()
+    }
+
+    fn take_drop_report(&mut self) -> Option<String> {
+        if self.buffer_records_dropped < self.next_drop_report {
+            return None;
+        }
+        while self.next_drop_report <= self.buffer_records_dropped {
+            self.next_drop_report = self.next_drop_report.saturating_mul(2);
+            if self.next_drop_report == u64::MAX {
+                break;
+            }
+        }
+        Some(
+            serde_json::to_string(&AutoDebugDropReport {
+                schema_version: 1,
+                event: "straggler_auto_debug_records_dropped",
+                buffer_records_dropped_total: self.buffer_records_dropped,
+                buffer_bytes_dropped_total: self.buffer_bytes_dropped,
+                buffered_records: self.buffer.len(),
+                buffered_bytes: self.buffer_bytes,
+                max_buffer_bytes: self.max_buffer_bytes,
+            })
+            .expect("auto debug drop report is serializable"),
+        )
+    }
+
+    fn observe_timing(
+        &mut self,
+        job_id: &str,
+        iteration_id: i64,
+        slow: bool,
+        required_slow_iterations: usize,
+        recovery_iterations: usize,
+        post_alert_iterations: usize,
+    ) -> Vec<String> {
+        if let Some(clean_iterations) = self.cooldowns.get_mut(job_id) {
+            if slow {
+                *clean_iterations = 0;
+            } else {
+                *clean_iterations = clean_iterations.saturating_add(1);
+                if *clean_iterations >= recovery_iterations {
+                    self.cooldowns.remove(job_id);
+                }
+            }
+            return Vec::new();
+        }
+
+        if self.active.contains_key(job_id) {
+            let (trigger_iteration_id, stop_reason) = {
+                let session = self.active.get_mut(job_id).expect("active session exists");
+                if iteration_id <= session.last_iteration_id {
+                    return Vec::new();
+                }
+                session.last_iteration_id = iteration_id;
+                session.consecutive_clean_iterations = if slow {
+                    0
+                } else {
+                    session.consecutive_clean_iterations.saturating_add(1)
+                };
+                let captured_iterations = iteration_id
+                    .saturating_sub(session.trigger_iteration_id)
+                    .saturating_add(1) as usize;
+                let capture_limit = required_slow_iterations.saturating_add(post_alert_iterations);
+                let reason = if session.consecutive_clean_iterations >= recovery_iterations {
+                    Some("recovered")
+                } else if captured_iterations >= capture_limit {
+                    Some("capture_limit")
+                } else {
+                    None
+                };
+                (session.trigger_iteration_id, reason)
+            };
+            let Some(reason) = stop_reason else {
+                return Vec::new();
+            };
+            self.active.remove(job_id);
+            if reason == "capture_limit" {
+                self.cooldowns.insert(job_id.to_string(), 0);
+            }
+            return vec![self.lifecycle_line(
+                "straggler_auto_debug_stopped",
+                job_id,
+                trigger_iteration_id,
+                iteration_id,
+                reason,
+                0,
+                0,
+            )];
+        }
+
+        if !slow {
+            return Vec::new();
+        }
+
+        let mut retained = VecDeque::with_capacity(self.buffer.len());
+        let mut buffered_lines = Vec::new();
+        let mut buffered_bytes = 0_usize;
+        while let Some(entry) = self.buffer.pop_front() {
+            if entry.job_id == job_id {
+                self.buffer_bytes = self.buffer_bytes.saturating_sub(entry.retained_bytes);
+                buffered_bytes = buffered_bytes.saturating_add(entry.retained_bytes);
+                buffered_lines.push(entry.line);
+            } else {
+                retained.push_back(entry);
+            }
+        }
+        self.buffer = retained;
+        self.active.insert(
+            job_id.to_string(),
+            AutoDebugSession {
+                trigger_iteration_id: iteration_id,
+                last_iteration_id: iteration_id,
+                consecutive_clean_iterations: 0,
+            },
+        );
+
+        let mut output = Vec::with_capacity(buffered_lines.len().saturating_add(1));
+        output.push(self.lifecycle_line(
+            "straggler_auto_debug_started",
+            job_id,
+            iteration_id,
+            iteration_id,
+            "slow_iteration",
+            buffered_lines.len(),
+            buffered_bytes,
+        ));
+        output.extend(buffered_lines);
+        output
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lifecycle_line(
+        &self,
+        event: &'static str,
+        job_id: &str,
+        trigger_iteration_id: i64,
+        current_iteration_id: i64,
+        reason: &'static str,
+        buffered_records_emitted: usize,
+        buffered_bytes_emitted: usize,
+    ) -> String {
+        serde_json::to_string(&AutoDebugLifecycleReport {
+            schema_version: 1,
+            event,
+            job_id,
+            trigger_iteration_id,
+            current_iteration_id,
+            reason,
+            buffered_records_emitted,
+            buffered_bytes_emitted,
+            buffer_records_dropped_total: self.buffer_records_dropped,
+            buffer_bytes_dropped_total: self.buffer_bytes_dropped,
+            active_jobs: self.active.len(),
+        })
+        .expect("auto debug lifecycle report is serializable")
+    }
+
+    fn remove_jobs(&mut self, jobs: &HashSet<String>) {
+        self.active.retain(|job_id, _| !jobs.contains(job_id));
+        self.cooldowns.retain(|job_id, _| !jobs.contains(job_id));
+        self.buffer.retain(|entry| !jobs.contains(&entry.job_id));
+        self.buffer_bytes = self.buffer.iter().map(|entry| entry.retained_bytes).sum();
+    }
+}
+
 fn stamp_source_ip(records: &mut [MetricRecord], source_ip: &str) {
     for record in records {
         record.host_ip.clear();
@@ -595,6 +975,12 @@ impl<'a> SuppressedHookAnomalyReport<'a> {
         }
     }
 }
+
+enum TimingObservation {
+    Ignored,
+    Observed { slow: bool },
+}
+
 #[derive(Default)]
 struct IterationGate {
     states: HashMap<IterationKey, IterationState>,
@@ -710,11 +1096,11 @@ impl IterationGate {
         now: Instant,
         resources: &mut ResourceCounters,
         args: &Args,
-    ) {
+    ) -> TimingObservation {
         let (Some(expected_ms), Some(threshold)) =
             (record.expected_iteration_ms, record.iteration_overrun_ratio)
         else {
-            return;
+            return TimingObservation::Ignored;
         };
         let overrun_ratio = record.elapsed_ms / expected_ms - 1.0;
         let slow = overrun_ratio >= threshold;
@@ -723,7 +1109,7 @@ impl IterationGate {
             self.observe_slow_streak(&record.job_id, record.iteration_id, slow, now, args)
         else {
             self.stats.timing_records_ignored_out_of_order += 1;
-            return;
+            return TimingObservation::Ignored;
         };
         if slow {
             self.stats.slow_iterations += 1;
@@ -776,6 +1162,7 @@ impl IterationGate {
             }
         };
         self.stats.candidates_suppressed_normal_iteration += suppressed;
+        TimingObservation::Observed { slow }
     }
 
     fn upsert_suppressed_candidate(
@@ -1164,7 +1551,7 @@ impl DeviceDegradationGate {
     }
 
     fn ensure_rank_capacity(&mut self, resources: &mut ResourceCounters, args: &Args) {
-        if self.ranks.len() < args.max_rank_histories {
+        if self.ranks.len() < args.resolved_max_rank_histories() {
             return;
         }
         if let Some(oldest) = self
@@ -1347,6 +1734,75 @@ struct AnalyzerStateReport {
     device_rank_states: usize,
 }
 
+#[derive(Default)]
+struct TcpTransportCounters {
+    connections_accepted: AtomicU64,
+    connections_rejected: AtomicU64,
+    connections_active: AtomicU64,
+    connections_closed: AtomicU64,
+    frame_read_errors: AtomicU64,
+    invalid_frames: AtomicU64,
+    oversized_frames: AtomicU64,
+    batches_received: AtomicU64,
+    batches_processed: AtomicU64,
+    duplicate_batches: AtomicU64,
+    sequence_gaps: AtomicU64,
+    agent_sequence_evictions: AtomicU64,
+    records_processed: AtomicU64,
+    acks_sent: AtomicU64,
+    ack_write_failures: AtomicU64,
+}
+
+#[derive(Serialize)]
+struct TcpTransportSnapshot {
+    protocol: &'static str,
+    ingest_queue_depth: usize,
+    tracked_agent_sequences: usize,
+    connections_accepted: u64,
+    connections_rejected: u64,
+    connections_active: u64,
+    connections_closed: u64,
+    frame_read_errors: u64,
+    invalid_frames: u64,
+    oversized_frames: u64,
+    batches_received: u64,
+    batches_processed: u64,
+    duplicate_batches: u64,
+    sequence_gaps: u64,
+    agent_sequence_evictions: u64,
+    records_processed: u64,
+    acks_sent: u64,
+    ack_write_failures: u64,
+}
+
+impl TcpTransportCounters {
+    fn snapshot(
+        &self,
+        ingest_queue_depth: usize,
+        tracked_agent_sequences: usize,
+    ) -> TcpTransportSnapshot {
+        TcpTransportSnapshot {
+            protocol: "tcp",
+            ingest_queue_depth,
+            tracked_agent_sequences,
+            connections_accepted: self.connections_accepted.load(Ordering::Relaxed),
+            connections_rejected: self.connections_rejected.load(Ordering::Relaxed),
+            connections_active: self.connections_active.load(Ordering::Relaxed),
+            connections_closed: self.connections_closed.load(Ordering::Relaxed),
+            frame_read_errors: self.frame_read_errors.load(Ordering::Relaxed),
+            invalid_frames: self.invalid_frames.load(Ordering::Relaxed),
+            oversized_frames: self.oversized_frames.load(Ordering::Relaxed),
+            batches_received: self.batches_received.load(Ordering::Relaxed),
+            batches_processed: self.batches_processed.load(Ordering::Relaxed),
+            duplicate_batches: self.duplicate_batches.load(Ordering::Relaxed),
+            sequence_gaps: self.sequence_gaps.load(Ordering::Relaxed),
+            agent_sequence_evictions: self.agent_sequence_evictions.load(Ordering::Relaxed),
+            records_processed: self.records_processed.load(Ordering::Relaxed),
+            acks_sent: self.acks_sent.load(Ordering::Relaxed),
+            ack_write_failures: self.ack_write_failures.load(Ordering::Relaxed),
+        }
+    }
+}
 #[derive(Serialize)]
 struct AnalyzerStatsReport<'a> {
     schema_version: u16,
@@ -1356,6 +1812,7 @@ struct AnalyzerStatsReport<'a> {
     resource_counters: &'a ResourceCounters,
     iteration_gate: &'a IterationGateStats,
     device_gate: &'a DeviceGateStats,
+    transport: TcpTransportSnapshot,
     dingtalk: DingTalkCountersSnapshot,
 }
 
@@ -1383,6 +1840,9 @@ fn emit_analyzer_stats(
     iteration_gate: &IterationGate,
     device_gate: &DeviceDegradationGate,
     dingtalk: &DingTalkNotifier,
+    transport: &TcpTransportCounters,
+    ingest_queue_depth: usize,
+    tracked_agent_sequences: usize,
     args: &Args,
 ) {
     let report = AnalyzerStatsReport {
@@ -1392,11 +1852,11 @@ fn emit_analyzer_stats(
         state: AnalyzerStateReport {
             rss_kib: read_rss_kib(),
             pending_cohorts: windows.len(),
-            max_pending_cohorts: args.max_pending_cohorts,
+            max_pending_cohorts: args.resolved_max_pending_cohorts(),
             finalized_tombstones: finalized.len(),
-            max_finalized_tombstones: args.max_finalized_tombstones,
+            max_finalized_tombstones: args.resolved_max_finalized_tombstones(),
             rank_histories: histories.len(),
-            max_rank_histories: args.max_rank_histories,
+            max_rank_histories: args.resolved_max_rank_histories(),
             active_jobs: jobs.len(),
             max_active_jobs: args.max_active_jobs,
             iteration_states: iteration_gate.states.len(),
@@ -1407,6 +1867,7 @@ fn emit_analyzer_stats(
         resource_counters: resources,
         iteration_gate: &iteration_gate.stats,
         device_gate: &device_gate.stats,
+        transport: transport.snapshot(ingest_queue_depth, tracked_agent_sequences),
         dingtalk: dingtalk.snapshot(),
     };
     if let Ok(line) = serde_json::to_string(&report) {
@@ -1735,10 +2196,11 @@ fn add_finalized(
     now: Instant,
     args: &Args,
 ) {
-    if !finalized.contains_key(&key) && finalized.len() >= args.max_finalized_tombstones {
+    if !finalized.contains_key(&key) && finalized.len() >= args.resolved_max_finalized_tombstones()
+    {
         let remove_count = finalized
             .len()
-            .saturating_sub(low_watermark(args.max_finalized_tombstones))
+            .saturating_sub(low_watermark(args.resolved_max_finalized_tombstones()))
             .max(1);
         let mut ordered: Vec<_> = finalized
             .iter()
@@ -1761,12 +2223,12 @@ fn ensure_pending_capacity(
     now: Instant,
     args: &Args,
 ) {
-    if windows.len() < args.max_pending_cohorts {
+    if windows.len() < args.resolved_max_pending_cohorts() {
         return;
     }
     let remove_count = windows
         .len()
-        .saturating_sub(low_watermark(args.max_pending_cohorts))
+        .saturating_sub(low_watermark(args.resolved_max_pending_cohorts()))
         .max(1);
     let mut ordered: Vec<_> = windows
         .iter()
@@ -1786,12 +2248,12 @@ fn ensure_history_capacity(
     resources: &mut ResourceCounters,
     args: &Args,
 ) {
-    if histories.len() < args.max_rank_histories {
+    if histories.len() < args.resolved_max_rank_histories() {
         return;
     }
     let remove_count = histories
         .len()
-        .saturating_sub(low_watermark(args.max_rank_histories))
+        .saturating_sub(low_watermark(args.resolved_max_rank_histories()))
         .max(1);
     let mut ordered: Vec<_> = histories
         .iter()
@@ -2276,6 +2738,149 @@ fn analyze_window(
     }
 }
 
+struct IncomingBatch {
+    peer: SocketAddr,
+    batch: MetricBatch,
+    processed: oneshot::Sender<()>,
+}
+
+struct AgentSequenceState {
+    highest_processed: u64,
+    last_seen: Instant,
+}
+
+async fn handle_framed_connection<S>(
+    mut stream: S,
+    peer: SocketAddr,
+    ingest_tx: mpsc::Sender<IncomingBatch>,
+    counters: Arc<TcpTransportCounters>,
+    max_frame_bytes: usize,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    counters.connections_active.fetch_add(1, Ordering::Relaxed);
+    loop {
+        let length = match stream.read_u32().await {
+            Ok(length) => length as usize,
+            Err(error) => {
+                if error.kind() != std::io::ErrorKind::UnexpectedEof {
+                    counters.frame_read_errors.fetch_add(1, Ordering::Relaxed);
+                }
+                break;
+            }
+        };
+        if length == 0 || length > max_frame_bytes {
+            counters.oversized_frames.fetch_add(1, Ordering::Relaxed);
+            break;
+        }
+
+        let mut payload = vec![0_u8; length];
+        if stream.read_exact(&mut payload).await.is_err() {
+            counters.frame_read_errors.fetch_add(1, Ordering::Relaxed);
+            break;
+        }
+        let Ok(batch) = serde_json::from_slice::<MetricBatch>(&payload) else {
+            counters.invalid_frames.fetch_add(1, Ordering::Relaxed);
+            break;
+        };
+        if batch.schema_version != 1
+            || batch.agent_instance_id.is_empty()
+            || batch.agent_instance_id.len() > 512
+            || batch.batch_seq == 0
+            || batch.agent_hostname.is_empty()
+            || batch.records.is_empty()
+        {
+            counters.invalid_frames.fetch_add(1, Ordering::Relaxed);
+            break;
+        }
+
+        let ack = BatchAck {
+            schema_version: 1,
+            agent_instance_id: batch.agent_instance_id.clone(),
+            batch_seq: batch.batch_seq,
+        };
+        let (processed_tx, processed_rx) = oneshot::channel();
+        counters.batches_received.fetch_add(1, Ordering::Relaxed);
+        if ingest_tx
+            .send(IncomingBatch {
+                peer,
+                batch,
+                processed: processed_tx,
+            })
+            .await
+            .is_err()
+        {
+            break;
+        }
+        if processed_rx.await.is_err() {
+            break;
+        }
+
+        let Ok(ack_payload) = serde_json::to_vec(&ack) else {
+            break;
+        };
+        let Ok(ack_length) = u32::try_from(ack_payload.len()) else {
+            break;
+        };
+        if stream.write_u32(ack_length).await.is_err()
+            || stream.write_all(&ack_payload).await.is_err()
+            || stream.flush().await.is_err()
+        {
+            counters.ack_write_failures.fetch_add(1, Ordering::Relaxed);
+            break;
+        }
+        counters.acks_sent.fetch_add(1, Ordering::Relaxed);
+    }
+
+    counters.connections_active.fetch_sub(1, Ordering::Relaxed);
+    counters.connections_closed.fetch_add(1, Ordering::Relaxed);
+}
+
+async fn handle_tcp_connection(
+    stream: TcpStream,
+    peer: SocketAddr,
+    ingest_tx: mpsc::Sender<IncomingBatch>,
+    counters: Arc<TcpTransportCounters>,
+    max_frame_bytes: usize,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) {
+    let _ = stream.set_nodelay(true);
+    handle_framed_connection(stream, peer, ingest_tx, counters, max_frame_bytes, permit).await;
+}
+
+async fn tcp_accept_loop(
+    listener: TcpListener,
+    ingest_tx: mpsc::Sender<IncomingBatch>,
+    counters: Arc<TcpTransportCounters>,
+    max_frame_bytes: usize,
+    max_connections: usize,
+) {
+    let permits = Arc::new(Semaphore::new(max_connections));
+    loop {
+        let Ok((stream, peer)) = listener.accept().await else {
+            continue;
+        };
+        let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
+            counters
+                .connections_rejected
+                .fetch_add(1, Ordering::Relaxed);
+            drop(stream);
+            continue;
+        };
+        counters
+            .connections_accepted
+            .fetch_add(1, Ordering::Relaxed);
+        tokio::spawn(handle_tcp_connection(
+            stream,
+            peer,
+            ingest_tx.clone(),
+            Arc::clone(&counters),
+            max_frame_bytes,
+            permit,
+        ));
+    }
+}
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
@@ -2293,10 +2898,19 @@ async fn main() -> Result<()> {
         .path()
         .map(|path| path.display().to_string())
         .unwrap_or_else(|| "disabled".to_string());
-    let socket = UdpSocket::bind(args.bind)
+    let listener = TcpListener::bind(args.bind)
         .await
-        .with_context(|| format!("bind analyzer UDP {}", args.bind))?;
-    let mut buffer = vec![0_u8; 65_507];
+        .with_context(|| format!("bind analyzer TCP {}", args.bind))?;
+    let (ingest_tx, mut ingest_rx) = mpsc::channel(args.ingest_queue_capacity);
+    let transport = Arc::new(TcpTransportCounters::default());
+    let accept_task = tokio::spawn(tcp_accept_loop(
+        listener,
+        ingest_tx,
+        Arc::clone(&transport),
+        args.max_frame_bytes,
+        args.max_tcp_connections,
+    ));
+    let mut agent_sequences: HashMap<String, AgentSequenceState> = HashMap::new();
     let mut windows: HashMap<CohortKey, WindowState> = HashMap::new();
     let mut finalized: HashMap<CohortKey, Instant> = HashMap::new();
     let mut histories: HashMap<RankHistoryKey, RankHistory> = HashMap::new();
@@ -2307,6 +2921,9 @@ async fn main() -> Result<()> {
         suppressed_log,
         ..IterationGate::default()
     };
+    let mut auto_debug = args
+        .auto_debug_records
+        .then(|| AutoDebugController::new(args.auto_debug_buffer_bytes));
     let mut device_gate = DeviceDegradationGate::default();
     let mut ticker = time::interval(Duration::from_millis(200));
     ticker.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
@@ -2316,10 +2933,17 @@ async fn main() -> Result<()> {
     gc_ticker.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let timeout = Duration::from_millis(args.window_timeout_ms);
 
+    let debug_records_mode = if args.debug_records {
+        "always"
+    } else if args.auto_debug_records {
+        "auto"
+    } else {
+        "off"
+    };
     eprintln!(
-        "straggler-analyzer bind={} pending_limit={} finalized_limit={} history_limit={} job_limit={} iteration_state_limit={} window_timeout_ms={} finalized_ttl_ms={} history_ttl_ms={} job_idle_ttl_ms={} iteration_state_ttl_ms={} iteration_correlation_wait_ms={} required_slow_iterations={} iteration_top_k={} ratio_threshold={} device_corroborating_ratio_threshold={} transfer_ratio_threshold={} robust_z_threshold={} history_windows={} required_bad_windows={} transfer_min_bytes={} transfer_min_excess_ms={} temporal_baseline_windows={} temporal_min_samples={} temporal_z_threshold={} episode_recovery_windows={} min_explanation_ratio={} debug_records={} dingtalk_enabled={} suppressed_anomaly_log={} suppressed_anomaly_max_bytes={} suppressed_anomaly_retained_files={} suppressed_anomaly_max_candidates_per_iteration={}",
-        args.bind, args.max_pending_cohorts, args.max_finalized_tombstones,
-        args.max_rank_histories, args.max_active_jobs, args.max_iteration_states, args.window_timeout_ms,
+        "straggler-analyzer bind={} pending_limit={} finalized_limit={} history_limit={} job_limit={} iteration_state_limit={} window_timeout_ms={} finalized_ttl_ms={} history_ttl_ms={} job_idle_ttl_ms={} iteration_state_ttl_ms={} iteration_correlation_wait_ms={} required_slow_iterations={} iteration_top_k={} ratio_threshold={} device_corroborating_ratio_threshold={} transfer_ratio_threshold={} robust_z_threshold={} history_windows={} required_bad_windows={} transfer_min_bytes={} transfer_min_excess_ms={} temporal_baseline_windows={} temporal_min_samples={} temporal_z_threshold={} episode_recovery_windows={} min_explanation_ratio={} debug_records_mode={} auto_debug_buffer_bytes={} auto_debug_recovery_iterations={} auto_debug_post_alert_iterations={} dingtalk_enabled={} suppressed_anomaly_log={} suppressed_anomaly_max_bytes={} suppressed_anomaly_retained_files={} suppressed_anomaly_max_candidates_per_iteration={}",
+        args.bind, args.resolved_max_pending_cohorts(), args.resolved_max_finalized_tombstones(),
+        args.resolved_max_rank_histories(), args.max_active_jobs, args.max_iteration_states, args.window_timeout_ms,
         args.finalized_ttl().as_millis(), args.rank_history_ttl_ms, args.job_idle_ttl_ms,
         args.iteration_state_ttl_ms, args.iteration_correlation_wait_ms,
         args.required_slow_iterations, args.iteration_top_k, args.ratio_threshold,
@@ -2328,7 +2952,9 @@ async fn main() -> Result<()> {
         args.history_windows, args.required_bad_windows, args.transfer_min_bytes,
         args.transfer_min_excess_ms, args.temporal_baseline_windows, args.temporal_min_samples,
         args.temporal_z_threshold, args.episode_recovery_windows, args.min_explanation_ratio,
-        args.debug_records, dingtalk.enabled(), suppressed_log_path,
+        debug_records_mode, args.auto_debug_buffer_bytes,
+        args.auto_debug_recovery_iterations, args.auto_debug_post_alert_iterations,
+        dingtalk.enabled(), suppressed_log_path,
         args.suppressed_anomaly_max_bytes, args.suppressed_anomaly_retained_files,
         args.suppressed_anomaly_max_candidates_per_iteration,
     );
@@ -2338,7 +2964,9 @@ async fn main() -> Result<()> {
             _ = tokio::signal::ctrl_c() => break,
             _ = stats_ticker.tick() => emit_analyzer_stats(
                 &observability, &windows, &finalized, &histories, &jobs, &resources,
-                &iteration_gate, &device_gate, &dingtalk, &args
+                &iteration_gate, &device_gate, &dingtalk, &transport,
+                args.ingest_queue_capacity.saturating_sub(ingest_rx.capacity()),
+                agent_sequences.len(), &args
             ),
             _ = gc_ticker.tick() => {
                 let now = Instant::now();
@@ -2353,6 +2981,9 @@ async fn main() -> Result<()> {
                 histories.retain(|key, _| !expired_jobs.contains(&key.job_id));
                 iteration_gate.remove_jobs(&expired_jobs);
                 device_gate.remove_jobs(&expired_jobs);
+                if let Some(controller) = auto_debug.as_mut() {
+                    controller.remove_jobs(&expired_jobs);
+                }
 
                 let before = finalized.len();
                 finalized.retain(|_, at| now.saturating_duration_since(*at) < args.finalized_ttl());
@@ -2366,6 +2997,11 @@ async fn main() -> Result<()> {
                 finalized.shrink_to(finalized.len().saturating_mul(2).max(16));
                 histories.shrink_to(histories.len().saturating_mul(2).max(16));
                 jobs.shrink_to(jobs.len().saturating_mul(2).max(16));
+                agent_sequences.retain(|_, state| {
+                    now.saturating_duration_since(state.last_seen)
+                        < Duration::from_millis(args.agent_sequence_ttl_ms)
+                });
+                agent_sequences.shrink_to(agent_sequences.len().saturating_mul(2).max(16));
                 iteration_gate.gc(now, &mut resources, &args);
                 device_gate.gc(now, &mut resources, &args);
             }
@@ -2395,25 +3031,81 @@ async fn main() -> Result<()> {
                     if let Ok(line) = serde_json::to_string(&alert) { println!("{line}"); }
                 }
             }
-            received = socket.recv_from(&mut buffer) => {
-                let Ok((size, peer)) = received else { continue; };
-                let Ok(batch) = serde_json::from_slice::<MetricBatch>(&buffer[..size]) else { continue; };
-                let MetricBatch { agent_hostname, sent_at_ns, mut records } = batch;
+            incoming = ingest_rx.recv() => {
+                let Some(IncomingBatch { peer, batch, processed }) = incoming else {
+                    break;
+                };
+                let instance_id = batch.agent_instance_id.clone();
+                let batch_seq = batch.batch_seq;
+                let now = Instant::now();
+                if agent_sequences
+                    .get(&instance_id)
+                    .is_some_and(|state| batch_seq <= state.highest_processed)
+                {
+                    transport.duplicate_batches.fetch_add(1, Ordering::Relaxed);
+                    if let Some(state) = agent_sequences.get_mut(&instance_id) {
+                        state.last_seen = now;
+                    }
+                    let _ = processed.send(());
+                    continue;
+                }
+
+                let previous = agent_sequences
+                    .get(&instance_id)
+                    .map_or(0, |state| state.highest_processed);
+                if batch_seq > previous.saturating_add(1) {
+                    transport
+                        .sequence_gaps
+                        .fetch_add(batch_seq - previous - 1, Ordering::Relaxed);
+                }
+
+                let MetricBatch {
+                    agent_hostname,
+                    sent_at_ns,
+                    mut records,
+                    ..
+                } = batch;
                 let source_ip = peer.ip().to_string();
                 stamp_source_ip(&mut records, &source_ip);
                 for record in records.into_iter().filter(MetricRecord::is_valid) {
+                    transport.records_processed.fetch_add(1, Ordering::Relaxed);
                     if args.debug_records {
                         if let Ok(line) = raw_metric_debug_line(&agent_hostname, sent_at_ns, &record) {
+                            println!("{line}");
+                        }
+                    } else if let Some(controller) = auto_debug.as_mut() {
+                        if let Some(line) =
+                            controller.observe_record(&agent_hostname, sent_at_ns, &record)
+                        {
                             println!("{line}");
                         }
                     }
                     let now = Instant::now();
                     if record.is_iteration_timing() {
+                        let job_id = record.job_id.clone();
+                        let iteration_id = record.iteration_id;
                         touch_job(
                             &mut jobs, &mut windows, &mut finalized, &mut histories,
                             &mut resources, &record.job_id, now, &args,
                         );
-                        iteration_gate.observe_timing(record, now, &mut resources, &args);
+                        let observation =
+                            iteration_gate.observe_timing(record, now, &mut resources, &args);
+                        if let (
+                            Some(controller),
+                            TimingObservation::Observed { slow },
+                        ) = (auto_debug.as_mut(), observation)
+                        {
+                            for line in controller.observe_timing(
+                                &job_id,
+                                iteration_id,
+                                slow,
+                                args.required_slow_iterations,
+                                args.auto_debug_recovery_iterations,
+                                args.auto_debug_post_alert_iterations,
+                            ) {
+                                println!("{line}");
+                            }
+                        }
                     } else {
                         if !admit_record_for_analysis(&mut observability, &record, &args) {
                             continue;
@@ -2424,6 +3116,29 @@ async fn main() -> Result<()> {
                         );
                     }
                 }
+                if !agent_sequences.contains_key(&instance_id)
+                    && agent_sequences.len() >= args.max_agent_sequences
+                {
+                    if let Some(oldest) = agent_sequences
+                        .iter()
+                        .min_by_key(|(_, state)| state.last_seen)
+                        .map(|(key, _)| key.clone())
+                    {
+                        agent_sequences.remove(&oldest);
+                        transport
+                            .agent_sequence_evictions
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                agent_sequences.insert(
+                    instance_id,
+                    AgentSequenceState {
+                        highest_processed: batch_seq,
+                        last_seen: Instant::now(),
+                    },
+                );
+                transport.batches_processed.fetch_add(1, Ordering::Relaxed);
+                let _ = processed.send(());
             }
         }
     }
@@ -2437,8 +3152,13 @@ async fn main() -> Result<()> {
         &iteration_gate,
         &device_gate,
         &dingtalk,
+        &transport,
+        args.ingest_queue_capacity
+            .saturating_sub(ingest_rx.capacity()),
+        agent_sequences.len(),
         &args,
     );
+    accept_task.abort();
     Ok(())
 }
 
@@ -2536,6 +3256,11 @@ mod tests {
     fn args() -> Args {
         Args {
             bind: "127.0.0.1:0".parse().unwrap(),
+            max_frame_bytes: 1_048_576,
+            ingest_queue_capacity: 4_096,
+            max_tcp_connections: 4_096,
+            agent_sequence_ttl_ms: 3_600_000,
+            max_agent_sequences: 100_000,
             expected_per_cohort: 4,
             min_samples: 4,
             window_timeout_ms: 5_000,
@@ -2554,9 +3279,19 @@ mod tests {
             min_explanation_ratio: 0.05,
             stats_interval_ms: 5_000,
             debug_records: false,
+            auto_debug_records: false,
+            auto_debug_buffer_bytes: 64 * 1024 * 1024,
+            auto_debug_recovery_iterations: 3,
+            auto_debug_post_alert_iterations: 3,
             max_pending_cohorts: 50_000,
             max_finalized_tombstones: 250_000,
             max_rank_histories: 50_000,
+            topology_world_size: 32,
+            topology_pp: 2,
+            topology_ep: 8,
+            capacity_region_slots: 32,
+            capacity_concurrent_windows: 8,
+            capacity_window_ms: 1_000,
             max_active_jobs: 10_000,
             finalized_ttl_ms: 60_000,
             rank_history_ttl_ms: 1_800_000,
@@ -2589,6 +3324,478 @@ mod tests {
         record
     }
 
+    fn tcp_test_batch(instance_id: &str, batch_seq: u64) -> MetricBatch {
+        MetricBatch {
+            schema_version: 1,
+            agent_instance_id: instance_id.to_string(),
+            batch_seq,
+            agent_hostname: format!("node-{instance_id}"),
+            sent_at_ns: 1,
+            records: vec![metric(1.0)],
+        }
+    }
+
+    async fn write_test_batch<S>(stream: &mut S, batch: &MetricBatch)
+    where
+        S: tokio::io::AsyncWrite + Unpin,
+    {
+        let payload = serde_json::to_vec(batch).unwrap();
+        stream.write_u32(payload.len() as u32).await.unwrap();
+        stream.write_all(&payload).await.unwrap();
+        stream.flush().await.unwrap();
+    }
+
+    async fn read_test_ack<S>(stream: &mut S) -> BatchAck
+    where
+        S: tokio::io::AsyncRead + Unpin,
+    {
+        let length = stream.read_u32().await.unwrap() as usize;
+        let mut payload = vec![0_u8; length];
+        stream.read_exact(&mut payload).await.unwrap();
+        serde_json::from_slice(&payload).unwrap()
+    }
+
+    async fn try_test_batch_round_trip(
+        address: SocketAddr,
+        batch: &MetricBatch,
+    ) -> Option<BatchAck> {
+        let mut stream = TcpStream::connect(address).await.ok()?;
+        let result = async {
+            let payload = serde_json::to_vec(batch).ok()?;
+            stream.write_u32(payload.len() as u32).await.ok()?;
+            stream.write_all(&payload).await.ok()?;
+            stream.flush().await.ok()?;
+
+            let length = stream.read_u32().await.ok()? as usize;
+            if length > 65_536 {
+                return None;
+            }
+            let mut payload = vec![0_u8; length];
+            stream.read_exact(&mut payload).await.ok()?;
+            serde_json::from_slice(&payload).ok()
+        }
+        .await;
+        let _ = stream.shutdown().await;
+        result
+    }
+
+    fn spawn_duplex_connection(
+        ingest_tx: mpsc::Sender<IncomingBatch>,
+        counters: Arc<TcpTransportCounters>,
+        max_frame_bytes: usize,
+    ) -> (tokio::io::DuplexStream, tokio::task::JoinHandle<()>) {
+        let (client, server_stream) = tokio::io::duplex(max_frame_bytes * 2);
+        let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+        let task = tokio::spawn(handle_framed_connection(
+            server_stream,
+            "127.0.0.1:12345".parse().unwrap(),
+            ingest_tx,
+            counters,
+            max_frame_bytes,
+            permit,
+        ));
+        (client, task)
+    }
+
+    async fn wait_for_counter(counter: &AtomicU64, expected: u64) {
+        time::timeout(Duration::from_secs(10), async {
+            while counter.load(Ordering::Relaxed) < expected {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    #[tokio::test]
+    async fn tcp_batch_is_acked_only_after_processing() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (ingest_tx, mut ingest_rx) = mpsc::channel(1);
+        let counters = Arc::new(TcpTransportCounters::default());
+        let permit = Arc::new(Semaphore::new(1)).acquire_owned().await.unwrap();
+        let server_counters = Arc::clone(&counters);
+        let server = tokio::spawn(async move {
+            let (stream, peer) = listener.accept().await.unwrap();
+            handle_tcp_connection(stream, peer, ingest_tx, server_counters, 65_536, permit).await;
+        });
+
+        let mut client = TcpStream::connect(address).await.unwrap();
+        let batch = MetricBatch {
+            schema_version: 1,
+            agent_instance_id: "agent-test".into(),
+            batch_seq: 7,
+            agent_hostname: "node-test".into(),
+            sent_at_ns: 1,
+            records: vec![metric(1.0)],
+        };
+        let payload = serde_json::to_vec(&batch).unwrap();
+        client.write_u32(payload.len() as u32).await.unwrap();
+        client.write_all(&payload).await.unwrap();
+        client.flush().await.unwrap();
+
+        let incoming = ingest_rx.recv().await.unwrap();
+        assert_eq!(incoming.batch.batch_seq, 7);
+        assert!(time::timeout(Duration::from_millis(20), client.read_u32())
+            .await
+            .is_err());
+
+        incoming.processed.send(()).unwrap();
+        let ack_length = client.read_u32().await.unwrap() as usize;
+        let mut ack_payload = vec![0_u8; ack_length];
+        client.read_exact(&mut ack_payload).await.unwrap();
+        let ack: BatchAck = serde_json::from_slice(&ack_payload).unwrap();
+        assert_eq!(ack.agent_instance_id, "agent-test");
+        assert_eq!(ack.batch_seq, 7);
+
+        drop(client);
+        server.await.unwrap();
+        assert_eq!(counters.batches_received.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.acks_sent.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn disconnect_after_send_before_processing_is_fail_safe() {
+        let (ingest_tx, mut ingest_rx) = mpsc::channel(1);
+        let counters = Arc::new(TcpTransportCounters::default());
+        let (mut client, server) =
+            spawn_duplex_connection(ingest_tx, Arc::clone(&counters), 65_536);
+
+        write_test_batch(&mut client, &tcp_test_batch("before-processing", 1)).await;
+        drop(client);
+
+        let incoming = ingest_rx.recv().await.unwrap();
+        assert_eq!(incoming.batch.agent_instance_id, "before-processing");
+        incoming.processed.send(()).unwrap();
+        server.await.unwrap();
+
+        assert_eq!(counters.batches_received.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.acks_sent.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.ack_write_failures.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn disconnect_after_processing_before_ack_is_fail_safe() {
+        let (ingest_tx, mut ingest_rx) = mpsc::channel(1);
+        let counters = Arc::new(TcpTransportCounters::default());
+        let (mut client, server) =
+            spawn_duplex_connection(ingest_tx, Arc::clone(&counters), 65_536);
+
+        write_test_batch(&mut client, &tcp_test_batch("before-ack", 2)).await;
+        let incoming = ingest_rx.recv().await.unwrap();
+        assert_eq!(incoming.batch.batch_seq, 2);
+
+        drop(client);
+        incoming.processed.send(()).unwrap();
+        server.await.unwrap();
+
+        assert_eq!(counters.batches_received.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.acks_sent.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.ack_write_failures.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn ack_received_then_disconnect_completes_cleanly() {
+        let (ingest_tx, mut ingest_rx) = mpsc::channel(1);
+        let counters = Arc::new(TcpTransportCounters::default());
+        let (mut client, server) =
+            spawn_duplex_connection(ingest_tx, Arc::clone(&counters), 65_536);
+
+        write_test_batch(&mut client, &tcp_test_batch("after-ack", 3)).await;
+        let incoming = ingest_rx.recv().await.unwrap();
+        incoming.processed.send(()).unwrap();
+
+        let ack = read_test_ack(&mut client).await;
+        assert_eq!(ack.agent_instance_id, "after-ack");
+        assert_eq!(ack.batch_seq, 3);
+        drop(client);
+        server.await.unwrap();
+
+        assert_eq!(counters.acks_sent.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.ack_write_failures.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.connections_active.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.connections_closed.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn half_frame_is_rejected_without_ingest() {
+        let (ingest_tx, mut ingest_rx) = mpsc::channel(1);
+        let counters = Arc::new(TcpTransportCounters::default());
+        let (mut client, server) =
+            spawn_duplex_connection(ingest_tx, Arc::clone(&counters), 65_536);
+
+        client.write_u32(100).await.unwrap();
+        client.write_all(b"{").await.unwrap();
+        drop(client);
+        server.await.unwrap();
+
+        assert!(ingest_rx.try_recv().is_err());
+        assert_eq!(counters.frame_read_errors.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.batches_received.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn oversized_frame_is_rejected_before_allocation() {
+        let (ingest_tx, mut ingest_rx) = mpsc::channel(1);
+        let counters = Arc::new(TcpTransportCounters::default());
+        let (mut client, server) = spawn_duplex_connection(ingest_tx, Arc::clone(&counters), 256);
+
+        client.write_u32(257).await.unwrap();
+        client.flush().await.unwrap();
+        server.await.unwrap();
+
+        assert!(ingest_rx.try_recv().is_err());
+        assert_eq!(counters.oversized_frames.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.batches_received.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn full_ingest_queue_backpressures_instead_of_dropping() {
+        let (ingest_tx, mut ingest_rx) = mpsc::channel(1);
+        let counters = Arc::new(TcpTransportCounters::default());
+        let (mut client_one, server_one) =
+            spawn_duplex_connection(ingest_tx.clone(), Arc::clone(&counters), 65_536);
+        let (mut client_two, server_two) =
+            spawn_duplex_connection(ingest_tx, Arc::clone(&counters), 65_536);
+
+        write_test_batch(&mut client_one, &tcp_test_batch("queue-one", 1)).await;
+        wait_for_counter(&counters.batches_received, 1).await;
+        write_test_batch(&mut client_two, &tcp_test_batch("queue-two", 1)).await;
+        wait_for_counter(&counters.batches_received, 2).await;
+        tokio::task::yield_now().await;
+
+        assert_eq!(ingest_rx.len(), 1);
+        let first = ingest_rx.recv().await.unwrap();
+        let second = time::timeout(Duration::from_secs(1), ingest_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut instances = [
+            first.batch.agent_instance_id.clone(),
+            second.batch.agent_instance_id.clone(),
+        ];
+        instances.sort();
+        assert_eq!(instances, ["queue-one", "queue-two"]);
+
+        first.processed.send(()).unwrap();
+        second.processed.send(()).unwrap();
+        assert_eq!(read_test_ack(&mut client_one).await.batch_seq, 1);
+        assert_eq!(read_test_ack(&mut client_two).await.batch_seq, 1);
+        drop(client_one);
+        drop(client_two);
+        server_one.await.unwrap();
+        server_two.await.unwrap();
+
+        assert_eq!(counters.batches_received.load(Ordering::Relaxed), 2);
+        assert_eq!(counters.acks_sent.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn thousand_agents_can_reconnect_concurrently() {
+        time::timeout(Duration::from_secs(30), async {
+            const AGENTS: usize = 1_000;
+            const FRAME_LIMIT: usize = 65_536;
+            const TEST_STREAM_CAPACITY: usize = 4_096;
+            let (ingest_tx, mut ingest_rx) = mpsc::channel(AGENTS);
+            let counters = Arc::new(TcpTransportCounters::default());
+
+            let mut disconnected_servers = Vec::with_capacity(AGENTS);
+            for agent in 0..AGENTS {
+                let (client, server_stream) = tokio::io::duplex(TEST_STREAM_CAPACITY);
+                let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+                counters
+                    .connections_accepted
+                    .fetch_add(1, Ordering::Relaxed);
+                disconnected_servers.push(tokio::spawn(handle_framed_connection(
+                    server_stream,
+                    format!("127.0.0.1:{}", 10_000 + agent).parse().unwrap(),
+                    ingest_tx.clone(),
+                    Arc::clone(&counters),
+                    FRAME_LIMIT,
+                    permit,
+                )));
+                drop(client);
+            }
+            for task in disconnected_servers {
+                task.await.unwrap();
+            }
+
+            let processor = tokio::spawn(async move {
+                for _ in 0..AGENTS {
+                    let incoming = ingest_rx.recv().await.unwrap();
+                    incoming.processed.send(()).unwrap();
+                }
+            });
+            let mut reconnected_clients = Vec::with_capacity(AGENTS);
+            let mut reconnected_servers = Vec::with_capacity(AGENTS);
+            for agent in 0..AGENTS {
+                let (mut client, server_stream) = tokio::io::duplex(TEST_STREAM_CAPACITY);
+                let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+                counters
+                    .connections_accepted
+                    .fetch_add(1, Ordering::Relaxed);
+                reconnected_servers.push(tokio::spawn(handle_framed_connection(
+                    server_stream,
+                    format!("127.0.0.1:{}", 20_000 + agent).parse().unwrap(),
+                    ingest_tx.clone(),
+                    Arc::clone(&counters),
+                    FRAME_LIMIT,
+                    permit,
+                )));
+                reconnected_clients.push(tokio::spawn(async move {
+                    let instance_id = format!("reconnected-{agent}");
+                    write_test_batch(&mut client, &tcp_test_batch(&instance_id, 1)).await;
+                    let ack = read_test_ack(&mut client).await;
+                    assert_eq!(ack.agent_instance_id, instance_id);
+                    assert_eq!(ack.batch_seq, 1);
+                }));
+            }
+            drop(ingest_tx);
+            for task in reconnected_clients {
+                task.await.unwrap();
+            }
+            processor.await.unwrap();
+            for task in reconnected_servers {
+                task.await.unwrap();
+            }
+
+            assert_eq!(
+                counters.connections_accepted.load(Ordering::Relaxed),
+                (AGENTS * 2) as u64
+            );
+            assert_eq!(
+                counters.connections_closed.load(Ordering::Relaxed),
+                (AGENTS * 2) as u64
+            );
+            assert_eq!(counters.connections_active.load(Ordering::Relaxed), 0);
+            assert_eq!(
+                counters.batches_received.load(Ordering::Relaxed),
+                AGENTS as u64
+            );
+            assert_eq!(counters.acks_sent.load(Ordering::Relaxed), AGENTS as u64);
+            assert_eq!(counters.invalid_frames.load(Ordering::Relaxed), 0);
+            assert_eq!(counters.frame_read_errors.load(Ordering::Relaxed), 0);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "scale test requires a soft nofile limit of at least 4096"]
+    async fn thousand_real_tcp_connections_can_reconnect_concurrently() {
+        time::timeout(Duration::from_secs(60), async {
+            const AGENTS: usize = 1_000;
+            const FRAME_LIMIT: usize = 65_536;
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let (ingest_tx, mut ingest_rx) = mpsc::channel(AGENTS);
+            let counters = Arc::new(TcpTransportCounters::default());
+            let permits = Arc::new(Semaphore::new(4_096));
+
+            let server_counters = Arc::clone(&counters);
+            let server = tokio::spawn(async move {
+                loop {
+                    let (stream, peer) = match listener.accept().await {
+                        Ok(connection) => connection,
+                        Err(_) => break,
+                    };
+                    let permit = Arc::clone(&permits).acquire_owned().await.unwrap();
+                    server_counters
+                        .connections_accepted
+                        .fetch_add(1, Ordering::Relaxed);
+                    tokio::spawn(handle_tcp_connection(
+                        stream,
+                        peer,
+                        ingest_tx.clone(),
+                        Arc::clone(&server_counters),
+                        FRAME_LIMIT,
+                        permit,
+                    ));
+                }
+            });
+
+            let processor = tokio::spawn(async move {
+                while let Some(incoming) = ingest_rx.recv().await {
+                    let _ = incoming.processed.send(());
+                }
+            });
+
+            let mut initial_connections = Vec::with_capacity(AGENTS);
+            for _ in 0..AGENTS {
+                initial_connections.push(tokio::spawn(async move {
+                    drop(TcpStream::connect(address).await.unwrap());
+                }));
+            }
+            for connection in initial_connections {
+                connection.await.unwrap();
+            }
+            wait_for_counter(&counters.connections_accepted, AGENTS as u64).await;
+            wait_for_counter(&counters.connections_closed, AGENTS as u64).await;
+
+            let mut reconnected_agents = Vec::with_capacity(AGENTS);
+            for agent in 0..AGENTS {
+                reconnected_agents.push(tokio::spawn(async move {
+                    let instance_id = format!("real-reconnected-{agent}");
+                    let batch = tcp_test_batch(&instance_id, 1);
+                    for attempt in 0..50 {
+                        if let Some(ack) = try_test_batch_round_trip(address, &batch).await {
+                            if ack.agent_instance_id == instance_id && ack.batch_seq == 1 {
+                                return attempt;
+                            }
+                        }
+                        time::sleep(Duration::from_millis(1)).await;
+                    }
+                    panic!("agent {agent} did not receive a valid ACK after 50 attempts");
+                }));
+            }
+            let mut retry_count = 0_usize;
+            for agent in reconnected_agents {
+                retry_count += agent.await.unwrap();
+            }
+
+            wait_for_counter(&counters.acks_sent, AGENTS as u64).await;
+            tokio::task::yield_now().await;
+            server.abort();
+            processor.abort();
+
+            let accepted = counters.connections_accepted.load(Ordering::Relaxed);
+            let closed = counters.connections_closed.load(Ordering::Relaxed);
+            let active = counters.connections_active.load(Ordering::Relaxed);
+            assert!(accepted >= (AGENTS * 2) as u64);
+            assert!(closed >= (AGENTS * 2) as u64);
+            assert_eq!(accepted - closed, active);
+            assert!(counters.batches_received.load(Ordering::Relaxed) >= AGENTS as u64);
+            assert!(counters.acks_sent.load(Ordering::Relaxed) >= AGENTS as u64);
+            eprintln!(
+                "1,000-agent reconnect storm completed with {retry_count} retries and {active} connections awaiting peer-close detection"
+            );
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn automatic_capacity_defaults_scale_for_ten_thousand_ranks() {
+        let mut args = args();
+        args.max_pending_cohorts = 0;
+        args.max_finalized_tombstones = 0;
+        args.max_rank_histories = 0;
+        args.topology_world_size = 10_000;
+        args.topology_pp = 2;
+        args.topology_ep = 8;
+        args.capacity_region_slots = 32;
+        args.capacity_concurrent_windows = 8;
+        args.capacity_window_ms = 1_000;
+        args.finalized_ttl_ms = 60_000;
+
+        assert_eq!(args.resolved_max_pending_cohorts(), 8_192);
+        assert_eq!(args.resolved_max_finalized_tombstones(), 61_440);
+        assert_eq!(args.resolved_max_rank_histories(), 320_000);
+
+        args.topology_world_size = 32;
+        assert_eq!(args.resolved_max_rank_histories(), 200_000);
+        args.topology_world_size = 100_000;
+        assert_eq!(args.resolved_max_rank_histories(), 500_000);
+    }
     #[test]
     fn transfer_threshold_defaults_are_production_values() {
         let args = Args::try_parse_from(["straggler-analyzer"]).unwrap();
@@ -2689,17 +3896,25 @@ mod tests {
     }
 
     #[test]
-    fn debug_records_default_off_and_flag_enables_it() {
-        assert!(
-            !Args::try_parse_from(["straggler-analyzer"])
-                .unwrap()
-                .debug_records
-        );
-        assert!(
-            Args::try_parse_from(["straggler-analyzer", "--debug-records"])
-                .unwrap()
-                .debug_records
-        );
+    fn debug_records_modes_are_off_always_or_auto() {
+        let defaults = Args::try_parse_from(["straggler-analyzer"]).unwrap();
+        assert!(!defaults.debug_records);
+        assert!(!defaults.auto_debug_records);
+
+        let always = Args::try_parse_from(["straggler-analyzer", "--debug-records"]).unwrap();
+        assert!(always.debug_records);
+        assert!(!always.auto_debug_records);
+
+        let auto = Args::try_parse_from(["straggler-analyzer", "--auto-debug-records"]).unwrap();
+        assert!(!auto.debug_records);
+        assert!(auto.auto_debug_records);
+
+        assert!(Args::try_parse_from([
+            "straggler-analyzer",
+            "--debug-records",
+            "--auto-debug-records",
+        ])
+        .is_err());
     }
 
     #[test]
@@ -2716,6 +3931,120 @@ mod tests {
         assert_eq!(value["record"]["region"], "mlp_compute");
         assert_eq!(value["record"]["elapsed_ms"], 12.5);
         assert_eq!(value["record"]["work_units"], 10);
+    }
+
+    #[test]
+    fn auto_debug_replays_only_the_slow_jobs_buffer_then_streams_it() {
+        let mut controller = AutoDebugController::new(1024 * 1024);
+        let mut alpha = metric(10.0);
+        alpha.job_id = "alpha".into();
+        alpha.iteration_id = 41;
+        let mut beta = metric(11.0);
+        beta.job_id = "beta".into();
+        beta.iteration_id = 41;
+        assert!(controller.observe_record("agent-a", 1, &alpha).is_none());
+        assert!(controller.observe_record("agent-b", 2, &beta).is_none());
+
+        let mut timing = iteration_record(41, 48_000.0);
+        timing.job_id = "alpha".into();
+        assert!(controller.observe_record("agent-a", 3, &timing).is_none());
+        let output = controller.observe_timing("alpha", 41, true, 5, 3, 3);
+
+        assert_eq!(output.len(), 3);
+        let started: serde_json::Value = serde_json::from_str(&output[0]).unwrap();
+        assert_eq!(started["event"], "straggler_auto_debug_started");
+        assert_eq!(started["job_id"], "alpha");
+        assert_eq!(started["buffered_records_emitted"], 2);
+        for line in &output[1..] {
+            let value: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(value["event"], "straggler_raw_metric");
+            assert_eq!(value["record"]["job_id"], "alpha");
+        }
+        assert_eq!(controller.buffer.len(), 1);
+        assert_eq!(controller.buffer.front().unwrap().job_id, "beta");
+
+        let streamed = controller
+            .observe_record("agent-a", 4, &alpha)
+            .expect("active job streams raw records");
+        let streamed: serde_json::Value = serde_json::from_str(&streamed).unwrap();
+        assert_eq!(streamed["record"]["job_id"], "alpha");
+    }
+
+    #[test]
+    fn auto_debug_stops_after_three_clean_iterations() {
+        let mut controller = AutoDebugController::new(1024 * 1024);
+        controller.observe_timing("job", 10, true, 5, 3, 3);
+        assert!(controller.active.contains_key("job"));
+
+        assert!(controller
+            .observe_timing("job", 11, false, 5, 3, 3)
+            .is_empty());
+        assert!(controller
+            .observe_timing("job", 12, false, 5, 3, 3)
+            .is_empty());
+        let stopped = controller.observe_timing("job", 13, false, 5, 3, 3);
+
+        assert_eq!(stopped.len(), 1);
+        let stopped: serde_json::Value = serde_json::from_str(&stopped[0]).unwrap();
+        assert_eq!(stopped["event"], "straggler_auto_debug_stopped");
+        assert_eq!(stopped["reason"], "recovered");
+        assert!(!controller.active.contains_key("job"));
+        assert!(!controller.cooldowns.contains_key("job"));
+    }
+
+    #[test]
+    fn auto_debug_capture_limit_requires_recovery_before_retrigger() {
+        let mut controller = AutoDebugController::new(1024 * 1024);
+        controller.observe_timing("job", 10, true, 2, 3, 1);
+        assert!(controller
+            .observe_timing("job", 11, true, 2, 3, 1)
+            .is_empty());
+        let stopped = controller.observe_timing("job", 12, true, 2, 3, 1);
+        let stopped: serde_json::Value = serde_json::from_str(&stopped[0]).unwrap();
+        assert_eq!(stopped["reason"], "capture_limit");
+        assert!(controller.cooldowns.contains_key("job"));
+
+        assert!(controller
+            .observe_timing("job", 13, true, 2, 3, 1)
+            .is_empty());
+        for iteration_id in 14..=16 {
+            assert!(controller
+                .observe_timing("job", iteration_id, false, 2, 3, 1)
+                .is_empty());
+        }
+        assert!(!controller.cooldowns.contains_key("job"));
+
+        let restarted = controller.observe_timing("job", 17, true, 2, 3, 1);
+        assert_eq!(restarted.len(), 1);
+        let restarted: serde_json::Value = serde_json::from_str(&restarted[0]).unwrap();
+        assert_eq!(restarted["event"], "straggler_auto_debug_started");
+    }
+
+    #[test]
+    fn auto_debug_buffer_is_bounded_and_reports_evictions() {
+        let mut first = metric(10.0);
+        first.job_id = "job".into();
+        first.iteration_id = 1;
+        let first_line = raw_metric_debug_line("agent", 1, &first).unwrap();
+        let capacity = AutoDebugController::retained_bytes(&first.job_id, &first_line);
+        let mut controller = AutoDebugController::new(capacity);
+        assert!(controller.observe_record("agent", 1, &first).is_none());
+
+        let mut second = first.clone();
+        second.iteration_id = 2;
+        let dropped = controller
+            .observe_record("agent", 2, &second)
+            .expect("first eviction emits an aggregate event");
+        let dropped: serde_json::Value = serde_json::from_str(&dropped).unwrap();
+        assert_eq!(dropped["event"], "straggler_auto_debug_records_dropped");
+        assert_eq!(controller.buffer.len(), 1);
+        assert_eq!(controller.buffer_records_dropped, 1);
+        assert!(controller.buffer_bytes <= capacity);
+
+        let output = controller.observe_timing("job", 2, true, 5, 3, 3);
+        let started: serde_json::Value = serde_json::from_str(&output[0]).unwrap();
+        assert_eq!(started["buffered_records_emitted"], 1);
+        assert_eq!(started["buffer_records_dropped_total"], 1);
     }
 
     #[test]
@@ -3703,7 +5032,7 @@ mod tests {
         assert_eq!(parse_rss_kib("Name:\ta\nVmRSS:\t 9876 kB\n"), Some(9876));
         assert_eq!(parse_rss_kib("Name:\ta\n"), None);
         let mut invalid_args = args();
-        invalid_args.max_pending_cohorts = 0;
+        invalid_args.max_tcp_connections = 0;
         assert!(invalid_args.validate().is_err());
 
         let mut pairwise_args = args();

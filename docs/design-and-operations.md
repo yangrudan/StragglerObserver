@@ -46,7 +46,7 @@ Megatron training rank
        node-agent（每节点一个）
   ├─ UDS 接收与协议校验
   ├─ 有界批量聚合
-  └─ UDP 批量转发
+  └─ 持久 TCP、长度帧、处理后 ACK/重试
               │
               ▼
        analyzer（作业外管理节点）
@@ -367,13 +367,16 @@ Node Agent 将多条 MetricRecord 封装为：
 
 ```json
 {
+  "schema_version": 1,
+  "agent_instance_id": "train-042-1234-...",
+  "batch_seq": 42,
   "agent_hostname": "train-042",
   "sent_at_ns": 123456789,
   "records": []
 }
 ```
 
-单个 UDP payload 上限固定为 60000 bytes。序列化后过大的批次会二分缩小，无法序列化的记录批次直接丢弃。
+TCP 使用 u32 长度前缀 JSON frame。批次携带 agent_instance_id 与单调 batch_seq；超过 max_frame_bytes 的逻辑批次会二分缩小。Analyzer 完成状态更新后返回 ACK，断线或 ACK 超时时 Agent 重连并重发未确认批次。
 
 ### 9.3 NodeAlert
 
@@ -387,6 +390,18 @@ Analyzer 将告警输出为一行 JSON，包含原始 rank 信息、原始耗时
 日志采集系统接管。
 
 ### 9.4 原始 rank 记录调试
+
+发布环境使用 `STRAGGLER_DEBUG_RECORDS=0|1|auto`。0 完全关闭；1 对每条有效记录始终
+输出；auto 在内存中维护默认 64 MiB 的全局环形缓冲，首次收到已通过 iteration
+状态机顺序检查的慢 iteration 后，只回放并继续输出对应 JOB。它连续看到默认 3 个正常
+iteration 后关闭；持续慢时最多采集 `required_slow_iterations + auto_debug_post_alert_iterations` 个 iteration，然后进入冷却，直至连续正常恢复。
+
+auto 启停分别输出 `straggler_auto_debug_started` 和
+`straggler_auto_debug_stopped`。事件包含触发/当前 iteration、停止原因、回放记录数与
+字节数，以及因容量被淘汰的累计记录数和字节数。前置缓冲按估算的字符串及条目保留字节
+严格淘汰最旧记录；不会无界增长。累计淘汰数跨越 1、2、4、8…阈值时输出
+`straggler_auto_debug_records_dropped` 聚合事件。JOB 过期 GC 同时清理其缓冲、
+活动会话和冷却状态。
 
 Analyzer 的 `--debug-records` 默认关闭。打开后，每条通过 `MetricRecord::is_valid()`
 校验的输入都会在进入 iteration/cohort/history 处理前，以
@@ -420,7 +435,7 @@ jq -c 'select(.event == "straggler_raw_metric") | .record' analyzer.log > raw-me
 - `flush_ms` 定时器触发；
 - Agent 收到 Ctrl-C 准备退出。
 
-UDP 发送失败不会重试，以避免观测链路产生积压。
+iteration_wall_time 进入高优先级有界队列，其他记录进入普通有界队列。TCP 断线采用指数退避重连，未确认批次会重发；队列满时 fail-open 丢弃并累计统计，绝不反压训练 rank。
 
 ### 10.3 Socket 路径安全
 
@@ -484,7 +499,7 @@ finalize 后将完整 CohortKey 写入墓碑表。接收路径在创建 WindowSt
 max(4 * window_timeout, 60 seconds)
 ```
 
-定时器周期性清理过期墓碑，以限制长期内存增长。超过墓碑 TTL 的极端迟到数据不属于正常 UDP 时延范围；生产环境仍应通过网络隔离和覆盖率监控发现异常链路。
+定时器周期性清理过期墓碑，以限制长期内存增长。超过墓碑 TTL 的极端迟到数据不属于正常 TCP 重连时延范围；生产环境仍应通过网络隔离和覆盖率监控发现异常链路。
 
 ### 11.4 工作量归一化、Median 与 MAD
 
@@ -538,7 +553,7 @@ H2D/D2H：effective_ratio_threshold = transfer_ratio_threshold（默认 2.0）
 hostname、`host_ip`、peer、region、scope、ratio、额外耗时、解释度、坏窗口以及
 signal/impact 置信度。单项 NodeAlert 分为受影响 rank 与 pair peer 两个文字段落。
 median/MAD cohort 没有唯一 pair，因此 `pair_peer` 为空或省略，并在钉钉中显示“无固定 pair”。
-`host_ip` 由 Analyzer 以 UDP 数据报源地址覆盖填充；它是
+`host_ip` 由 Analyzer 以 TCP 对端地址覆盖填充；它是
 Analyzer 实际观察到的源 IP，在 NAT 或代理环境下不保证等于物理机管理 IP。
 正文不使用表格、图片或 emoji 箭头，保证不同钉钉客户端都能直接阅读、搜索和复制。
 
@@ -641,7 +656,7 @@ job_id + hostname + global_rank + region
 
 例如 `坏、好、坏、好、坏` 不会告警；`好、好、坏、坏、坏` 在阈值为 3 时告警。
 
-这里使用“连续已观测窗口”而不是要求 `window_id + 1`，因为 rank 侧允许 `sample_every_windows > 1`。UDP 丢包和主动降采样在协议层无法完全区分，因此告警必须同时关注 `cohort_received / cohort_expected`。
+这里使用“连续已观测窗口”而不是要求 `window_id + 1`，因为 rank 侧允许 `sample_every_windows > 1`。TCP 序列缺口、UDS/有界队列丢弃和主动降采样在协议层无法完全区分，因此告警必须同时关注 `cohort_received / cohort_expected`。
 
 ### 11.6 作业级迭代影响门控
 
@@ -688,7 +703,7 @@ rank 相对检测与作业影响采用以下组合：
 | 连续严重变慢且 streak 已满 | 有 | 输出 slowdown，附按投影解释度排序的 Top-K |
 | 连续严重变慢且 streak 已满 | 无 | 输出 slowdown，标记未定位并提示排查通信、数据和 optimizer |
 
-Analyzer 会为同一 `JOB_ID + iteration_id` 暂存 timing 和受影响 rank 条目，允许两类 UDP
+Analyzer 会为同一 `JOB_ID + iteration_id` 暂存 timing 和受影响 rank 条目，允许来自不同 Agent 的两类 TCP batch
 记录乱序到达。连续慢轮数达到门槛后，当前 iteration 默认等待 5 秒再通知，使对应 cohort
 有时间 finalize。timing/slowdown JSON 与钉钉正文都会携带当前连续数和要求值。
 条目不要求已经形成 NodeAlert；所有 ratio 大于 1 的样本都可进入 Top-K。每项携带
@@ -723,7 +738,7 @@ iteration 未达到慢阈值的 hook 候选会写入独立 JSONL。事件名为
 `straggler_hook_anomaly_suppressed`，抑制原因为
 `iteration_below_threshold`。只有 episode 首次确认的候选会写入；同一 iteration
 按 `hostname + global_rank + region` 去重并保留更强候选，数量受
-`--suppressed-anomaly-max-candidates-per-iteration` 限制。timing 与候选的 UDP
+`--suppressed-anomaly-max-candidates-per-iteration` 限制。timing 与候选的跨 Agent TCP
 到达顺序不影响结果；慢 iteration 会清除待写候选，避免与正式 slowdown 重复落盘。
 
 该文件使用追加 JSONL，并在写入下一行会超过
@@ -855,16 +870,28 @@ python -m megatron_straggler_patch.launcher \
 | 参数 | 默认值 | 说明 |
 | --- | ---: | --- |
 | `--socket-path` | 必填 | 本机 UDS 路径 |
-| `--analyzer-addr` | 必填 | Analyzer UDP 地址 |
+| `--analyzer-addr` | 必填 | Analyzer TCP 地址 |
 | `--batch-size` | 64 | 最大逻辑批次记录数 |
 | `--flush-ms` | 250 | 定时 flush 周期 |
 | `--max-datagram-bytes` | 4096 | 单条 rank UDS 接收缓冲区 |
+| `--max-frame-bytes` | 65536 | 单个 TCP JSON frame 上限；逻辑批次超限时自动二分 |
+| `--send-queue-capacity` | 256 | 普通批次有界队列 |
+| `--priority-queue-capacity` | 64 | iteration timing 高优先级有界队列 |
+| `--reconnect-initial-ms` | 100 | TCP 首次重连退避 |
+| `--reconnect-max-ms` | 5000 | TCP 重连退避上限 |
+| `--ack-timeout-ms` | 5000 | 处理完成 ACK 超时，超时后重连重发 |
+| `--stats-interval-ms` | 5000 | Agent transport stats 输出周期 |
 
 ### 15.3 Analyzer 参数
 
 | 参数 | 默认值 | 说明 |
 | --- | ---: | --- |
-| `--bind` | `0.0.0.0:39091` | UDP 监听地址 |
+| `--bind` | `0.0.0.0:39091` | TCP 监听地址 |
+| `--max-frame-bytes` | 65536 | 单个 TCP frame 硬上限 |
+| `--ingest-queue-capacity` | 4096 | TCP 接收任务与分析循环之间的有界批次队列 |
+| `--max-tcp-connections` | 4096 | 同时连接硬上限 |
+| `--max-agent-sequences` | 100000 | Agent 去重序列状态硬上限，另受 TTL 清理 |
+| `--agent-sequence-ttl-ms` | 3600000 | Agent 去重序列状态保留时间 |
 | `--expected-per-cohort` | 48 | 完整 cohort 样本数 |
 | `--min-samples` | 8 | 超时后允许分析的最少样本 |
 | `--window-timeout-ms` | 5000 | cohort 等待时间 |
@@ -882,9 +909,18 @@ python -m megatron_straggler_patch.launcher \
 | `--episode-recovery-windows` | 3 | 激活 episode 关闭前所需连续干净观测数 |
 | `--min-explanation-ratio` | 0.05 | 受影响 rank 成为慢迭代高解释度关联所需最低比例 |
 | `--debug-records` | false | 输出每条有效原始 rank 记录；仅用于短时诊断 |
-| `--max-pending-cohorts` | 50000 | 未完成 cohort 硬上限 |
-| `--max-finalized-tombstones` | 250000 | finalized 墓碑硬上限 |
-| `--max-rank-histories` | 50000 | rank history 键硬上限 |
+| `--auto-debug-records` | false | 首次慢 iteration 自动回放并采集对应 JOB；与 `--debug-records` 互斥 |
+| `--auto-debug-buffer-bytes` | 67108864 | auto 模式全局前置环形缓冲字节上限 |
+| `--auto-debug-recovery-iterations` | 3 | auto 会话关闭及冷却解除所需连续正常 iteration |
+| `--auto-debug-post-alert-iterations` | 3 | 告警确认阈值之后继续采集的 iteration 数 |
+| `--max-pending-cohorts` | 0（自动） | `PP × EP × region_slots × concurrent_windows × 2`，最小 1024；正值显式覆盖 |
+| `--max-finalized-tombstones` | 0（自动） | `PP × EP × region_slots × ceil(finalized_TTL/window_ms) × 2`，最小 10000 |
+| `--max-rank-histories` | 0（自动） | `world_size × region_slots`，默认限制在 200000～500000；正值显式覆盖 |
+| `--topology-world-size` | 1 | 自动 history 公式的 world size；发行脚本传入节点数×每节点卡数 |
+| `--topology-pp` / `--topology-ep` | 1 / 1 | 自动 cohort 容量公式的 PP、EP |
+| `--capacity-region-slots` | 32 | 每个 PP×EP 预留的 region/context 槽位 |
+| `--capacity-concurrent-windows` | 8 | pending 同时保留窗口预算 |
+| `--capacity-window-ms` | 1000 | finalized cohort 速率预算中的窗口周期 |
 | `--max-active-jobs` | 10000 | 活跃 job 跟踪上限 |
 | `--finalized-ttl-ms` | 60000 | 墓碑 TTL 下限，实际不小于 4 倍窗口超时 |
 | `--rank-history-ttl-ms` | 1800000 | history 无更新后的 TTL |
@@ -986,7 +1022,7 @@ export MCORE_STRAGGLER_EXTRA_HOOKS='[
 - 每节点 UDS 发送丢弃率；
 - rank pending queue full 次数；
 - Event timeout 和 query failure 次数；
-- Agent 进程存活和 UDP 出站错误；
+- Agent 进程存活、TCP 重连、未确认重试、队列丢弃与 sequence gap；
 - Analyzer 窗口数量、历史键数量和进程 RSS；
 - state 中五类状态的当前量/上限，以及 resource_counters 是否增长；
 - `iteration_gate` 中 timing、normal/slow、候选抑制及有/无高置信度定位计数；
@@ -1048,8 +1084,8 @@ export STRAGGLER_DINGTALK_COOLDOWN_SECONDS=300
 | 现象 | 可能原因 | 处理 |
 | --- | --- | --- |
 | 没有任何指标 | detector 未启用、provider 不可用、hook skipped | 检查 `--log-straggler`、安装结果和设备 Event API |
-| rank 有指标但 Analyzer 无数据 | Agent 未启动、UDS 路径不一致、UDP 被阻断 | 对照 socket 环境变量和 Agent 参数 |
-| cohort_received 很低 | UDP 丢包、rank hook 覆盖不完整或 execution fields 不一致 | 检查 Agent、网络和 cohort key |
+| rank 有指标但 Analyzer 无数据 | Agent 未启动、UDS 路径不一致、TCP 被阻断或持续重连 | 对照 socket 环境变量和 Agent 参数 |
+| cohort_received 很低 | TCP sequence gap、UDS/队列丢弃、rank hook 覆盖不完整或 execution fields 不一致 | 检查 Agent、网络和 cohort key |
 | `local_expert_compute` 单位工作量回退增长 | 某些 rank 上报 `work_units=0` | 检查 token 工作量提取与 hook 输入 |
 | Agent 拒绝 socket 路径 | 路径已被普通文件/符号链接占用 | 检查配置，不要手工强删未知文件 |
 | 不产生连续告警 | `required_bad_windows` 太高或历史容量太小 | 检查两个参数及正常窗口是否中断 streak |
@@ -1112,7 +1148,7 @@ python python/tools/x1w_musa_probe.py
 
 - `expected_per_cohort` 按实际 TP/PP/EP/CP 计算；
 - `model_layout_signature` 在所有 rank 一致且版本化；
-- 管理网允许 Agent 到 Analyzer 的 UDP；
+- 管理网允许 Agent 到 Analyzer 的 TCP；
 - Analyzer stdout 已接入日志系统；
 - 对低覆盖率和进程退出配置告警；
 - 完成至少一次真实慢节点注入演练。
@@ -1125,7 +1161,7 @@ python python/tools/x1w_musa_probe.py
 - Analyzer 应绑定受控管理网地址，不要暴露到公网；
 - UDS 路径应位于作业专属目录或包含 job ID；
 - Agent 会拒绝删除非 socket 路径；
-- UDP 无鉴权，网络侧必须限制发送源；
+- TCP 当前无消息级鉴权，网络侧必须限制发送源；
 - Analyzer 仍是单进程内存状态，应监控周期统计中的 state.rss_kib 和各状态使用率；
 - pending、墓碑、rank history、iteration gate 和活跃 job 均有默认硬上限及 TTL；达到容量时淘汰最旧观测状态并累计 resource_counters；
 - 训练 rank 队列满时丢指标，不得通过扩大到无界队列解决；
@@ -1140,7 +1176,7 @@ python python/tools/x1w_musa_probe.py
 3. 增加告警状态机、去重、冷却、恢复事件和作业级误报预算；
 4. 增加显式 job-end 协议，使作业结束后无需等待空闲 TTL；
 5. 将现有 Analyzer JSON 自监控接入统一指标系统；
-6. 为 UDP 链路增加可选的序号、丢包统计或可靠传输层；
+6. 为 TCP 链路增加 mTLS/消息认证和跨 Analyzer 重启的持久确认状态；
 7. 为小工作量固定开销和非线性算子增加分桶或回归归一化模型；
 8. 增加 Analyzer 双实例、状态持久化和故障切换；
 9. 支持 graph 内 Event 或更稳定的 CUDA Graph 外采样点；
