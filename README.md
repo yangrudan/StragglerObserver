@@ -418,7 +418,8 @@ export STRAGGLER_REQUIRED_SLOW_ITERATIONS=5
 输出，连续 3 个干净观测后才允许下一次告警。
 
 需要比较异常 rank 与同 cohort 的全部正常 peer 时，推荐让 Analyzer 在首次慢 iteration
-出现时自动采集对应 JOB。发布安装脚本可在 source 前设置：
+出现时自动采集对应 JOB。发布安装脚本可在 source 前设置；仓库中的本地 Analyzer
+直启脚本（`run_a100_*.sh`、`run_musa_4gpu.sh`）也读取同一个环境变量：
 
 ```bash
 export STRAGGLER_DEBUG_RECORDS=auto

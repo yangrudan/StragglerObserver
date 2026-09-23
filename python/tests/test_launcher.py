@@ -1,4 +1,6 @@
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import types
@@ -11,6 +13,65 @@ from megatron_straggler_patch import launcher, metax_launcher, x1w_launcher
 
 
 class TestLaunchers(unittest.TestCase):
+    def test_local_analyzer_launchers_share_debug_record_mapping(self):
+        root = Path(__file__).resolve().parents[2]
+        launchers = (
+            "run_a100_2machines.sh",
+            "run_a100_4gpu.sh",
+            "run_a100_4gpu_moe.sh",
+            "run_a100_tp1_pp2.sh",
+            "run_musa_4gpu.sh",
+        )
+        for name in launchers:
+            with self.subTest(script=name):
+                script = (root / "scripts" / name).read_text(encoding="utf-8")
+                self.assertIn('source "$SCRIPT_DIR/lib/analyzer_debug_args.sh"', script)
+                self.assertIn('"${ANALYZER_DEBUG_ARGS[@]}"', script)
+
+        helper = root / "scripts" / "lib" / "analyzer_debug_args.sh"
+        command = (
+            f'source "{helper}"; '
+            "straggler_configure_analyzer_debug_args || exit $?; "
+            "printf '%s\\n' \"${ANALYZER_DEBUG_ARGS[@]}\""
+        )
+        cases = {
+            "0": None,
+            "1": "--debug-records",
+            "auto": "--auto-debug-records",
+        }
+        for mode, expected_flag in cases.items():
+            with self.subTest(mode=mode):
+                env = os.environ.copy()
+                env["STRAGGLER_DEBUG_RECORDS"] = mode
+                result = subprocess.run(
+                    ["bash", "-c", command],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                )
+                args = result.stdout.splitlines()
+                self.assertIn("--auto-debug-buffer-bytes", args)
+                self.assertIn("--auto-debug-recovery-iterations", args)
+                self.assertIn("--auto-debug-post-alert-iterations", args)
+                if expected_flag is None:
+                    self.assertNotIn("--debug-records", args)
+                    self.assertNotIn("--auto-debug-records", args)
+                else:
+                    self.assertIn(expected_flag, args)
+
+        env = os.environ.copy()
+        env["STRAGGLER_DEBUG_RECORDS"] = "invalid"
+        result = subprocess.run(
+            ["bash", "-c", command],
+            check=False,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("must be 0, 1, or auto", result.stderr)
+
     def test_metax_launcher_disables_legacy_fused_kernel_loader(self):
         megatron = types.ModuleType("megatron")
         megatron.__path__ = []

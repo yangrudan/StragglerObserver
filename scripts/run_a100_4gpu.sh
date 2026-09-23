@@ -67,6 +67,9 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
+source "$SCRIPT_DIR/lib/analyzer_debug_args.sh"
+straggler_configure_analyzer_debug_args
+
 echo "[straggler] starting analyzer at $ANALYZER_BIND"
 "$ANALYZER_BIN" \
     --bind "$ANALYZER_BIND" \
@@ -81,6 +84,7 @@ echo "[straggler] starting analyzer at $ANALYZER_BIND"
     --suppressed-anomaly-max-bytes "${STRAGGLER_SUPPRESSED_ANOMALY_MAX_BYTES:-67108864}" \
     --suppressed-anomaly-retained-files "${STRAGGLER_SUPPRESSED_ANOMALY_RETAINED_FILES:-5}" \
     --suppressed-anomaly-max-candidates-per-iteration "${STRAGGLER_SUPPRESSED_ANOMALY_MAX_CANDIDATES_PER_ITERATION:-64}" \
+    "${ANALYZER_DEBUG_ARGS[@]}" \
     >"$LOG_DIR/analyzer.log" 2>&1 &
 ANALYZER_PID=$!
 

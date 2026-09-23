@@ -75,6 +75,9 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 if [[ "$NODE_RANK" == 0 ]]; then
+    source "$SCRIPT_DIR/lib/analyzer_debug_args.sh"
+    straggler_configure_analyzer_debug_args
+
     echo "[straggler] starting analyzer at $ANALYZER_BIND"
     "$ANALYZER_BIN" \
         --bind "$ANALYZER_BIND" \
@@ -85,6 +88,7 @@ if [[ "$NODE_RANK" == 0 ]]; then
         --robust-z-threshold "${ROBUST_Z_THRESHOLD:-5.0}" \
         --history-windows "${HISTORY_WINDOWS:-5}" \
         --required-bad-windows "${REQUIRED_BAD_WINDOWS:-3}" \
+        "${ANALYZER_DEBUG_ARGS[@]}" \
         >"$LOG_DIR/analyzer.log" 2>&1 &
     ANALYZER_PID=$!
 fi
