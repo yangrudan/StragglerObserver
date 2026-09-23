@@ -69,7 +69,7 @@ _straggler_analyzer="$_straggler_local_bin/straggler-analyzer"
 _straggler_agent="$_straggler_local_bin/straggler-node-agent"
 export PATH="$_straggler_local_bin:$PATH"
 
-TIMESTAMP=$(date +%H%M)
+TIMESTAMP=$(date +%Y%m%d%H%M)
 _straggler_log_base=${STRAGGLER_LOG_DIR:-${OUTPUT_DIR:-/tmp}/straggler-logs/$JOB_ID/$TIMESTAMP}
 mkdir -p "$_straggler_log_base" || return 1
 _straggler_suppressed_log=${STRAGGLER_SUPPRESSED_ANOMALY_LOG:-"$_straggler_log_base/suppressed-hook-anomalies.jsonl"}
