@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+SELF=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+REAL=${MCORE_STRAGGLER_REAL_TORCHRUN:-}
+if [[ -z "$REAL" ]]; then
+  while IFS= read -r candidate; do
+    [[ "$candidate" == "$SELF/torchrun" ]] && continue
+    # Repeatedly sourcing the installer prepends another staged shim.
+    # Skip every observer shim to avoid recursive --module injection.
+    if grep -q "MCORE_STRAGGLER_LAUNCHER_MODULE" "$candidate" 2>/dev/null; then
+      continue
+    fi
+    REAL=$candidate
+    break
+  done < <(type -aP torchrun)
+fi
+[[ -n "$REAL" ]] || { echo "[straggler] real torchrun not found" >&2; exit 127; }
+[[ -x "$REAL" ]] || { echo "[straggler] real torchrun is not executable: $REAL" >&2; exit 127; }
+args=("$@")
+LAUNCHER_MODULE=${MCORE_STRAGGLER_LAUNCHER_MODULE:-megatron_straggler_patch.x1w_launcher}
+observer_args=()
+if [[ ${MCORE_STRAGGLER_AUTO_ENABLE:-1} == 1 ]]; then
+  observer_args=(--log-straggler)
+  for arg in "${args[@]}"; do
+    if [[ "$arg" == --log-straggler ]]; then
+      observer_args=()
+      break
+    fi
+  done
+fi
+for ((i = 0; i < ${#args[@]}; i++)); do
+  if [[ "${args[$i]}" == *.py ]]; then
+    exec "$REAL" "${args[@]:0:$i}" \
+      --module "$LAUNCHER_MODULE" \
+      "${args[@]:$i}" "${observer_args[@]}"
+  fi
+done
+exec "$REAL" "$@"

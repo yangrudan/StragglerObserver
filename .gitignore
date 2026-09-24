@@ -8,6 +8,8 @@ __pycache__/
 
 rust/target/
 bin/
+!scripts/release/kimi_k2/bin/
+!scripts/release/kimi_k2/bin/torchrun
 
 *.log
 *.sock
