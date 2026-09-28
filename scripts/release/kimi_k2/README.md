@@ -130,6 +130,8 @@ repeated unbounded log bursts. Search for `straggler_auto_debug_started`, `strag
 All ranked alert entries mean **affected rank**, not proven fault source. DP2 pairwise output carries
 `pair_peer`. DingTalk payloads use one vertical Markdown text block per candidate for the affected rank,
 node, IP, topology ranks, peer, ratio, projected excess time, explanation ratio, and signal/impact confidence.
+When the Analyzer process inherits a non-empty `OUTPUT_DIR`, both rank-level and iteration-slowdown
+DingTalk messages append it as the final line for direct access to the training output location.
 `forward_device_span` and `iteration_device_span` are synchronization-coupled and may identify
 a waiter on the peer path. Larger median/MAD cohorts have no single fixed pair.
 The alert body uses no table, image, or emoji arrow, so it remains readable, searchable, and copyable

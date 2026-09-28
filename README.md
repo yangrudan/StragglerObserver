@@ -366,6 +366,7 @@ DP2 的 `pairwise_ratio` 会同时输出 `pair_peer`。钉钉慢迭代告警使�
 使用 median/MAD，没有唯一 pair，因此文字中明确显示“无固定 pair”，不会伪造配对。`host_ip` 由
 Analyzer 接收 TCP 连接时读取对端地址并覆盖填充，不依赖 hostname DNS；在 NAT/代理网络下
 它表示 Analyzer 实际看到的源 IP。
+Analyzer 进程继承的 `OUTPUT_DIR` 非空时，两类告警都会在消息末尾追加该输出目录。
 告警正文不使用 Markdown 表格、图片或 emoji 箭头，便于在桌面端与移动端直接阅读、搜索和复制。
 
 大于两个样本的 cohort 需同时满足相对中位数倍率、MAD robust-z 和连续窗口

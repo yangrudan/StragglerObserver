@@ -130,7 +130,7 @@ if (( _straggler_rank == 0 )); then
         return 1
         ;;
     esac
-    nohup "$_straggler_analyzer" "${_straggler_analyzer_args[@]}" >"$_straggler_log_base/analyzer.log" 2>&1 &
+    OUTPUT_DIR="${OUTPUT_DIR:-}" nohup "$_straggler_analyzer" "${_straggler_analyzer_args[@]}" >"$_straggler_log_base/analyzer.log" 2>&1 &
     echo $! >"$_straggler_analyzer_pid"
   fi
   sleep 0.2

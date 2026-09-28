@@ -15,6 +15,7 @@ use crate::{IterationCandidate, IterationSlowdownAlert};
 
 pub(crate) const WEBHOOK_ENV: &str = "STRAGGLER_DINGTALK_WEBHOOK";
 pub(crate) const COOLDOWN_ENV: &str = "STRAGGLER_DINGTALK_COOLDOWN_SECONDS";
+const OUTPUT_DIR_ENV: &str = "OUTPUT_DIR";
 const DEFAULT_COOLDOWN_SECONDS: u64 = 300;
 const QUEUE_CAPACITY: usize = 256;
 const MAX_COOLDOWN_KEYS: usize = 100_000;
@@ -464,13 +465,37 @@ struct DingTalkResponse {
 }
 
 fn build_payload(notification: &DingTalkNotification) -> DingTalkPayload {
+    let output_dir = output_dir_from_env();
+    build_payload_with_output_dir(notification, output_dir.as_deref())
+}
+
+fn build_payload_with_output_dir(
+    notification: &DingTalkNotification,
+    output_dir: Option<&str>,
+) -> DingTalkPayload {
     match notification {
-        DingTalkNotification::Node(alert) => build_node_payload(alert),
-        DingTalkNotification::Iteration(alert) => build_iteration_payload(alert),
+        DingTalkNotification::Node(alert) => build_node_payload(alert, output_dir),
+        DingTalkNotification::Iteration(alert) => build_iteration_payload(alert, output_dir),
     }
 }
 
-fn build_node_payload(alert: &NodeAlert) -> DingTalkPayload {
+fn output_dir_from_env() -> Option<String> {
+    let value = env::var_os(OUTPUT_DIR_ENV)?;
+    let value = value.to_string_lossy();
+    if value.trim().is_empty() {
+        None
+    } else {
+        Some(value.into_owned())
+    }
+}
+
+fn append_output_dir(lines: &mut Vec<String>, output_dir: Option<&str>) {
+    if let Some(output_dir) = output_dir.filter(|value| !value.trim().is_empty()) {
+        lines.push(format!("- OUTPUT_DIR: `{}`", markdown_inline(output_dir)));
+    }
+}
+
+fn build_node_payload(alert: &NodeAlert, output_dir: Option<&str>) -> DingTalkPayload {
     let robust_z = if alert.robust_z_applied {
         format!("{:.3}", alert.robust_z)
     } else {
@@ -535,6 +560,7 @@ fn build_node_payload(alert: &NodeAlert) -> DingTalkPayload {
             alert.call_index
         ),
     ]);
+    append_output_dir(&mut lines, output_dir);
     DingTalkPayload {
         msgtype: "markdown",
         markdown: DingTalkMarkdown {
@@ -544,7 +570,10 @@ fn build_node_payload(alert: &NodeAlert) -> DingTalkPayload {
     }
 }
 
-fn build_iteration_payload(alert: &IterationSlowdownAlert) -> DingTalkPayload {
+fn build_iteration_payload(
+    alert: &IterationSlowdownAlert,
+    output_dir: Option<&str>,
+) -> DingTalkPayload {
     let mut lines = vec![
         "### 发现训练迭代严重变慢".to_string(),
         String::new(),
@@ -590,6 +619,7 @@ fn build_iteration_payload(alert: &IterationSlowdownAlert) -> DingTalkPayload {
         ));
         lines.push(iteration_candidates_text(&alert.candidates));
     }
+    append_output_dir(&mut lines, output_dir);
     DingTalkPayload {
         msgtype: "markdown",
         markdown: DingTalkMarkdown {
@@ -1026,7 +1056,8 @@ mod tests {
 
     #[test]
     fn markdown_contains_keyword_job_and_analysis() {
-        let payload = build_payload(&DingTalkNotification::Node(Box::new(alert())));
+        let notification = DingTalkNotification::Node(Box::new(alert()));
+        let payload = build_payload_with_output_dir(&notification, None);
         assert_eq!(payload.msgtype, "markdown");
         assert!(payload.markdown.title.contains("发现"));
         assert!(payload.markdown.text.contains("发现受影响 rank"));
@@ -1053,6 +1084,17 @@ mod tests {
         assert!(!payload.markdown.text.contains('\u{2194}'));
         assert!(!payload.markdown.text.contains("2194"));
         assert!(payload.markdown.text.contains("cohort 覆盖=`2/2`"));
+        assert!(!payload.markdown.text.contains("OUTPUT_DIR"));
+
+        let payload =
+            build_payload_with_output_dir(&notification, Some("/mnt/output/job\n`injected`"));
+        assert!(payload
+            .markdown
+            .text
+            .ends_with("- OUTPUT_DIR: `/mnt/output/job 'injected'`"));
+
+        let payload = build_payload_with_output_dir(&notification, Some("  \t"));
+        assert!(!payload.markdown.text.contains("OUTPUT_DIR"));
     }
 
     #[test]
@@ -1122,7 +1164,8 @@ mod tests {
             max_candidate_explanation_ratio: 0.49,
             candidates: vec![candidate],
         };
-        let payload = build_payload(&DingTalkNotification::Iteration(Box::new(alert)));
+        let notification = DingTalkNotification::Iteration(Box::new(alert));
+        let payload = build_payload_with_output_dir(&notification, None);
         assert!(payload.markdown.title.contains("发现"));
         assert!(payload.markdown.text.contains("实际=`48200.000 ms`"));
         assert!(payload.markdown.text.contains("连续慢迭代: `3/3`"));
@@ -1154,6 +1197,12 @@ mod tests {
         assert!(!payload.markdown.text.contains("| ---"));
         assert!(!payload.markdown.text.contains('\u{2194}'));
         assert!(!payload.markdown.text.contains("2194"));
+
+        let payload = build_payload_with_output_dir(&notification, Some("/output/job-123"));
+        assert!(payload
+            .markdown
+            .text
+            .ends_with("- OUTPUT_DIR: `/output/job-123`"));
     }
 
     #[test]
