@@ -61,9 +61,20 @@ copies the analyzer, node agent, and `torchrun` shim to
 `/tmp/straggler-observer-$JOB_ID/bin`, applies executable permissions, and
 runs them from there.
 
-Required platform variables are `RANK`, `WORLD_SIZE` (number of nodes), and
-`MASTER_ADDR`. Kimi-K2 defaults are 8 GPUs/node, PP=2, and EP=8. They can be
-overridden with `TQ_GPU_NUM`, `PP`, and `EP`.
+Required platform variables are `RANK` and `MASTER_ADDR`. Set the job size with
+`NNODES` plus `TQ_GPU_NUM`/`GPUS_PER_NODE`. For compatibility with the existing
+Kubernetes launcher, `WORLD_SIZE` is treated as the number of nodes when
+`LOCAL_WORLD_SIZE` is absent. In a standard torchrun environment,
+`WORLD_SIZE` plus `LOCAL_WORLD_SIZE` are interpreted as total and local process
+counts respectively. `STRAGGLER_TOPOLOGY_WORLD_SIZE` can always provide the
+total rank count explicitly.
+
+The generic topology defaults are PP=1 and EP=1, so a single-node four-GPU
+TP1-PP1-DP4 job works without Kimi-K2 topology overrides. Kimi-K2 jobs using
+PP=2 and EP=8 must export `PP=2 EP=8` (or
+`STRAGGLER_TOPOLOGY_PP=2 STRAGGLER_TOPOLOGY_EP=8`) before sourcing the
+installer. The configured PP and EP must match the training arguments; the
+installer cannot inspect arguments defined later inside the training script.
 `MASTER_ADDR` may be either an IPv4 address or a Kubernetes DNS hostname; the
 installer resolves hostnames to IPv4 before starting the Rust node agent.
 

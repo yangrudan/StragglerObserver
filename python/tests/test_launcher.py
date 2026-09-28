@@ -13,6 +13,65 @@ from megatron_straggler_patch import launcher, metax_launcher, x1w_launcher
 
 
 class TestLaunchers(unittest.TestCase):
+    def _source_release_installer(self, updates: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        root = Path(__file__).resolve().parents[2]
+        installer = root / "scripts" / "release" / "kimi_k2" / "install-straggler-observer.sh"
+        env = os.environ.copy()
+        for name in (
+            "EP",
+            "GPUS_PER_NODE",
+            "LOCAL_WORLD_SIZE",
+            "MASTER_ADDR",
+            "MCORE_STRAGGLER_MODEL_LAYOUT_SIGNATURE",
+            "NNODES",
+            "PP",
+            "STRAGGLER_ANALYZER_HOST",
+            "STRAGGLER_TOPOLOGY_EP",
+            "STRAGGLER_TOPOLOGY_PP",
+            "STRAGGLER_TOPOLOGY_WORLD_SIZE",
+            "TQ_GPU_NUM",
+            "WORLD_SIZE",
+        ):
+            env.pop(name, None)
+        env.update(updates)
+        command = (
+            f'source "{installer}" || true; '
+            "printf '%s|%s|%s|%s|%s\\n' "
+            '"${_straggler_total:-}" "${_straggler_nodes:-}" '
+            '"${_straggler_pp:-}" "${_straggler_ep:-}" '
+            '"${MCORE_STRAGGLER_MODEL_LAYOUT_SIGNATURE:-}"'
+        )
+        return subprocess.run(
+            ["bash", "-c", command],
+            check=True,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+
+    def test_release_installer_defaults_to_single_parallel_groups(self):
+        result = self._source_release_installer({"WORLD_SIZE": "1", "TQ_GPU_NUM": "4"})
+
+        self.assertNotIn("invalid topology", result.stderr)
+        self.assertIn("MASTER_ADDR or STRAGGLER_ANALYZER_HOST is required", result.stderr)
+        self.assertEqual(result.stdout.strip(), "4|1|1|1|tp1-pp1-ep1-x1w-kimi-k2-v1")
+
+    def test_release_installer_understands_standard_torchrun_world_size(self):
+        result = self._source_release_installer(
+            {"WORLD_SIZE": "4", "LOCAL_WORLD_SIZE": "4", "GPUS_PER_NODE": "4"}
+        )
+
+        self.assertNotIn("invalid topology", result.stderr)
+        self.assertEqual(result.stdout.strip(), "4|1|1|1|tp1-pp1-ep1-x1w-kimi-k2-v1")
+
+    def test_release_installer_rejects_explicit_incompatible_topology(self):
+        result = self._source_release_installer(
+            {"WORLD_SIZE": "1", "TQ_GPU_NUM": "4", "PP": "2", "EP": "8"}
+        )
+
+        self.assertIn("invalid topology: world_size=4", result.stderr)
+        self.assertEqual(result.stdout.strip(), "4|1|2|8|tp1-pp2-ep8-x1w-kimi-k2-v1")
+
     def test_local_analyzer_launchers_share_debug_record_mapping(self):
         root = Path(__file__).resolve().parents[2]
         launchers = (

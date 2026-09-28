@@ -8,20 +8,63 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
 fi
 
 _straggler_fail() { echo "[straggler] ERROR: $*" >&2; return 1; }
+_straggler_require_positive_integer() {
+  if [[ ! "$2" =~ ^[1-9][0-9]*$ ]]; then
+    _straggler_fail "$1 must be a positive integer, got '$2'"
+    return 1
+  fi
+}
 _straggler_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 export JOB_ID=${SLURM_JOB_ID:-${JOB_NAME:-${VC_MASTER_HOSTS:-${MASTER_ADDR:-kimi-k2}-${MASTER_PORT:-6000}}}}
+_straggler_layout_was_set=${MCORE_STRAGGLER_MODEL_LAYOUT_SIGNATURE+x}
 source "$_straggler_dir/source_kimi_k2_straggler.sh" || return 1
 
 _straggler_rank=${RANK:-${SLURM_PROCID:-${OMPI_COMM_WORLD_RANK:-0}}}
-_straggler_nodes=${WORLD_SIZE:-${NNODES:-4}}
-_straggler_gpus=${TQ_GPU_NUM:-${GPUS_PER_NODE:-8}}
-_straggler_pp=${PP:-2}
-_straggler_ep=${EP:-8}
-_straggler_total=$((_straggler_nodes * _straggler_gpus))
+_straggler_gpus=${TQ_GPU_NUM:-${GPUS_PER_NODE:-${LOCAL_WORLD_SIZE:-8}}}
+_straggler_pp=${STRAGGLER_TOPOLOGY_PP:-${PP:-1}}
+_straggler_ep=${STRAGGLER_TOPOLOGY_EP:-${EP:-1}}
+for _straggler_name in _straggler_gpus _straggler_pp _straggler_ep; do
+  _straggler_value=${!_straggler_name}
+  _straggler_require_positive_integer "${_straggler_name#_straggler_}" "$_straggler_value" || return 1
+done
+
+# Kubernetes launchers historically expose WORLD_SIZE as a node count before
+# torchrun starts. A standard torchrun environment exposes WORLD_SIZE as the
+# total process count and LOCAL_WORLD_SIZE as the processes per node. Support
+# both conventions, while allowing an explicit total-rank override.
+if [[ -n ${STRAGGLER_TOPOLOGY_WORLD_SIZE:-} ]]; then
+  _straggler_total=$STRAGGLER_TOPOLOGY_WORLD_SIZE
+  _straggler_nodes=${NNODES:-1}
+elif [[ -n ${NNODES:-} ]]; then
+  _straggler_nodes=$NNODES
+  _straggler_require_positive_integer nodes "$_straggler_nodes" || return 1
+  _straggler_total=$((_straggler_nodes * _straggler_gpus))
+elif [[ -n ${WORLD_SIZE:-} && -n ${LOCAL_WORLD_SIZE:-} ]]; then
+  _straggler_total=$WORLD_SIZE
+  _straggler_require_positive_integer WORLD_SIZE "$_straggler_total" || return 1
+  _straggler_require_positive_integer LOCAL_WORLD_SIZE "$LOCAL_WORLD_SIZE" || return 1
+  if (( _straggler_total % LOCAL_WORLD_SIZE != 0 )); then
+    _straggler_fail "WORLD_SIZE=$_straggler_total is not divisible by LOCAL_WORLD_SIZE=$LOCAL_WORLD_SIZE"
+    return 1
+  fi
+  _straggler_nodes=$((_straggler_total / LOCAL_WORLD_SIZE))
+else
+  _straggler_nodes=${WORLD_SIZE:-1}
+  _straggler_require_positive_integer nodes "$_straggler_nodes" || return 1
+  _straggler_total=$((_straggler_nodes * _straggler_gpus))
+fi
+for _straggler_name in _straggler_nodes _straggler_total; do
+  _straggler_value=${!_straggler_name}
+  _straggler_require_positive_integer "${_straggler_name#_straggler_}" "$_straggler_value" || return 1
+done
+
 _straggler_group=$((_straggler_pp * _straggler_ep))
 if (( _straggler_group <= 0 || _straggler_total % _straggler_group != 0 )); then
-  _straggler_fail "invalid topology: nodes=$_straggler_nodes gpus/node=$_straggler_gpus PP=$_straggler_pp EP=$_straggler_ep"
+  _straggler_fail "invalid topology: world_size=$_straggler_total nodes=$_straggler_nodes gpus/node=$_straggler_gpus PP=$_straggler_pp EP=$_straggler_ep; set PP/EP or STRAGGLER_TOPOLOGY_PP/STRAGGLER_TOPOLOGY_EP to match the training job"
   return 1
+fi
+if [[ -z $_straggler_layout_was_set ]]; then
+  export MCORE_STRAGGLER_MODEL_LAYOUT_SIGNATURE="tp${TP:-1}-pp${_straggler_pp}-ep${_straggler_ep}-x1w-kimi-k2-v1"
 fi
 
 export MCORE_STRAGGLER_AGENT_SOCKET=${MCORE_STRAGGLER_AGENT_SOCKET:-/tmp/straggler-${JOB_ID}.sock}
@@ -169,7 +212,7 @@ if [[ ! -S "$MCORE_STRAGGLER_AGENT_SOCKET" ]]; then
   return 1
 fi
 
-echo "[straggler] ready rank=$_straggler_rank analyzer=$STRAGGLER_ANALYZER_ADDR expected/cohort=$_straggler_expected logs=$_straggler_log_base suppressed=$_straggler_suppressed_log" >&2
+echo "[straggler] ready rank=$_straggler_rank analyzer=$STRAGGLER_ANALYZER_ADDR world_size=$_straggler_total PP=$_straggler_pp EP=$_straggler_ep expected/cohort=$_straggler_expected logs=$_straggler_log_base suppressed=$_straggler_suppressed_log" >&2
 unset _straggler_rank _straggler_nodes _straggler_gpus _straggler_pp _straggler_ep
 unset _straggler_total _straggler_group _straggler_analyzer _straggler_agent
 unset _straggler_analyzer_src _straggler_agent_src _straggler_torchrun_src
@@ -178,3 +221,5 @@ unset _straggler_analyzer_host _straggler_analyzer_ip _straggler_python
 unset _straggler_log_base _straggler_host _straggler_expected _straggler_min _straggler_wait
 unset _straggler_suppressed_log
 unset _straggler_analyzer_args _straggler_agent_args
+unset _straggler_layout_was_set _straggler_name _straggler_value
+unset -f _straggler_require_positive_integer
