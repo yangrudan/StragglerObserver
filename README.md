@@ -84,6 +84,22 @@ checksum。包名固定追加本地构建日期 `YYYYMMDD`；工作区有未提�
 版本。包内 `RELEASE-METADATA` 记录版本、发布日期、UTC 构建时间、Git revision 和
 工作区状态。详细选项可运行脚本的 `--help`。
 
+### Tag CI
+
+GitLab CI 只在推送 Tag 时创建流水线。流水线会执行 Python/Shell 校验、Rust
+格式检查、Clippy 和全部测试，然后构建 release 二进制并调用同一个发布脚本。
+最终的 `.tar.gz` 与 `.sha256` 可从 `package-release` Job Artifacts 下载，并永久保留。
+
+推荐使用语义化版本 Tag：
+
+```bash
+git tag -a v0.1.0 -m "Release v0.1.0"
+git push gitlab v0.1.0
+```
+
+CI 生成的包名仍会按照现有约定附加 UTC 构建日期，例如
+`straggler-observer-v0.1.0-20261009.tar.gz`。
+
 ## 11904 卡部署参数
 
 `tp1-pp31-ep8-cp1` 下，训练数据并行大小是

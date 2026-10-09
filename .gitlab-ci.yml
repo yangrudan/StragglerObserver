@@ -1,0 +1,98 @@
+workflow:
+  rules:
+    - if: '$CI_COMMIT_TAG'
+    - when: never
+
+stages:
+  - test
+  - build
+  - package
+
+default:
+  interruptible: true
+
+python-test:
+  stage: test
+  image: python:3.13-slim-bookworm
+  cache:
+    key:
+      files:
+        - python/pyproject.toml
+    paths:
+      - .cache/pip/
+  variables:
+    PIP_CACHE_DIR: "$CI_PROJECT_DIR/.cache/pip"
+    PYTHONDONTWRITEBYTECODE: "1"
+  before_script:
+    - python -m pip install --disable-pip-version-check 'pytest>=8,<10'
+  script:
+    - bash -n scripts/release/kimi_k2/package_release.sh scripts/release/kimi_k2/install-straggler-observer.sh scripts/release/kimi_k2/source_kimi_k2_straggler.sh scripts/release/kimi_k2/run_kimi_k2_with_straggler.sh scripts/release/kimi_k2/bin/torchrun
+    - python -m compileall -q python/src python/tests
+    - python -m pip install --no-deps ./python
+    - python -m pytest -q python/tests
+
+rust-test:
+  stage: test
+  image: rust:1.88-bookworm
+  cache:
+    key:
+      files:
+        - rust/Cargo.lock
+    paths:
+      - .cargo/registry/
+      - .cargo/git/
+      - rust/target/
+  variables:
+    CARGO_HOME: "$CI_PROJECT_DIR/.cargo"
+  before_script:
+    - rustup component add rustfmt clippy
+  script:
+    - cargo fmt --manifest-path rust/Cargo.toml --all -- --check
+    - cargo clippy --locked --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings
+    - cargo test --locked --manifest-path rust/Cargo.toml --workspace --all-targets
+
+rust-release:
+  stage: build
+  image: rust:1.88-bookworm
+  needs:
+    - rust-test
+  cache:
+    key:
+      files:
+        - rust/Cargo.lock
+    paths:
+      - .cargo/registry/
+      - .cargo/git/
+      - rust/target/
+    policy: pull-push
+  variables:
+    CARGO_HOME: "$CI_PROJECT_DIR/.cargo"
+  script:
+    - cargo build --locked --release --workspace --manifest-path rust/Cargo.toml
+  artifacts:
+    name: "straggler-observer-binaries-$CI_COMMIT_TAG"
+    expire_in: 30 days
+    paths:
+      - rust/target/release/straggler-analyzer
+      - rust/target/release/straggler-node-agent
+
+package-release:
+  stage: package
+  image: rust:1.88-bookworm
+  needs:
+    - job: python-test
+    - job: rust-release
+      artifacts: true
+  variables:
+    CARGO_HOME: "$CI_PROJECT_DIR/.cargo"
+  script:
+    - RELEASE_DATE="$(date -u +%Y%m%d)" VERSION="$CI_COMMIT_TAG" SKIP_BUILD=1 scripts/release/kimi_k2/package_release.sh "$CI_PROJECT_DIR/release"
+    - cd release
+    - sha256sum -c -- *.sha256
+    - tar -tzf ./*.tar.gz
+  artifacts:
+    name: "straggler-observer-$CI_COMMIT_TAG"
+    expire_in: never
+    paths:
+      - release/*.tar.gz
+      - release/*.tar.gz.sha256
