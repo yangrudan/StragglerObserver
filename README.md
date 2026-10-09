@@ -88,7 +88,9 @@ checksum。包名固定追加本地构建日期 `YYYYMMDD`；工作区有未提�
 
 GitLab CI 只在推送 Tag 时创建流水线。流水线会执行 Python/Shell 校验、Rust
 格式检查、Clippy 和全部测试，然后构建 release 二进制并调用同一个发布脚本。
-最终的 `.tar.gz` 与 `.sha256` 可从 `package-release` Job Artifacts 下载，并永久保留。
+最终的 `.tar.gz` 与 `.sha256` 会上传到 Generic Package Registry，并自动创建与
+Tag 同名的 GitLab Release；可以从 `Deploy → Releases` 直接下载。流水线也会在
+`package-release` Job Artifacts 中保留一份制品作为构建记录。
 
 推荐使用语义化版本 Tag：
 

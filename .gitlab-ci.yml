@@ -7,6 +7,7 @@ stages:
   - test
   - build
   - package
+  - release
 
 default:
   interruptible: true
@@ -96,3 +97,21 @@ package-release:
     paths:
       - release/*.tar.gz
       - release/*.tar.gz.sha256
+
+publish-release:
+  stage: release
+  image: registry.gitlab.com/gitlab-org/cli:latest
+  needs:
+    - job: package-release
+      artifacts: true
+  variables:
+    GLAB_ENABLE_CI_AUTOLOGIN: "true"
+  script:
+    - |
+      glab release create "$CI_COMMIT_TAG" \
+        release/*.tar.gz \
+        release/*.tar.gz.sha256 \
+        --name "Straggler Observer $CI_COMMIT_TAG" \
+        --notes "Automated release for $CI_COMMIT_TAG. Built and tested by pipeline $CI_PIPELINE_URL." \
+        --package-name straggler-observer \
+        --use-package-registry
