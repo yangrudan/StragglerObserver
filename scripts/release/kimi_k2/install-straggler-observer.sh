@@ -14,6 +14,16 @@ _straggler_require_positive_integer() {
     return 1
   fi
 }
+_straggler_is_ipv4_literal() {
+  local _straggler_octet
+  local -a _straggler_octets
+  IFS=. read -r -a _straggler_octets <<<"$1"
+  (( ${#_straggler_octets[@]} == 4 )) || return 1
+  for _straggler_octet in "${_straggler_octets[@]}"; do
+    [[ "$_straggler_octet" =~ ^[0-9]{1,3}$ ]] || return 1
+    (( 10#$_straggler_octet <= 255 )) || return 1
+  done
+}
 _straggler_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 export JOB_ID=${SLURM_JOB_ID:-${JOB_NAME:-${VC_MASTER_HOSTS:-${MASTER_ADDR:-kimi-k2}-${MASTER_PORT:-6000}}}}
 _straggler_layout_was_set=${MCORE_STRAGGLER_MODEL_LAYOUT_SIGNATURE+x}
@@ -74,41 +84,45 @@ _straggler_analyzer_host=${STRAGGLER_ANALYZER_HOST:-${MASTER_ADDR:-}}
   return 1
 }
 export STRAGGLER_ANALYZER_PORT=${STRAGGLER_ANALYZER_PORT:-39091}
-_straggler_dns_retries=${STRAGGLER_DNS_RESOLVE_RETRIES:-30}
-_straggler_dns_interval=${STRAGGLER_DNS_RESOLVE_INTERVAL_SECONDS:-2}
-_straggler_require_positive_integer STRAGGLER_DNS_RESOLVE_RETRIES "$_straggler_dns_retries" || return 1
-_straggler_require_positive_integer STRAGGLER_DNS_RESOLVE_INTERVAL_SECONDS "$_straggler_dns_interval" || return 1
-_straggler_python=${PYTHON_BIN:-}
-if [[ -z "$_straggler_python" ]]; then
-  _straggler_python=$(command -v python3 || command -v python || true)
-fi
-if [[ -z "$_straggler_python" ]]; then
-  _straggler_fail "python3 or python is required to resolve MASTER_ADDR to IPv4"
-  return 1
-fi
+if _straggler_is_ipv4_literal "$_straggler_analyzer_host"; then
+  _straggler_analyzer_ip=$_straggler_analyzer_host
+else
+  _straggler_dns_retries=${STRAGGLER_DNS_RESOLVE_RETRIES:-30}
+  _straggler_dns_interval=${STRAGGLER_DNS_RESOLVE_INTERVAL_SECONDS:-2}
+  _straggler_require_positive_integer STRAGGLER_DNS_RESOLVE_RETRIES "$_straggler_dns_retries" || return 1
+  _straggler_require_positive_integer STRAGGLER_DNS_RESOLVE_INTERVAL_SECONDS "$_straggler_dns_interval" || return 1
+  _straggler_python=${PYTHON_BIN:-}
+  if [[ -z "$_straggler_python" ]]; then
+    _straggler_python=$(command -v python3 || command -v python || true)
+  fi
+  if [[ -z "$_straggler_python" ]]; then
+    _straggler_fail "python3 or python is required to resolve MASTER_ADDR to IPv4"
+    return 1
+  fi
 
-_straggler_analyzer_ip=
-for ((_straggler_dns_attempt = 1; _straggler_dns_attempt <= _straggler_dns_retries; _straggler_dns_attempt++)); do
-  if _straggler_analyzer_ip=$("$_straggler_python" -c '
+  _straggler_analyzer_ip=
+  for ((_straggler_dns_attempt = 1; _straggler_dns_attempt <= _straggler_dns_retries; _straggler_dns_attempt++)); do
+    if _straggler_analyzer_ip=$("$_straggler_python" -c '
 import socket
 import sys
 
 addresses = socket.getaddrinfo(sys.argv[1], None, socket.AF_INET, socket.SOCK_STREAM)
 print(addresses[0][4][0])
 ' "$_straggler_analyzer_host" 2>/dev/null); then
-    break
-  fi
-  _straggler_analyzer_ip=
-  if (( _straggler_dns_attempt < _straggler_dns_retries )); then
-    if (( _straggler_dns_attempt == 1 )); then
-      echo "[straggler] waiting for MASTER_ADDR IPv4 DNS: $_straggler_analyzer_host" >&2
+      break
     fi
-    sleep "$_straggler_dns_interval"
+    _straggler_analyzer_ip=
+    if (( _straggler_dns_attempt < _straggler_dns_retries )); then
+      if (( _straggler_dns_attempt == 1 )); then
+        echo "[straggler] waiting for MASTER_ADDR IPv4 DNS: $_straggler_analyzer_host" >&2
+      fi
+      sleep "$_straggler_dns_interval"
+    fi
+  done
+  if [[ -z "$_straggler_analyzer_ip" ]]; then
+    _straggler_fail "cannot resolve MASTER_ADDR to IPv4 after $_straggler_dns_retries attempts: $_straggler_analyzer_host"
+    return 1
   fi
-done
-if [[ -z "$_straggler_analyzer_ip" ]]; then
-  _straggler_fail "cannot resolve MASTER_ADDR to IPv4 after $_straggler_dns_retries attempts: $_straggler_analyzer_host"
-  return 1
 fi
 export STRAGGLER_ANALYZER_HOST="$_straggler_analyzer_ip"
 export STRAGGLER_ANALYZER_ADDR="$_straggler_analyzer_ip:$STRAGGLER_ANALYZER_PORT"
@@ -247,4 +261,4 @@ unset _straggler_log_base _straggler_host _straggler_expected _straggler_min _st
 unset _straggler_suppressed_log
 unset _straggler_analyzer_args _straggler_agent_args
 unset _straggler_layout_was_set _straggler_name _straggler_value
-unset -f _straggler_require_positive_integer
+unset -f _straggler_require_positive_integer _straggler_is_ipv4_literal

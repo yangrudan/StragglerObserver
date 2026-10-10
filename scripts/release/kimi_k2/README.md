@@ -76,11 +76,12 @@ PP=2 and EP=8 must export `PP=2 EP=8` (or
 installer. The configured PP and EP must match the training arguments; the
 installer cannot inspect arguments defined later inside the training script.
 `MASTER_ADDR` may be either an IPv4 address or a Kubernetes DNS hostname; the
-installer resolves hostnames to IPv4 before starting the Rust node agent. DNS
-resolution is retried 30 times at two-second intervals by default so that a
-new Kubernetes headless-service record has time to become visible. Override
-this with `STRAGGLER_DNS_RESOLVE_RETRIES` and
-`STRAGGLER_DNS_RESOLVE_INTERVAL_SECONDS` when necessary.
+installer uses valid IPv4 literals directly without DNS resolution. Hostnames
+are resolved to IPv4 before starting the Rust node agent, with 30 attempts at
+two-second intervals by default so that a new Kubernetes headless-service
+record has time to become visible. Override this with
+`STRAGGLER_DNS_RESOLVE_RETRIES` and `STRAGGLER_DNS_RESOLVE_INTERVAL_SECONDS`
+when necessary.
 
 Logs default to `$OUTPUT_DIR/straggler-logs/$JOB_ID`, or to
 `/tmp/straggler-logs/$JOB_ID` when `OUTPUT_DIR` is unset. Useful overrides:
