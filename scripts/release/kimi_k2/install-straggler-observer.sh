@@ -74,16 +74,40 @@ _straggler_analyzer_host=${STRAGGLER_ANALYZER_HOST:-${MASTER_ADDR:-}}
   return 1
 }
 export STRAGGLER_ANALYZER_PORT=${STRAGGLER_ANALYZER_PORT:-39091}
+_straggler_dns_retries=${STRAGGLER_DNS_RESOLVE_RETRIES:-30}
+_straggler_dns_interval=${STRAGGLER_DNS_RESOLVE_INTERVAL_SECONDS:-2}
+_straggler_require_positive_integer STRAGGLER_DNS_RESOLVE_RETRIES "$_straggler_dns_retries" || return 1
+_straggler_require_positive_integer STRAGGLER_DNS_RESOLVE_INTERVAL_SECONDS "$_straggler_dns_interval" || return 1
 _straggler_python=${PYTHON_BIN:-}
 if [[ -z "$_straggler_python" ]]; then
   _straggler_python=$(command -v python3 || command -v python || true)
 fi
-if [[ -z "$_straggler_python" ]] || ! _straggler_analyzer_ip=$("$_straggler_python" -c 'import socket, sys; print(socket.gethostbyname(sys.argv[1]))' "$_straggler_analyzer_host" 2>/dev/null); then
-  _straggler_fail "cannot resolve analyzer host to IPv4: $_straggler_analyzer_host"
+if [[ -z "$_straggler_python" ]]; then
+  _straggler_fail "python3 or python is required to resolve MASTER_ADDR to IPv4"
   return 1
 fi
-if [[ ! "$_straggler_analyzer_ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-  _straggler_fail "cannot resolve analyzer host to IPv4: $_straggler_analyzer_host"
+
+_straggler_analyzer_ip=
+for ((_straggler_dns_attempt = 1; _straggler_dns_attempt <= _straggler_dns_retries; _straggler_dns_attempt++)); do
+  if _straggler_analyzer_ip=$("$_straggler_python" -c '
+import socket
+import sys
+
+addresses = socket.getaddrinfo(sys.argv[1], None, socket.AF_INET, socket.SOCK_STREAM)
+print(addresses[0][4][0])
+' "$_straggler_analyzer_host" 2>/dev/null); then
+    break
+  fi
+  _straggler_analyzer_ip=
+  if (( _straggler_dns_attempt < _straggler_dns_retries )); then
+    if (( _straggler_dns_attempt == 1 )); then
+      echo "[straggler] waiting for MASTER_ADDR IPv4 DNS: $_straggler_analyzer_host" >&2
+    fi
+    sleep "$_straggler_dns_interval"
+  fi
+done
+if [[ -z "$_straggler_analyzer_ip" ]]; then
+  _straggler_fail "cannot resolve MASTER_ADDR to IPv4 after $_straggler_dns_retries attempts: $_straggler_analyzer_host"
   return 1
 fi
 export STRAGGLER_ANALYZER_HOST="$_straggler_analyzer_ip"
@@ -218,6 +242,7 @@ unset _straggler_total _straggler_group _straggler_analyzer _straggler_agent
 unset _straggler_analyzer_src _straggler_agent_src _straggler_torchrun_src
 unset _straggler_safe_job _straggler_local_root _straggler_local_bin
 unset _straggler_analyzer_host _straggler_analyzer_ip _straggler_python
+unset _straggler_dns_retries _straggler_dns_interval _straggler_dns_attempt
 unset _straggler_log_base _straggler_host _straggler_expected _straggler_min _straggler_wait
 unset _straggler_suppressed_log
 unset _straggler_analyzer_args _straggler_agent_args
