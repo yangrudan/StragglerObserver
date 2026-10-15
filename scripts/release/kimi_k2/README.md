@@ -40,6 +40,15 @@ shim so that the unchanged training script is launched through
 The shim also appends `--log-straggler` when the original command does not
 contain it. Set `MCORE_STRAGGLER_AUTO_ENABLE=0` to suppress this behavior.
 
+Both ordinary `torchrun ... pretrain_kimi.py ...` and NUMA-bound
+`torchrun ... --no-python numa_bind_by_node.sh python pretrain_kimi.py ...`
+are supported. The ordinary path uses torchrun's `--module`; the NUMA path
+preserves the wrapper and inserts Python's `-m` after the interpreter.
+`--no_python`, versioned interpreters such as `python3.10`, and absolute
+interpreter paths are supported too. For `--no-python`, automatic injection
+requires the Python interpreter immediately before the `.py` entrypoint;
+unrecognized executable forms pass through unchanged.
+
 For current Kimi-K2/DeepEP jobs the patch samples these production transfer
 paths in addition to compute regions:
 
