@@ -221,6 +221,11 @@ DP_SIZE=4 MEGATRON_ROOT=/path/to/Megatron-LM bash scripts/run_a100_tp1_pp2.sh
 `forward_device_span`；该包络可能包含通信等待，仅用于观察受影响路径。
 hook 动态包装本次传入的 `forward_step_func` 及其返回的 `loss_func`，分别采样
 `forward_callback_span` 和 `loss_callback_span`，不依赖训练脚本中的函数名称。
+平台包装器若把 scheduler 签名变成 `(*args, **kwargs)`，hook 按标准 scheduler
+约定从第 0 个位置参数读取回调；关键字传入仍按名称识别。启动 `straggler_capabilities`
+的 scheduler 条目会附带 `callback_binding`，其中 `mode=positional_fallback`、
+`positional_index=0` 表示已启用该兼容分支。有已知固定位置参数但缺少回调参数名时，
+不会猜测固定参数的含义。启动诊断说明绑定策略，实际采集仍需核对 rank stats/Analyzer。
 嵌套的计算/D2H hook 能读到：
 
 ```text

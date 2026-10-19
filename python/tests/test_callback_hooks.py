@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from unittest.mock import patch
 
 from megatron_straggler_patch import hooks, transfer_hooks
+from megatron_straggler_patch.diagnostics import capability_report
 from megatron_straggler_patch.execution import current_execution
 from megatron_straggler_patch.protocol import Topology
 from megatron_straggler_patch.sampler import AsyncEventSampler
@@ -134,6 +135,94 @@ class TestCallbackHooks(unittest.TestCase):
                 self.assertEqual(len(detector.contexts), 3)
                 for region, *_ in detector.contexts:
                     self.assertEqual(("start", region) in detector.events, region not in skipped)
+
+    def test_opaque_scheduler_supports_positional_callbacks_and_reports_binding(self):
+        # Match the generic signature observed in the X1W startup logs. The
+        # original scheduler still receives the standard positional arguments.
+        def opaque(*args, **kwargs):
+            return scheduler(*args, **kwargs)
+
+        for order in ("before", "after"):
+            for keyword in (False, True):
+                with self.subTest(order=order, keyword=keyword), self.installed(
+                    original=opaque, transfer_order=order
+                ) as (run, detector):
+                    callback = lambda *_: (42, lambda value: value)
+                    options = dict(num_microbatches=4, current_microbatch=1, vp_stage=2)
+                    result = run(forward_step_func=callback, **options) if keyword else run(callback, **options)
+                    self.assertEqual(result, 42)
+                    self.assertEqual(
+                        [item[0] for item in detector.contexts],
+                        ["forward_device_span", "forward_callback_span", "loss_callback_span"],
+                    )
+                    self.assertTrue(all(context[1:] == (17, 1, 2) for context in detector.contexts))
+                    with patch("megatron_straggler_patch.diagnostics._resolve_target", return_value=run), patch(
+                        "megatron_straggler_patch.diagnostics.TorchEventProvider.detect", return_value=None
+                    ):
+                        report = capability_report({hooks.EXECUTION_HOOK_PATH: "installed"}, adapter="test")
+                    self.assertEqual(
+                        report["hooks"][0]["callback_binding"],
+                        {
+                            "parameter": "forward_step_func",
+                            "positional_index": 0,
+                            "mode": "positional_fallback",
+                        },
+                    )
+
+    def test_fixed_prefix_with_variadic_tail_does_not_guess_callback(self):
+        def unrelated(model, *args, **kwargs):
+            return model
+
+        callback = lambda: self.fail("model is not a forward callback")
+        with self.installed(original=unrelated) as (run, detector):
+            self.assertIs(run(callback), callback)
+            self.assertEqual([item[0] for item in detector.contexts], ["forward_device_span"])
+
+    def test_opaque_scheduler_uses_standard_positional_metadata(self):
+        def standard(
+            forward_step_func,
+            data_iterator,
+            model,
+            num_microbatches,
+            input_tensor,
+            forward_data_store,
+            config,
+            cp_group_size,
+            collect_non_loss_data=False,
+            checkpoint_activations_microbatch=None,
+            is_first_microbatch=False,
+            current_microbatch=None,
+            vp_stage=None,
+        ):
+            output, loss = forward_step_func(data_iterator, model)
+            return loss(output, non_loss_data=True) if collect_non_loss_data else loss(output)
+
+        def opaque(*args, **kwargs):
+            return standard(*args, **kwargs)
+
+        for collect in (False, True):
+            with self.subTest(collect=collect), self.installed(original=opaque) as (run, detector):
+                result = run(
+                    lambda *_: (42, lambda value, **kw: value),
+                    None,
+                    None,
+                    4,
+                    None,
+                    [],
+                    None,
+                    1,
+                    collect,
+                    None,
+                    False,
+                    1,
+                    2,
+                )
+                self.assertEqual(result, 42)
+                expected = ["forward_device_span", "forward_callback_span"]
+                if not collect:
+                    expected.append("loss_callback_span")
+                self.assertEqual([item[0] for item in detector.contexts], expected)
+                self.assertTrue(all(context[1:] == (17, 1, 2) for context in detector.contexts))
 
     def test_missing_and_unused_loss_produce_no_loss_sample(self):
         for has_loss, last_stage in ((False, True), (True, False)):

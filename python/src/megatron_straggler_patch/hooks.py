@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .compat import get_detector
-from .execution import execution_scope
+from .execution import current_execution, execution_scope
 from .iteration import IterationTimingConfig
 
 
@@ -27,6 +27,15 @@ class HookSpec:
     region: str
     work_units: str = "numel"
     require_execution_context: bool = True
+    # Regions invoked once per iteration outside the forward_step execution
+    # scope (e.g. the optimizer step) never see a current_execution() context,
+    # so sampler.claim() stamps their records with iteration_id=-1. The
+    # analyzer's iteration-level candidate gate discards any record with a
+    # negative iteration_id, which silently excludes these regions from
+    # cross-region straggler attribution no matter how severe their slowdown
+    # is. Set this to publish a synthetic single-microbatch execution scope
+    # (from the training loop's current iteration counter) around the call.
+    wrap_iteration_context: bool = False
 
 
 EXECUTION_HOOK_PATH = "megatron.core.pipeline_parallel.schedules:forward_step"
@@ -63,19 +72,22 @@ DEFAULT_HOOKS = (
         "megatron.core.optimizer.cpu_offloading.hybrid_optimizer:" "HybridDeviceOptimizer._set_sub_optimizer_grads",
         "optimizer_d2h",
         "zero",
-        False,
+        require_execution_context=False,
+        wrap_iteration_context=True,
     ),
     HookSpec(
         "megatron.core.optimizer.optimizer:MixedPrecisionOptimizer.step_with_ready_grads",
         "optimizer_update_compute",
         "zero",
-        False,
+        require_execution_context=False,
+        wrap_iteration_context=True,
     ),
     HookSpec(
         "megatron.core.optimizer.optimizer:FP32Optimizer.step_with_ready_grads",
         "optimizer_update_compute",
         "zero",
-        False,
+        require_execution_context=False,
+        wrap_iteration_context=True,
     ),
 )
 
@@ -139,9 +151,21 @@ def install_execution_context_hook() -> bool:
             if parameter.kind in (parameter.POSITIONAL_ONLY, parameter.POSITIONAL_OR_KEYWORD)
         ]
         if signature is not None
-        else ["forward_step_func"]
+        else []
     )
     callback_index = positional_names.index("forward_step_func") if "forward_step_func" in positional_names else None
+    callback_binding_mode = "named_parameter"
+    if signature is None or (
+        not positional_names
+        and any(parameter.kind == parameter.VAR_POSITIONAL for parameter in signature.parameters.values())
+    ):
+        # X1W/platform decorators can erase the scheduler signature without
+        # changing its argument contract. The standard first argument is the
+        # forward callback. Do not guess when a known fixed prefix exists.
+        callback_index = 0
+        callback_binding_mode = "positional_fallback"
+    elif "forward_step_func" not in signature.parameters:
+        callback_binding_mode = "keyword_only_fallback"
     warned_unsupported_result = False
 
     def measure_callback(region: str):
@@ -234,6 +258,11 @@ def install_execution_context_hook() -> bool:
                 return original(*args, **kwargs)
 
     wrapped.__low_overhead_straggler_execution_hook__ = True
+    wrapped.__low_overhead_straggler_callback_binding__ = {
+        "parameter": "forward_step_func",
+        "positional_index": callback_index,
+        "mode": callback_binding_mode,
+    }
     wrapped.__low_overhead_straggler_original__ = original
     setattr(owner, attribute, wrapped)
     return True
@@ -279,8 +308,7 @@ def install_hook(spec: HookSpec) -> bool:
     if getattr(original, "__low_overhead_straggler_hook__", False):
         return False
 
-    @functools.wraps(original)
-    def wrapped(*args: Any, **kwargs: Any):
+    def call(*args: Any, **kwargs: Any):
         detector = get_detector()
         ticket = detector.claim_region(
             spec.region,
@@ -291,6 +319,21 @@ def install_hook(spec: HookSpec) -> bool:
         units = _work_units(spec.work_units, args, kwargs)
         with detector.measure_claimed(ticket, units):
             return original(*args, **kwargs)
+
+    @functools.wraps(original)
+    def wrapped(*args: Any, **kwargs: Any):
+        if spec.wrap_iteration_context and current_execution() is None:
+            # Stamp a real iteration_id (one call site, one microbatch) so the
+            # analyzer's iteration-level candidate gate can still attribute a
+            # slowdown here instead of dropping it as iteration_id=-1.
+            with execution_scope(
+                iteration_id=_current_iteration(),
+                microbatch_id=0,
+                num_microbatches=1,
+                vp_stage=-1,
+            ):
+                return call(*args, **kwargs)
+        return call(*args, **kwargs)
 
     wrapped.__low_overhead_straggler_hook__ = True
     wrapped.__low_overhead_straggler_original__ = original
@@ -354,6 +397,7 @@ def _extra_hooks() -> list[HookSpec]:
         region = item["region"]
         work_units = item.get("work_units", "numel")
         require_execution_context = item.get("require_execution_context", True)
+        wrap_iteration_context = item.get("wrap_iteration_context", False)
         if not isinstance(path, str) or not path:
             raise ValueError("extra hook path must be a non-empty string")
         if not isinstance(region, str) or not region:
@@ -362,7 +406,17 @@ def _extra_hooks() -> list[HookSpec]:
             raise ValueError("extra hook work_units must be numel, nbytes, or zero")
         if not isinstance(require_execution_context, bool):
             raise TypeError("extra hook require_execution_context must be a boolean")
-        hooks.append(HookSpec(path, region, work_units, require_execution_context))
+        if not isinstance(wrap_iteration_context, bool):
+            raise TypeError("extra hook wrap_iteration_context must be a boolean")
+        hooks.append(
+            HookSpec(
+                path,
+                region,
+                work_units,
+                require_execution_context=require_execution_context,
+                wrap_iteration_context=wrap_iteration_context,
+            )
+        )
     return hooks
 
 

@@ -193,7 +193,11 @@ Analyzer 在 `local_expert_compute` 分析阶段使用单位 token/元素耗时�
 避免精确 token 数将同一执行位置拆成大量不足样本的 cohort。
 
 前向回调在每次 scheduler 调用时动态包装，支持位置/关键字参数、partial 和可调用对象；
-不修改训练脚本模块中的原函数。回调返回普通二元 tuple/list 时，仅替换其中可调用的
+不修改训练脚本模块中的原函数。平台包装后仅保留 `(*args, **kwargs)` 签名，或签名无法读取时，按标准 scheduler
+约定用第 0 个位置参数作为回调；存在已知固定位置参数时优先按名称定位，不猜测未知
+固定参数。启动能力记录的 scheduler 条目通过 `callback_binding` 输出参数名、位置及
+`named_parameter` / `positional_fallback` / `keyword_only_fallback` 绑定策略。
+回调返回普通二元 tuple/list 时，仅替换其中可调用的
 loss，保留 output 对象和容器类型；不支持的返回结构原样传递并最多警告一次。
 loss 返回值和业务异常均原样传播，异常不会触发重试。包装器不主动执行 loss。
 `loss_func=None`、非最后 PP/VP stage 未调用 loss，以及 `collect_non_loss_data=True`
@@ -1204,3 +1208,29 @@ python python/tools/x1w_musa_probe.py
 12. 为 `ENABLE_ASYNC_CKPT=1` 的 DLrover flash-checkpoint 增加独立 D2H staging 适配。
 
 任何优化都必须优先保持“训练路径无 collective、无 synchronize、无阻塞回压”这一核心边界。
+
+### 21.1 压力注入回归验证中发现的两个具体盲区（2026-10 日志复核）
+
+通过真实训练日志（jb-aitrain-163560564344248960）结合 `replay-pressure`
+注入工具复核三类压力（`kernel_stress.py --mode compute/hbm`、
+`transfer_stress.py --direction h2d/d2h`）对定位能力的影响，确认了两个与条目 7
+相关、但此前未被量化记录的具体风险：
+
+- **`batch_h2d` 在标准训练配置下对 `transfer_min_bytes` 默认值 100% 不可见**。
+  `forward_step`/`get_batch_on_this_tp_rank` 中单次 H2D 拷贝的真实负载通常只有
+  数十 KiB 量级（示例日志中稳定为 32768 bytes），远低于默认 16 MiB 边界，因此
+  `records_filtered_below_min_bytes` 会吞掉该 region 的全部记录——cohort 从不
+  建立，任何打在输入 batch H2D 路径上的传输类压力（含真实 PCIe 争抢）都不会
+  被分析，也不会体现在 `decisions_*`/`alerts_*` 任一计数器中。在为条目 7 设计
+  分桶/回归归一化模型时，应同时允许按 region 配置独立的最小字节边界（而非仅
+  一个全局 `transfer_min_bytes`），否则修复小工作量归一化后这类 region 仍会在
+  过滤阶段被提前丢弃。
+- **流水线同步耦合 region 在压力传导后会出现 cohort 中位数自身被污染**，削弱
+  对真正源头 rank 的区分度。当慢 rank 造成的阻塞通过流水线/集合通信传导到其
+  它 rank 时，`iteration_device_span`、`forward_device_span`、
+  `forward_callback_span`（`attribution_scope == synchronization_coupled`）这些
+  region 在同一窗口内的 cohort median 会随多数 rank 一起被拖慢，源头 rank 相对
+  于这个被污染基线算出的 ratio 反而不够突出，可能导致其排名被挤出
+  `iteration_top_k`，或在最终通知里出现多个 ratio≈1.0 的“弱相关”候选而非单一
+  高置信根因。建议后续归因时尝试基于历史（跨窗口）基线或对受阻塞传导明显污染
+  的 cohort 成员做二次剔除后重新计算中位数，而非仅依赖当前窗口内的 cohort。

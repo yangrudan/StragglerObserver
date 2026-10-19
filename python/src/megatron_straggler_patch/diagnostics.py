@@ -86,12 +86,18 @@ def capability_report(
     hooks: list[dict[str, Any]] = []
     for path, status in sorted((hook_results or {}).items()):
         signature = None
+        callback_binding = None
         if ":" in path:
             try:
-                signature = str(inspect.signature(_resolve_target(path)))
+                target = _resolve_target(path)
+                callback_binding = getattr(target, "__low_overhead_straggler_callback_binding__", None)
+                signature = str(inspect.signature(target))
             except Exception:
                 pass
-        hooks.append({"path": path, "status": status, "signature": signature})
+        entry: dict[str, Any] = {"path": path, "status": status, "signature": signature}
+        if callback_binding is not None:
+            entry["callback_binding"] = callback_binding
+        hooks.append(entry)
     return {
         "schema_version": 1,
         "event": "straggler_capabilities",
