@@ -2429,7 +2429,10 @@ fn alert_type(region: &str) -> String {
 
 fn attribution_scope(region: &str) -> &'static str {
     match region.to_ascii_lowercase().as_str() {
-        "forward_device_span" | "iteration_device_span" => "synchronization_coupled",
+        "forward_device_span"
+        | "iteration_device_span"
+        | "forward_callback_span"
+        | "loss_callback_span" => "synchronization_coupled",
         "optimizer_update_compute" => "auxiliary_synchronization_possible",
         "mlp_compute" | "local_expert_compute" | "attention_core_compute" => {
             "direct_compute_observation"
@@ -4058,6 +4061,11 @@ mod tests {
 
     #[test]
     fn regions_expose_attribution_limits() {
+        for region in ["forward_callback_span", "loss_callback_span"] {
+            assert_eq!(attribution_scope(region), "synchronization_coupled");
+            assert!(!is_primary_compute_region(region));
+            assert!(!is_device_compute_region(region));
+        }
         assert_eq!(
             attribution_scope("mlp_compute"),
             "direct_compute_observation"

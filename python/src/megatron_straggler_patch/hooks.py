@@ -6,8 +6,10 @@ import functools
 import importlib
 import inspect
 import json
+import logging
 import os
 import time
+from contextlib import nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
@@ -130,12 +132,62 @@ def install_execution_context_hook() -> bool:
     except (TypeError, ValueError):
         signature = None
 
+    positional_names = (
+        [
+            name
+            for name, parameter in signature.parameters.items()
+            if parameter.kind in (parameter.POSITIONAL_ONLY, parameter.POSITIONAL_OR_KEYWORD)
+        ]
+        if signature is not None
+        else ["forward_step_func"]
+    )
+    callback_index = positional_names.index("forward_step_func") if "forward_step_func" in positional_names else None
+    warned_unsupported_result = False
+
+    def measure_callback(region: str):
+        detector = get_detector()
+        ticket = detector.claim_region(region, require_execution_context=True)
+        return nullcontext() if ticket is None else detector.measure_claimed(ticket, 0)
+
+    def wrap_forward_callback(callback: Any, collect_non_loss_data: bool):
+        @functools.wraps(callback)
+        def measured_forward(*args: Any, **kwargs: Any):
+            nonlocal warned_unsupported_result
+            with measure_callback("forward_callback_span"):
+                result = callback(*args, **kwargs)
+
+            # Do not consume arbitrary iterators or reconstruct custom result types.
+            if type(result) not in (tuple, list) or len(result) != 2:
+                if not warned_unsupported_result:
+                    logging.getLogger(__name__).warning(
+                        "Skipping loss callback instrumentation: unsupported forward callback result; "
+                        "expected a plain tuple/list pair"
+                    )
+                    warned_unsupported_result = True
+                return result
+            output, loss = result
+            if not callable(loss) or collect_non_loss_data:
+                return result
+
+            @functools.wraps(loss)
+            def measured_loss(*loss_args: Any, **loss_kwargs: Any):
+                if loss_kwargs.get("non_loss_data", False):
+                    return loss(*loss_args, **loss_kwargs)
+                with measure_callback("loss_callback_span"):
+                    return loss(*loss_args, **loss_kwargs)
+
+            return (output, measured_loss) if type(result) is tuple else [output, measured_loss]
+
+        return measured_forward
+
     @functools.wraps(original)
     def wrapped(*args: Any, **kwargs: Any):
         values: dict[str, Any] = {}
         if signature is not None:
             try:
-                values = dict(signature.bind_partial(*args, **kwargs).arguments)
+                bound = signature.bind_partial(*args, **kwargs)
+                bound.apply_defaults()
+                values = dict(bound.arguments)
             except TypeError:
                 pass
 
@@ -155,6 +207,23 @@ def install_execution_context_hook() -> bool:
             num_microbatches=num_microbatches,
             vp_stage=int(vp_stage if vp_stage is not None else -1),
         ):
+            # Replace only this invocation's callback. Each region claims its own
+            # sample, even when the outer forward span was not selected.
+            if "forward_step_func" in kwargs:
+                callback = kwargs["forward_step_func"]
+                if callable(callback):
+                    kwargs = dict(kwargs)
+                    kwargs["forward_step_func"] = wrap_forward_callback(
+                        callback, bool(value("collect_non_loss_data", 8, False))
+                    )
+            elif callback_index is not None and len(args) > callback_index:
+                callback = args[callback_index]
+                if callable(callback):
+                    replaced = list(args)
+                    replaced[callback_index] = wrap_forward_callback(
+                        callback, bool(value("collect_non_loss_data", 8, False))
+                    )
+                    args = tuple(replaced)
             detector = get_detector()
             ticket = detector.claim_region(
                 "forward_device_span", require_execution_context=True

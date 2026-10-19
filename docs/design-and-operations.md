@@ -162,6 +162,8 @@ call_index       = 0
 | --- | --- | ---: | --- | --- |
 | 完整 `train_step` 当前设备流 | `iteration_device_span` | 0 | 显式 iteration context | 每轮一个 Event 包络，发现 kernel 间排队/外部设备争用；不等同于具体算子 |
 | `schedules.forward_step` 当前设备流 | `forward_device_span` | 0 | 是 | 每轮轮转一个 micro-batch；可能包含 PP/collective 等待，只定位受影响路径 |
+| 实际 `forward_step_func` 回调 | `forward_callback_span` | 0 | 是 | 包含 batch 准备和模型内部通信，排除 scheduler 随后调用的 loss |
+| 前向回调返回的实际 `loss_func` | `loss_callback_span` | 0 | 是 | 包含 loss 本地处理和可能的 collective 等待，不含 scheduler 在回调后的缩放等处理 |
 | `MLP.forward` | `mlp_compute` | 输入 tensor numel | 是 | 普通 MLP 计算 |
 | `TEGroupedMLP.forward` | `local_expert_compute` | 输入 token tensor numel | 是 | 本地 Expert 计算 |
 | attention `_run_core_attention` / 低层 fallback | `attention_core_compute` | 输入 tensor numel | 是 | 嵌套去重；仅 TP1/CP1 |
@@ -181,7 +183,7 @@ call_index       = 0
 
 | attribution_scope | Region | 归因边界 |
 | --- | --- | --- |
-| `synchronization_coupled` | `forward_device_span`、`iteration_device_span` | 会传播通信/peer 等待，最容易出现故障源与受影响 rank 不同 |
+| `synchronization_coupled` | `forward_device_span`、`iteration_device_span`、`forward_callback_span`、`loss_callback_span` | 会传播通信/peer 等待，不能独立作为本地计算退化证据 |
 | `auxiliary_synchronization_possible` | `optimizer_update_compute` | 仅辅助证据，可能包含分布式同步 |
 | `direct_compute_observation` | 三个主 compute region | 更接近本 rank 的直接计算退化，但不能替代硬件遥测 |
 | `direct_transfer_observation` | H2D/D2H region | 直接测量本调用；外部竞争注入进程本身不可见 |
@@ -189,6 +191,23 @@ call_index       = 0
 `work_units` 不进入 CohortKey。不同 Expert-DP rank 的路由 token 数可以不同；
 Analyzer 在 `local_expert_compute` 分析阶段使用单位 token/元素耗时进行归一化，
 避免精确 token 数将同一执行位置拆成大量不足样本的 cohort。
+
+前向回调在每次 scheduler 调用时动态包装，支持位置/关键字参数、partial 和可调用对象；
+不修改训练脚本模块中的原函数。回调返回普通二元 tuple/list 时，仅替换其中可调用的
+loss，保留 output 对象和容器类型；不支持的返回结构原样传递并最多警告一次。
+loss 返回值和业务异常均原样传播，异常不会触发重试。包装器不主动执行 loss。
+`loss_func=None`、非最后 PP/VP stage 未调用 loss，以及 `collect_non_loss_data=True`
+或 loss 关键字 `non_loss_data=True` 均不产生 loss 采样。
+
+三个区段独立申请 ticket，每个 region 每窗口仍最多一对 Event。当前流 Event 仅覆盖
+已有流依赖可见的工作；不新增 synchronize 或 Work.wait，也不测量精确通信/等待时间。
+VP/site 独立轮转可导致区段对应不同调用，应先匹配执行上下文再并列查看，不做跨调用
+相减。三个区段不保证相加等于完整 forward。新增区段均不进入设备退化融合的主计算
+证据集合；Top-K 仍为受影响区段排序，并不因这次采样扩展而成为根因排序。
+
+真实 MUSA 验收需分别在模型前向和 loss 路径注入干扰，确认耗时增长落在预期区段；
+再复现上游 rank 10 和末级 rank 18 场景，核对本地计算指标与 loss 等待增长。
+Python 假设备测试仅验证采样边界、异步导出及 Event 数量，不替代设备流语义验证。
 
 ## 7. AsyncEventSampler 状态机
 

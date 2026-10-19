@@ -8,6 +8,8 @@ world collective、world barrier、设备同步或 rank 0 汇总，也不依赖 
 
 - 每个 rank 的完整 `train_step` 当前设备流：`iteration_device_span`（覆盖 kernel 间排队；不是具体算子根因）
 - 每个 micro-batch 的 `schedules.forward_step` 当前设备流：`forward_device_span`（可能包含通信等待，仅表示该 rank 的前向路径受影响）
+- 实际 `forward_step_func` 回调：`forward_callback_span`（包含 batch 准备及模型内部通信，排除随后执行的 loss 回调）
+- 实际 `loss_func` 回调：`loss_callback_span`（包含 loss 本地处理及可能的 DP collective 等待；只在回调实际执行时采样）
 - `MLP.forward`：`mlp_compute`
 - `TEGroupedMLP.forward`：`local_expert_compute`
 - attention core（外层 `_run_core_attention`，低层实现作兼容 fallback）：
@@ -216,7 +218,10 @@ DP_SIZE=4 MEGATRON_ROOT=/path/to/Megatron-LM bash scripts/run_a100_tp1_pp2.sh
 ## Micro-batch 和本地调用点轮转
 
 外置 patch 包装 `schedules.forward_step()` 来发布执行元数据，并采样
-`forward_device_span`；该包络可能包含 PP 收发，主要用于把 DP collective 之前的前向延迟定位到 rank。嵌套的计算/D2H hook 能读到：
+`forward_device_span`；该包络可能包含通信等待，仅用于观察受影响路径。
+hook 动态包装本次传入的 `forward_step_func` 及其返回的 `loss_func`，分别采样
+`forward_callback_span` 和 `loss_callback_span`，不依赖训练脚本中的函数名称。
+嵌套的计算/D2H hook 能读到：
 
 ```text
 iteration_id, microbatch_id, num_microbatches, vp_stage
@@ -233,6 +238,18 @@ target_site       = (k // num_microbatches) % observed_local_sites
 轮转覆盖所有 micro-batch，再轮转到下一个 VP chunk/本地层调用点，同时仍保持
 每个 region 每个采样窗口只有一对 Event。`optimizer_d2h` 不属于某个 micro-batch，
 其这些字段为 `-1/0`。
+
+三个 forward/loss 区段各自申请采样资格；完整 forward 未被选中不会关闭内部回调采样。
+`loss_callback_span` 仅在 scheduler 实际执行 loss 时产生，非最后 PP/VP stage 没有该记录
+是正常现象。`loss_func=None` 和 `collect_non_loss_data=True` 不产生 loss 样本。
+前向回调的返回值必须是普通二元 tuple/list 才会包装 loss；其他形式原样返回，且每次
+hook 安装最多警告一次。loss 的返回值（含两项或三项形式）和训练异常均原样传递。
+
+两个新 region 的 `work_units=0`，按原始耗时比较，并保持 `synchronization_coupled`
+语义，不进入设备退化的主计算证据集合。它们记录当前设备流上的 Event 区段，不额外
+同步，不能解释成纯计算或纯通信时间。不同 region 的 VP/site 轮转可能选择不同调用，
+不能跨调用相减；即使调用一致，scheduler 自身处理和异步执行也使三者不保证可加。
+本改动提供区段观测，不改变现有 Top-K 排序，不自动推断上游异常源。
 
 若入口由另一个 Python 模块控制，也可以在导入 Megatron 训练入口前执行：
 
@@ -372,7 +389,7 @@ export MCORE_STRAGGLER_EXTRA_HOOKS='[
 
 | attribution_scope | 适用 region | 能否直接当作故障源 |
 | --- | --- | --- |
-| `synchronization_coupled` | `forward_device_span`、`iteration_device_span` | 不能；可能主要测到 peer/通信导致的等待 |
+| `synchronization_coupled` | `forward_device_span`、`iteration_device_span`、`forward_callback_span`、`loss_callback_span` | 不能；可能主要测到 peer/通信导致的等待 |
 | `auxiliary_synchronization_possible` | `optimizer_update_compute` | 不能；optimizer 路径可能包含分布式等待 |
 | `direct_compute_observation` | `mlp_compute`、`local_expert_compute`、`attention_core_compute` | 更接近本 rank 计算退化，但仍需硬件遥测确认根因 |
 | `direct_transfer_observation` | 名称含 H2D/D2H 的 region | 直接测到该调用变慢；外部竞争进程本身不在采集范围内 |
