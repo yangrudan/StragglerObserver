@@ -676,6 +676,14 @@ fn iteration_candidate_text(index: usize, candidate: &IterationCandidate) -> Str
             markdown_inline(attribution_scope_label(candidate.attribution_scope)),
         ),
         format!(
+            "- 源证据: role=`{}`, 自身历史比=`{}`, 直接计算佐证=`{}`（可疑源不等于因果证明）",
+            candidate.attribution_role,
+            candidate
+                .self_baseline_ratio
+                .map_or_else(|| "warming/unavailable".to_string(), |r| format!("{r:.3}")),
+            candidate.source_evidence_regions.join(", ")
+        ),
+        format!(
             "- 判定: ratio=`{:.3}`, 单次额外=`{:.3} ms`",
             candidate.ratio, candidate.estimated_excess_ms,
         ),
@@ -1143,6 +1151,8 @@ mod tests {
             projected_iteration_excess_ms: 10_800.0,
             explanation_ratio: 0.49,
             causal_confidence: false,
+            self_baseline_ratio: None,
+            source_evidence_regions: Vec::new(),
             impact_confidence: true,
             microbatch_id: node.microbatch_id,
             num_microbatches: node.num_microbatches,
@@ -1242,6 +1252,8 @@ mod tests {
             projected_iteration_excess_ms: 0.4,
             explanation_ratio: 0.000_004_878,
             causal_confidence: false,
+            self_baseline_ratio: None,
+            source_evidence_regions: Vec::new(),
             impact_confidence: false,
             microbatch_id: node.microbatch_id,
             num_microbatches: node.num_microbatches,

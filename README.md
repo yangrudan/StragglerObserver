@@ -631,3 +631,13 @@ Rust 单测和本机端到端传输；上线前仍需在 1 节点和小规模多
 4. D2H/H2D hook 执行时 Event 位于实际传输使用的 stream。
 5. 注入单卡降频或可控计算/传输延迟后，hostname 定位正确，正常卡不误报。
 6. 对比关闭/开启 patch 的 tokens/s、step p50/p99 与 CPU 利用率，再决定生产采样率。
+
+### 故障源证据
+
+Analyzer 为 attention/MLP/local-expert 建立按 provider、layout、调用点及工作量桶隔离的健康历史；
+local-expert 使用单位工作量耗时。候选输出 `self_baseline_ratio` 和 `source_evidence_regions`。
+仅当同一 rank/window 至少两个直接计算 region 同时出现自身历史退化和 peer 异常，且至少一个
+满足连续异常门槛时，标记 `attribution_role=suspected_source` 并优先展示该 rank 的直接证据。
+基线未就绪、仅单一 region、只有同步等待或固定 peer 差异时仍标记 `affected_rank`。
+该证据不是因果证明，`causal_confidence` 仍为 false。尚未覆盖的计算阶段、同步到达顺序和
+HBM 带宽本身需要额外采集；不能仅凭交换 peer 或增大 Top-K 自动恢复根因定位。

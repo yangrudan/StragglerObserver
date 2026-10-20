@@ -467,6 +467,9 @@ pub(crate) struct IterationCandidate {
     projected_iteration_excess_ms: f64,
     explanation_ratio: f64,
     impact_confidence: bool,
+    /// Ratio to the same call-site healthy historical baseline, in analysis units.
+    self_baseline_ratio: Option<f64>,
+    source_evidence_regions: Vec<String>,
     /// Compatibility field: impact alone never proves causality.
     causal_confidence: bool,
     microbatch_id: i32,
@@ -491,11 +494,56 @@ fn candidate_evidence_order(
         .then_with(|| left.region.cmp(&right.region))
 }
 
+fn annotate_source_evidence(candidates: &mut [IterationCandidate], args: &Args) {
+    let mut witnesses: HashMap<(String, i64, u64), (Vec<String>, bool)> = HashMap::new();
+    for candidate in candidates.iter() {
+        if !is_primary_compute_region(&candidate.region)
+            || candidate.temporal_samples < args.temporal_min_samples
+            || !candidate
+                .temporal_self_z
+                .is_some_and(|z| z >= args.temporal_z_threshold)
+            || !candidate
+                .self_baseline_ratio
+                .is_some_and(|r| r >= args.device_corroborating_ratio_threshold)
+            || candidate.ratio < args.device_corroborating_ratio_threshold
+        {
+            continue;
+        }
+        let entry = witnesses
+            .entry((
+                candidate.hostname.clone(),
+                candidate.global_rank,
+                candidate.window_id,
+            ))
+            .or_default();
+        if !entry.0.contains(&candidate.region) {
+            entry.0.push(candidate.region.clone());
+        }
+        entry.1 |= candidate.high_confidence && candidate.ratio >= args.ratio_threshold;
+    }
+    for candidate in candidates.iter_mut() {
+        candidate.source_evidence_regions.clear();
+        candidate.attribution_role = "affected_rank";
+        if let Some((regions, strong)) = witnesses.get(&(
+            candidate.hostname.clone(),
+            candidate.global_rank,
+            candidate.window_id,
+        )) {
+            if *strong && regions.len() >= 2 {
+                candidate.source_evidence_regions = regions.clone();
+                candidate.source_evidence_regions.sort();
+                candidate.attribution_role = "suspected_source";
+            }
+        }
+    }
+}
+
 fn finalize_iteration_candidates(
     candidates: &mut Vec<IterationCandidate>,
     iteration_excess_ms: f64,
     args: &Args,
 ) {
+    annotate_source_evidence(candidates, args);
     for candidate in candidates.iter_mut() {
         let projected_repetitions = candidate.num_microbatches.max(1) as f64;
         candidate.projected_iteration_excess_ms =
@@ -507,9 +555,17 @@ fn finalize_iteration_candidates(
         candidate.causal_confidence = false;
     }
     candidates.sort_by(|left, right| {
-        right
-            .impact_confidence
-            .cmp(&left.impact_confidence)
+        (!right.source_evidence_regions.is_empty())
+            .cmp(&(!left.source_evidence_regions.is_empty()))
+            .then_with(|| {
+                (!right.source_evidence_regions.is_empty()
+                    && is_primary_compute_region(&right.region))
+                .cmp(
+                    &(!left.source_evidence_regions.is_empty()
+                        && is_primary_compute_region(&left.region)),
+                )
+            })
+            .then_with(|| right.impact_confidence.cmp(&left.impact_confidence))
             .then_with(|| right.explanation_ratio.total_cmp(&left.explanation_ratio))
             .then_with(|| right.ratio.total_cmp(&left.ratio))
     });
@@ -2032,7 +2088,7 @@ struct HistoryContext {
 
 impl HistoryContext {
     fn from_record(record: &MetricRecord) -> Self {
-        if !is_transfer_region(&record.region) {
+        if !is_transfer_region(&record.region) && !is_primary_compute_region(&record.region) {
             return Self {
                 provider: String::new(),
                 model_layout_signature: String::new(),
@@ -2608,7 +2664,15 @@ fn analyze_window(
         history.prepare_window(key.window_id, now);
         let log_value = value.ln();
         let log_peer_ratio = ratio.ln();
-        let temporal = if transfer {
+        let primary_compute = is_primary_compute_region(&record.region);
+        let self_baseline_ratio =
+            if primary_compute && history.log_values.len() >= args.temporal_min_samples {
+                let mut baseline: Vec<_> = history.log_values.iter().copied().collect();
+                Some((log_value - median(&mut baseline)).exp())
+            } else {
+                None
+            };
+        let temporal = if transfer || primary_compute {
             history.temporal_assessment(log_value, log_peer_ratio, args)
         } else {
             TemporalAssessment {
@@ -2640,7 +2704,12 @@ fn analyze_window(
             }
         }
         let decision = history.observe_decision(signal_bad, args);
-        if transfer && (!temporal.ready || !signal_bad) {
+        if (transfer && (!temporal.ready || !signal_bad))
+            || (primary_compute
+                && !signal_bad
+                && self_baseline_ratio
+                    .is_none_or(|ratio| ratio < args.device_corroborating_ratio_threshold))
+        {
             history.record_temporal_baseline(
                 log_value,
                 log_peer_ratio,
@@ -2699,6 +2768,8 @@ fn analyze_window(
                     explanation_ratio: 0.0,
                     impact_confidence: false,
                     causal_confidence: false,
+                    self_baseline_ratio,
+                    source_evidence_regions: Vec::new(),
                     microbatch_id: record.microbatch_id,
                     num_microbatches: record.num_microbatches,
                     vp_stage: record.vp_stage,
@@ -4171,6 +4242,8 @@ mod tests {
             explanation_ratio: 0.0,
             impact_confidence: false,
             causal_confidence: false,
+            self_baseline_ratio: None,
+            source_evidence_regions: Vec::new(),
             microbatch_id: 1,
             num_microbatches: 4,
             vp_stage: 0,
@@ -4385,6 +4458,108 @@ mod tests {
         assert_eq!(candidates.len(), 2);
         assert_eq!(candidates[0].global_rank, 3);
         assert_eq!(candidates[1].global_rank, 2);
+    }
+
+    #[test]
+    fn compute_samples_learn_healthy_baseline_and_freeze_during_degradation() {
+        let mut args = args();
+        args.expected_per_cohort = 2;
+        args.min_samples = 2;
+        let mut histories = HashMap::new();
+        let mut observability = BTreeMap::new();
+        let mut resources = ResourceCounters::default();
+        let mut gate = IterationGate::default();
+        let mut device = DeviceDegradationGate::default();
+        let now = Instant::now();
+        for window in 0..=10 {
+            for region in ["mlp_compute", "attention_core_compute"] {
+                let records: HashMap<_, _> = (0..2)
+                    .map(|rank| {
+                        let mut record = metric(if window >= 8 && rank == 0 { 20.0 } else { 10.0 });
+                        record.global_rank = rank;
+                        record.region = region.into();
+                        record.iteration_id = window;
+                        record.window_id = window as u64;
+                        record.iteration_warmup = Some(0);
+                        record.iteration_overrun_ratio = Some(0.2);
+                        (rank, record)
+                    })
+                    .collect();
+                let key = CohortKey::from(records.values().next().unwrap());
+                analyze_window(
+                    &key,
+                    WindowState {
+                        first_seen: now,
+                        records,
+                    },
+                    &args,
+                    &mut histories,
+                    &mut observability,
+                    &mut resources,
+                    &mut gate,
+                    &mut device,
+                    None,
+                    now,
+                );
+            }
+        }
+        let key = IterationKey {
+            job_id: "job".into(),
+            iteration_id: 10,
+        };
+        let mut candidates = gate.states[&key].candidates.clone();
+        finalize_iteration_candidates(&mut candidates, 100.0, &args);
+        assert_eq!(candidates[0].attribution_role, "suspected_source");
+        assert!((candidates[0].self_baseline_ratio.unwrap() - 2.0).abs() < 1e-6);
+        assert_eq!(candidates[0].temporal_samples, 8);
+        assert_eq!(candidates[0].source_evidence_regions.len(), 2);
+    }
+
+    #[test]
+    fn suspected_source_requires_two_direct_self_degradations() {
+        let args = args();
+        let mut source = iteration_candidate(10, 20.0, true);
+        source.self_baseline_ratio = Some(2.0);
+        let mut second = source.clone();
+        second.region = "attention_core_compute".into();
+        let mut waiter = iteration_candidate(2, 400.0, true);
+        waiter.region = "loss_callback_span".into();
+        waiter.attribution_scope = "synchronization_coupled";
+        let mut candidates = vec![source.clone(), waiter.clone()];
+        finalize_iteration_candidates(&mut candidates, 1000.0, &args);
+        assert!(candidates
+            .iter()
+            .all(|c| c.source_evidence_regions.is_empty()));
+        let mut candidates = vec![source.clone(), second.clone(), waiter.clone()];
+        finalize_iteration_candidates(&mut candidates, 1000.0, &args);
+        assert_eq!(candidates[0].global_rank, 10);
+        assert_eq!(candidates[0].attribution_role, "suspected_source");
+        assert_eq!(candidates[0].source_evidence_regions.len(), 2);
+        assert!(!candidates[0].causal_confidence);
+        second.self_baseline_ratio = Some(1.0);
+        let mut candidates = vec![source, second, waiter];
+        finalize_iteration_candidates(&mut candidates, 1000.0, &args);
+        assert!(candidates
+            .iter()
+            .all(|c| c.source_evidence_regions.is_empty()));
+    }
+
+    #[test]
+    fn primary_compute_history_is_local_to_call_site_and_layout() {
+        let mut a = metric(10.0);
+        a.region = "mlp_compute".into();
+        let mut b = a.clone();
+        b.call_index += 1;
+        assert_ne!(
+            HistoryContext::from_record(&a),
+            HistoryContext::from_record(&b)
+        );
+        b = a.clone();
+        b.model_layout_signature.push_str("-different");
+        assert_ne!(
+            HistoryContext::from_record(&a),
+            HistoryContext::from_record(&b)
+        );
     }
 
     #[test]
@@ -4636,7 +4811,7 @@ mod tests {
     }
 
     #[test]
-    fn compute_history_does_not_split_by_transfer_context_fields() {
+    fn compute_history_isolates_different_shapes_and_sites() {
         let mut left = metric(10.0);
         left.call_index = 1;
         left.work_units = 1_024;
@@ -4644,7 +4819,7 @@ mod tests {
         right.call_index = 9;
         right.work_units = 1_048_576;
 
-        assert_eq!(
+        assert_ne!(
             HistoryContext::from_record(&left),
             HistoryContext::from_record(&right)
         );
