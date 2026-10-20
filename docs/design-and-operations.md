@@ -744,7 +744,8 @@ impact_confidence  = high_confidence &&
 
 slowdown JSON 输出 `signal_confidence_candidates`、`impact_confidence_candidates` 和最大
 解释度。`high_confidence_candidates` 继续等于统计信号高置信度数量；为兼容既有消费者，
-`causal_confidence` 与 `causal_confidence_candidates` 保留为 impact 字段的同值别名。
+`causal_confidence` 与 `causal_confidence_candidates` 保留字段，当前分别为 `false` 和 `0`；
+同步等待、统计异常和解释度都不构成故障源的因果证明。解释度是可能超过 100% 的外推估计。
 钉钉只使用“受影响 rank”“高解释度关联”和 `impact_confidence`，不再称为根因候选。
 单位工作量条目的估算额外耗时为 `elapsed_ms - comparison_baseline * work_units`，
 原始耗时模式为 `elapsed_ms - comparison_baseline`。

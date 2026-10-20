@@ -467,7 +467,7 @@ pub(crate) struct IterationCandidate {
     projected_iteration_excess_ms: f64,
     explanation_ratio: f64,
     impact_confidence: bool,
-    /// Deprecated compatibility alias for impact_confidence.
+    /// Compatibility field: impact alone never proves causality.
     causal_confidence: bool,
     microbatch_id: i32,
     num_microbatches: i32,
@@ -503,7 +503,8 @@ fn finalize_iteration_candidates(
         candidate.explanation_ratio = candidate.projected_iteration_excess_ms / iteration_excess_ms;
         candidate.impact_confidence =
             candidate.high_confidence && candidate.explanation_ratio >= args.min_explanation_ratio;
-        candidate.causal_confidence = candidate.impact_confidence;
+        // Peer imbalance and extrapolated waiting time do not establish a source.
+        candidate.causal_confidence = false;
     }
     candidates.sort_by(|left, right| {
         right
@@ -533,7 +534,7 @@ pub(crate) struct IterationSlowdownAlert {
     signal_confidence_candidates: usize,
     high_confidence_candidates: usize,
     impact_confidence_candidates: usize,
-    /// Deprecated compatibility alias for impact_confidence_candidates.
+    /// Number of candidates with proven causal evidence (currently zero).
     causal_confidence_candidates: usize,
     max_candidate_explanation_ratio: f64,
     pub(crate) candidates: Vec<IterationCandidate>,
@@ -1409,7 +1410,8 @@ impl IterationGate {
                 .iter()
                 .filter(|candidate| candidate.impact_confidence)
                 .count();
-            let causal_confidence_candidates = impact_confidence_candidates;
+            let causal_confidence_candidates =
+                candidates.iter().filter(|c| c.causal_confidence).count();
             let max_candidate_explanation_ratio = candidates
                 .iter()
                 .map(|candidate| candidate.explanation_ratio)
@@ -4386,6 +4388,21 @@ mod tests {
     }
 
     #[test]
+    fn synchronization_impact_and_direct_signal_do_not_prove_causality() {
+        let mut candidates = vec![
+            iteration_candidate(26, 441.0, true),
+            iteration_candidate(18, 100.0, true),
+        ];
+        candidates[0].region = "loss_callback_span".into();
+        candidates[0].attribution_scope = "synchronization_coupled";
+        finalize_iteration_candidates(&mut candidates, 1000.0, &args());
+        assert!(candidates.iter().all(|c| c.impact_confidence));
+        assert!(candidates.iter().all(|c| !c.causal_confidence));
+        // Extrapolation is intentionally not disguised as a bounded probability.
+        assert!(candidates[0].explanation_ratio > 1.0);
+    }
+
+    #[test]
     fn confirmed_rank_survives_long_normal_span_and_nested_duplicates() {
         let args = args();
         let mut candidates = vec![
@@ -4438,7 +4455,7 @@ mod tests {
         assert_eq!(gate.stats.slow_iterations, 1);
         assert_eq!(gate.stats.notifications_emitted, 1);
         assert_eq!(gate.stats.notifications_with_high_confidence, 1);
-        assert_eq!(gate.stats.notifications_with_causal_confidence, 1);
+        assert_eq!(gate.stats.notifications_with_causal_confidence, 0);
         assert!(gate.states[&key].notified);
     }
 

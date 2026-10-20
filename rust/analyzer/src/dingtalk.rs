@@ -619,6 +619,9 @@ fn build_iteration_payload(
         ));
         lines.push(iteration_candidates_text(&alert.candidates));
     }
+    lines.push(
+        "- 解释度为采样外推估计，可能超过 100%；同步等待与迭代影响不证明故障源。".to_string(),
+    );
     append_output_dir(&mut lines, output_dir);
     DingTalkPayload {
         msgtype: "markdown",
@@ -1139,7 +1142,7 @@ mod tests {
             episode_start: true,
             projected_iteration_excess_ms: 10_800.0,
             explanation_ratio: 0.49,
-            causal_confidence: true,
+            causal_confidence: false,
             impact_confidence: true,
             microbatch_id: node.microbatch_id,
             num_microbatches: node.num_microbatches,
@@ -1159,7 +1162,7 @@ mod tests {
             required_slow_iterations: 3,
             signal_confidence_candidates: 1,
             high_confidence_candidates: 1,
-            causal_confidence_candidates: 1,
+            causal_confidence_candidates: 0,
             impact_confidence_candidates: 1,
             max_candidate_explanation_ratio: 0.49,
             candidates: vec![candidate],

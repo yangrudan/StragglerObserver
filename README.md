@@ -534,7 +534,8 @@ Top-K 列表中的条目称为“受影响 rank”。其单次额外耗时按 `n
 并除以迭代相对理论值的总额外耗时得到 `explanation_ratio`。`high_confidence=true`
 表示统计信号已确认；只有解释度达到 `STRAGGLER_MIN_EXPLANATION_RATIO` 时，
 `impact_confidence=true` 才表示它与本次慢迭代有较强解释关联，而不是已证明的根因。
-`causal_confidence` 作为兼容别名保留，值与 `impact_confidence` 相同。
+`causal_confidence` 保留字段兼容，但当前没有足够的因果证据时固定为 `false`，
+不再作为 `impact_confidence` 的别名。解释度是采样外推估计，可能超过 100%，不是概率或已验证的耗时分解。
 
 本地与 Kimi 启动脚本默认把“hook 已形成异常 episode，但对应 iteration 未达到慢阈值”
 的记录单独写入 `suppressed-hook-anomalies.jsonl`。该文件不触发钉钉，用于保留被作业级
