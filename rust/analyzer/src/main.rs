@@ -115,7 +115,7 @@ struct Args {
     #[arg(long, default_value_t = 3)]
     auto_debug_recovery_iterations: usize,
 
-    /// Iterations retained after the configured slow-streak confirmation point.
+    /// Deprecated compatibility option; active captures now continue until recovery.
     #[arg(long, default_value_t = 3)]
     auto_debug_post_alert_iterations: usize,
 
@@ -613,6 +613,7 @@ struct IterationGateStats {
     candidate_alerts_gated: u64,
     candidate_alerts_legacy_notified: u64,
     candidate_observations_late: u64,
+    diagnostics_emitted: u64,
     notifications_emitted: u64,
     notifications_with_high_confidence: u64,
     notifications_without_high_confidence: u64,
@@ -667,6 +668,7 @@ struct IterationState {
     candidates: Vec<IterationCandidate>,
     suppressed_candidates: Vec<IterationCandidate>,
     suppressed_written: HashSet<SuppressedCandidateKey>,
+    diagnosed: bool,
     notified: bool,
 }
 
@@ -751,7 +753,6 @@ struct AutoDebugController {
     buffer_bytes: usize,
     buffer: VecDeque<BufferedRawMetric>,
     active: HashMap<String, AutoDebugSession>,
-    cooldowns: HashMap<String, usize>,
     buffer_records_dropped: u64,
     buffer_bytes_dropped: u64,
     next_drop_report: u64,
@@ -764,7 +765,6 @@ impl AutoDebugController {
             buffer_bytes: 0,
             buffer: VecDeque::new(),
             active: HashMap::new(),
-            cooldowns: HashMap::new(),
             buffer_records_dropped: 0,
             buffer_bytes_dropped: 0,
             next_drop_report: 1,
@@ -783,9 +783,6 @@ impl AutoDebugController {
         batch_sent_at_ns: u64,
         record: &MetricRecord,
     ) -> Option<String> {
-        if self.cooldowns.contains_key(&record.job_id) {
-            return None;
-        }
         let line = raw_metric_debug_line(agent_hostname, batch_sent_at_ns, record).ok()?;
         if self.active.contains_key(&record.job_id) {
             return Some(line);
@@ -847,22 +844,10 @@ impl AutoDebugController {
         job_id: &str,
         iteration_id: i64,
         slow: bool,
-        required_slow_iterations: usize,
+        _required_slow_iterations: usize,
         recovery_iterations: usize,
-        post_alert_iterations: usize,
+        _post_alert_iterations: usize,
     ) -> Vec<String> {
-        if let Some(clean_iterations) = self.cooldowns.get_mut(job_id) {
-            if slow {
-                *clean_iterations = 0;
-            } else {
-                *clean_iterations = clean_iterations.saturating_add(1);
-                if *clean_iterations >= recovery_iterations {
-                    self.cooldowns.remove(job_id);
-                }
-            }
-            return Vec::new();
-        }
-
         if self.active.contains_key(job_id) {
             let (trigger_iteration_id, stop_reason) = {
                 let session = self.active.get_mut(job_id).expect("active session exists");
@@ -875,26 +860,14 @@ impl AutoDebugController {
                 } else {
                     session.consecutive_clean_iterations.saturating_add(1)
                 };
-                let captured_iterations = iteration_id
-                    .saturating_sub(session.trigger_iteration_id)
-                    .saturating_add(1) as usize;
-                let capture_limit = required_slow_iterations.saturating_add(post_alert_iterations);
-                let reason = if session.consecutive_clean_iterations >= recovery_iterations {
-                    Some("recovered")
-                } else if captured_iterations >= capture_limit {
-                    Some("capture_limit")
-                } else {
-                    None
-                };
+                let reason = (session.consecutive_clean_iterations >= recovery_iterations)
+                    .then_some("recovered");
                 (session.trigger_iteration_id, reason)
             };
             let Some(reason) = stop_reason else {
                 return Vec::new();
             };
             self.active.remove(job_id);
-            if reason == "capture_limit" {
-                self.cooldowns.insert(job_id.to_string(), 0);
-            }
             return vec![self.lifecycle_line(
                 "straggler_auto_debug_stopped",
                 job_id,
@@ -975,7 +948,6 @@ impl AutoDebugController {
 
     fn remove_jobs(&mut self, jobs: &HashSet<String>) {
         self.active.retain(|job_id, _| !jobs.contains(job_id));
-        self.cooldowns.retain(|job_id, _| !jobs.contains(job_id));
         self.buffer.retain(|entry| !jobs.contains(&entry.job_id));
         self.buffer_bytes = self.buffer.iter().map(|entry| entry.retained_bytes).sum();
     }
@@ -1189,6 +1161,7 @@ impl IterationGate {
                     candidates: Vec::new(),
                     suppressed_candidates: Vec::new(),
                     suppressed_written: HashSet::new(),
+                    diagnosed: false,
                     notified: false,
                 },
             );
@@ -1334,7 +1307,7 @@ impl IterationGate {
         self.stats.candidate_observations += 1;
         let retain_suppressed = self.suppressed_log.enabled() && candidate.episode_start;
         let state = self.state_mut(key, now, resources, args);
-        if state.notified {
+        if state.diagnosed {
             self.stats.candidate_observations_late += 1;
             return;
         }
@@ -1439,11 +1412,9 @@ impl IterationGate {
             .states
             .iter()
             .filter(|(_, state)| {
-                !state.notified
+                !state.diagnosed
                     && state.timing.as_ref().is_some_and(|timing| {
-                        timing.slow
-                            && timing.consecutive_slow_iterations >= args.required_slow_iterations
-                            && now.saturating_duration_since(timing.received_at) >= wait
+                        timing.slow && now.saturating_duration_since(timing.received_at) >= wait
                     })
             })
             .map(|(key, _)| key.clone())
@@ -1473,9 +1444,15 @@ impl IterationGate {
                 .map(|candidate| candidate.explanation_ratio)
                 .max_by(f64::total_cmp)
                 .unwrap_or(0.0);
+            let notification_eligible =
+                timing.consecutive_slow_iterations >= args.required_slow_iterations;
             let alert = IterationSlowdownAlert {
                 schema_version: 1,
-                event: "straggler_iteration_slowdown",
+                event: if notification_eligible {
+                    "straggler_iteration_slowdown"
+                } else {
+                    "straggler_iteration_diagnostic"
+                },
                 job_id: key.job_id.clone(),
                 iteration_id: key.iteration_id,
                 actual_iteration_ms: timing.actual_ms,
@@ -1493,6 +1470,11 @@ impl IterationGate {
             };
             if let Ok(line) = serde_json::to_string(&alert) {
                 println!("{line}");
+            }
+            state.diagnosed = true;
+            if !notification_eligible {
+                self.stats.diagnostics_emitted += 1;
+                continue;
             }
             dingtalk.enqueue_iteration(&alert);
             state.notified = true;
@@ -4099,35 +4081,33 @@ mod tests {
         assert_eq!(stopped["event"], "straggler_auto_debug_stopped");
         assert_eq!(stopped["reason"], "recovered");
         assert!(!controller.active.contains_key("job"));
-        assert!(!controller.cooldowns.contains_key("job"));
     }
 
     #[test]
-    fn auto_debug_capture_limit_requires_recovery_before_retrigger() {
+    fn auto_debug_keeps_entire_long_fault_and_stops_after_recovery() {
         let mut controller = AutoDebugController::new(1024 * 1024);
-        controller.observe_timing("job", 10, true, 2, 3, 1);
-        assert!(controller
-            .observe_timing("job", 11, true, 2, 3, 1)
-            .is_empty());
-        let stopped = controller.observe_timing("job", 12, true, 2, 3, 1);
-        let stopped: serde_json::Value = serde_json::from_str(&stopped[0]).unwrap();
-        assert_eq!(stopped["reason"], "capture_limit");
-        assert!(controller.cooldowns.contains_key("job"));
-
-        assert!(controller
-            .observe_timing("job", 13, true, 2, 3, 1)
-            .is_empty());
-        for iteration_id in 14..=16 {
+        controller.observe_timing("job", 10, true, 5, 3, 3);
+        for iteration_id in 11..=50 {
             assert!(controller
-                .observe_timing("job", iteration_id, false, 2, 3, 1)
+                .observe_timing("job", iteration_id, true, 5, 3, 3)
+                .is_empty());
+            let mut record = metric(10.0);
+            record.iteration_id = iteration_id;
+            assert!(controller.observe_record("agent", 1, &record).is_some());
+            assert!(controller.buffer.is_empty());
+        }
+        for iteration_id in 51..=52 {
+            assert!(controller
+                .observe_timing("job", iteration_id, false, 5, 3, 3)
                 .is_empty());
         }
-        assert!(!controller.cooldowns.contains_key("job"));
-
-        let restarted = controller.observe_timing("job", 17, true, 2, 3, 1);
-        assert_eq!(restarted.len(), 1);
-        let restarted: serde_json::Value = serde_json::from_str(&restarted[0]).unwrap();
-        assert_eq!(restarted["event"], "straggler_auto_debug_started");
+        let stopped = controller.observe_timing("job", 53, false, 5, 3, 3);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&stopped[0]).unwrap()["reason"],
+            "recovered"
+        );
+        assert!(!controller.active.contains_key("job"));
+        assert_eq!(controller.observe_timing("job", 54, true, 5, 3, 3).len(), 1);
     }
 
     #[test]
@@ -4675,6 +4655,54 @@ mod tests {
         assert_eq!(gate.stats.notifications_emitted, 1);
         assert_eq!(gate.stats.notifications_without_high_confidence, 1);
         assert_eq!(gate.stats.notifications_without_causal_confidence, 1);
+    }
+
+    #[test]
+    fn short_fault_keeps_diagnostics_without_notifying_or_repeating() {
+        let mut args = args();
+        args.required_slow_iterations = 5;
+        args.iteration_correlation_wait_ms = 100;
+        let mut gate = IterationGate::default();
+        let mut resources = ResourceCounters::default();
+        let now = Instant::now();
+        for iteration in 85..=86 {
+            gate.observe_timing(
+                iteration_record(iteration, 48_000.0),
+                now,
+                &mut resources,
+                &args,
+            );
+            gate.observe_candidate(
+                IterationKey {
+                    job_id: "job".into(),
+                    iteration_id: iteration,
+                },
+                iteration_candidate(26, 20.0, false),
+                5,
+                now,
+                &mut resources,
+                &args,
+            );
+        }
+        gate.flush_due(now, &DingTalkNotifier::disabled(), &args);
+        assert_eq!(gate.stats.diagnostics_emitted, 0);
+        gate.flush_due(
+            now + Duration::from_millis(100),
+            &DingTalkNotifier::disabled(),
+            &args,
+        );
+        assert_eq!(gate.stats.diagnostics_emitted, 2);
+        assert_eq!(gate.stats.notifications_emitted, 0);
+        assert!(gate
+            .states
+            .values()
+            .all(|state| state.diagnosed && !state.notified && !state.candidates.is_empty()));
+        gate.flush_due(
+            now + Duration::from_secs(1),
+            &DingTalkNotifier::disabled(),
+            &args,
+        );
+        assert_eq!(gate.stats.diagnostics_emitted, 2);
     }
 
     #[test]

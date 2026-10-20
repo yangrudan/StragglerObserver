@@ -469,15 +469,15 @@ export STRAGGLER_DEBUG_RECORDS=auto
 auto 模式始终维护一个默认 64 MiB 的全局有界前置缓冲，但不会常态写出 raw 日志。
 现有 iteration 状态机接受某个 JOB 的首次慢 iteration 后，Analyzer 输出
 `straggler_auto_debug_started`，回放缓冲中该 JOB 的记录，并只继续输出该 JOB。
-连续 3 个正常 iteration，或采集达到“告警确认阈值 + 3 个 iteration”后输出
-`straggler_auto_debug_stopped` 并停止。持续慢触发采集上限后会进入冷却，恢复前不会
-反复开启。缓冲淘汰累计数包含在启停事件的 `buffer_records_dropped_total` 和
+连续 3 个正常 iteration 后输出 `straggler_auto_debug_stopped` 并停止。持续慢期间
+继续流式写出原始记录，覆盖完整故障窗口；活跃记录不累积在内存中。日志量随故障时长增长，
+部署时应配置 Analyzer stdout 日志轮转。缓冲淘汰累计数包含在启停事件的 `buffer_records_dropped_total` 和
 `buffer_bytes_dropped_total` 字段中；累计淘汰数跨越 1、2、4、8…阈值时还会输出
 `straggler_auto_debug_records_dropped` 聚合事件，避免逐条淘汰刷屏。
 
 `STRAGGLER_DEBUG_RECORDS=0` 完全关闭，`1` 保留原有的始终输出行为。auto 参数可通过
 `STRAGGLER_AUTO_DEBUG_BUFFER_BYTES`、`STRAGGLER_AUTO_DEBUG_RECOVERY_ITERATIONS`
-和 `STRAGGLER_AUTO_DEBUG_POST_ALERT_ITERATIONS` 调整。
+调整；`STRAGGLER_AUTO_DEBUG_POST_ALERT_ITERATIONS` 仅为旧启动命令兼容保留，不再截断故障窗口。
 
 Debug 模式仍输出通过协议校验的小传输 raw record；stats 中的
 `records_filtered_below_min_bytes` 表示其中有多少条没有进入分析。
@@ -529,7 +529,9 @@ Analyzer 默认要求同一 JOB 的 iteration ID 严格连续慢 5 轮，才在�
 `--required-slow-iterations`（Kimi 发布脚本环境变量
 `STRAGGLER_REQUIRED_SLOW_ITERATIONS`）配置。
 
-达到连续阈值的慢迭代会等待默认 5 秒关联乱序到达的计算样本，然后输出 slowdown。
+每个慢迭代等待默认 5 秒关联乱序到达的样本。连续轮数不足时输出
+`straggler_iteration_diagnostic`（包含候选、证据与连续轮数，不发送钉钉）；达到连续阈值时
+输出原有 `straggler_iteration_slowdown` 并进入通知策略。`diagnostics_emitted` 单独统计短故障诊断。
 Top-K 列表中的条目称为“受影响 rank”。其单次额外耗时按 `num_microbatches` 投影到整轮，
 并除以迭代相对理论值的总额外耗时得到 `explanation_ratio`。`high_confidence=true`
 表示统计信号已确认；只有解释度达到 `STRAGGLER_MIN_EXPLANATION_RATIO` 时，
@@ -571,7 +573,7 @@ export STRAGGLER_DINGTALK_COOLDOWN_SECONDS=300
 rank 检测条件的 `NodeAlert` 直接通知。配置理论迭代时间后，rank 检测变为辅助定位：
 
 - iteration 正常：保留 JSON 候选，不发钉钉；
-- iteration 超阈值但连续数不足：只输出 timing，不发 slowdown/钉钉；
+- iteration 超阈值但连续数不足：输出 timing 与 iteration diagnostic，保留候选但不发 slowdown/钉钉；
 - iteration 连续严重变慢且有候选：发送实际/理论耗时并附 Top-K hostname/rank/region；
 - iteration 连续严重变慢但无候选：仍发送 job 级告警，提示检查通信、数据或 optimizer。
 

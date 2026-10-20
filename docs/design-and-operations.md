@@ -417,14 +417,14 @@ Analyzer 将告警输出为一行 JSON，包含原始 rank 信息、原始耗时
 发布环境使用 `STRAGGLER_DEBUG_RECORDS=0|1|auto`。0 完全关闭；1 对每条有效记录始终
 输出；auto 在内存中维护默认 64 MiB 的全局环形缓冲，首次收到已通过 iteration
 状态机顺序检查的慢 iteration 后，只回放并继续输出对应 JOB。它连续看到默认 3 个正常
-iteration 后关闭；持续慢时最多采集 `required_slow_iterations + auto_debug_post_alert_iterations` 个 iteration，然后进入冷却，直至连续正常恢复。
+iteration 后关闭；持续慢时继续流式采集直到恢复，内存缓冲仍有界。stdout 日志应由部署环境轮转。
 
 auto 启停分别输出 `straggler_auto_debug_started` 和
 `straggler_auto_debug_stopped`。事件包含触发/当前 iteration、停止原因、回放记录数与
 字节数，以及因容量被淘汰的累计记录数和字节数。前置缓冲按估算的字符串及条目保留字节
 严格淘汰最旧记录；不会无界增长。累计淘汰数跨越 1、2、4、8…阈值时输出
 `straggler_auto_debug_records_dropped` 聚合事件。JOB 过期 GC 同时清理其缓冲、
-活动会话和冷却状态。
+活动会话状态。
 
 Analyzer 的 `--debug-records` 默认关闭。打开后，每条通过 `MetricRecord::is_valid()`
 校验的输入都会在进入 iteration/cohort/history 处理前，以
@@ -722,8 +722,8 @@ rank 相对检测与作业影响采用以下组合：
 | 迭代影响 | rank 证据 | 动作 |
 | --- | --- | --- |
 | 正常 | 有或无 | 输出 timing/NodeAlert JSON，不发送迭代钉钉通知 |
-| 超阈值但 streak 未满 | 有或无 | 输出 timing，不输出 slowdown/钉钉 |
-| 连续严重变慢且 streak 已满 | 有 | 输出 slowdown，附按投影解释度排序的 Top-K |
+| 超阈值但 streak 未满 | 有或无 | 输出 timing 和 diagnostic（含候选），不输出 slowdown/钉钉 |
+| 连续严重变慢且 streak 已满 | 有 | 输出 slowdown，附证据分级、按不同 rank 去重的 Top-K |
 | 连续严重变慢且 streak 已满 | 无 | 输出 slowdown，标记未定位并提示排查通信、数据和 optimizer |
 
 Analyzer 会为同一 `JOB_ID + iteration_id` 暂存 timing 和受影响 rank 条目，允许来自不同 Agent 的两类 TCP batch
@@ -935,8 +935,8 @@ python -m megatron_straggler_patch.launcher \
 | `--debug-records` | false | 输出每条有效原始 rank 记录；仅用于短时诊断 |
 | `--auto-debug-records` | false | 首次慢 iteration 自动回放并采集对应 JOB；与 `--debug-records` 互斥 |
 | `--auto-debug-buffer-bytes` | 67108864 | auto 模式全局前置环形缓冲字节上限 |
-| `--auto-debug-recovery-iterations` | 3 | auto 会话关闭及冷却解除所需连续正常 iteration |
-| `--auto-debug-post-alert-iterations` | 3 | 告警确认阈值之后继续采集的 iteration 数 |
+| `--auto-debug-recovery-iterations` | 3 | auto 会话关闭所需连续正常 iteration |
+| `--auto-debug-post-alert-iterations` | 3 | 已弃用；兼容旧命令，不再截断故障窗口 |
 | `--max-pending-cohorts` | 0（自动） | `PP × EP × region_slots × concurrent_windows × 2`，最小 1024；正值显式覆盖 |
 | `--max-finalized-tombstones` | 0（自动） | `PP × EP × region_slots × ceil(finalized_TTL/window_ms) × 2`，最小 10000 |
 | `--max-rank-histories` | 0（自动） | `world_size × region_slots`，默认限制在 200000～500000；正值显式覆盖 |
@@ -1235,3 +1235,7 @@ python python/tools/x1w_musa_probe.py
   `iteration_top_k`，或在最终通知里出现多个 ratio≈1.0 的“弱相关”候选而非单一
   高置信根因。建议后续归因时尝试基于历史（跨窗口）基线或对受阻塞传导明显污染
   的 cohort 成员做二次剔除后重新计算中位数，而非仅依赖当前窗口内的 cohort。
+
+短故障诊断使用 `straggler_iteration_diagnostic`，结构与 slowdown 相同，但不触发通知；
+`diagnostics_emitted` 与正式 `notifications_emitted` 分开统计。每轮关联等待后只输出一次。
+内部候选容量默认 256，通过 `--iteration-candidate-capacity` 调整；展示按不同 rank 去重后取 Top-K。

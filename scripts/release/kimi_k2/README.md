@@ -137,7 +137,7 @@ Logs default to `$OUTPUT_DIR/straggler-logs/$JOB_ID`, or to
 - `STRAGGLER_DEBUG_RECORDS` (`0`, `1`, or `auto`; default 0)
 - `STRAGGLER_AUTO_DEBUG_BUFFER_BYTES` (default 67108864)
 - `STRAGGLER_AUTO_DEBUG_RECOVERY_ITERATIONS` (default 3)
-- `STRAGGLER_AUTO_DEBUG_POST_ALERT_ITERATIONS` (default 3)
+- `STRAGGLER_AUTO_DEBUG_POST_ALERT_ITERATIONS` (deprecated compatibility option; capture continues until recovery)
 
 With `STRAGGLER_DEBUG_RECORDS=1`, Analyzer adds one `straggler_raw_metric` JSON line for every
 valid incoming `MetricRecord`, including all normal peer ranks rather than only anomaly output.
