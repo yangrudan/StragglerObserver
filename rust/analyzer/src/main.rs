@@ -497,7 +497,7 @@ fn candidate_evidence_order(
 fn annotate_source_evidence(candidates: &mut [IterationCandidate], args: &Args) {
     let mut witnesses: HashMap<(String, i64, u64), (Vec<String>, bool)> = HashMap::new();
     for candidate in candidates.iter() {
-        if !is_primary_compute_region(&candidate.region)
+        if !is_source_evidence_region(&candidate.region)
             || candidate.temporal_samples < args.temporal_min_samples
             || !candidate
                 .temporal_self_z
@@ -559,10 +559,10 @@ fn finalize_iteration_candidates(
             .cmp(&(!left.source_evidence_regions.is_empty()))
             .then_with(|| {
                 (!right.source_evidence_regions.is_empty()
-                    && is_primary_compute_region(&right.region))
+                    && is_source_evidence_region(&right.region))
                 .cmp(
                     &(!left.source_evidence_regions.is_empty()
-                        && is_primary_compute_region(&left.region)),
+                        && is_source_evidence_region(&left.region)),
                 )
             })
             .then_with(|| right.impact_confidence.cmp(&left.impact_confidence))
@@ -1557,6 +1557,21 @@ fn is_primary_compute_region(region: &str) -> bool {
     )
 }
 
+/// Regions whose own elapsed time stays close to compute cost and therefore can
+/// corroborate that a rank is the causal source of a slowdown, not just a peer
+/// waiting on one. Includes `forward_callback_span` (batch prep + model compute,
+/// per docs) in addition to the narrower kernel-only `is_primary_compute_region`
+/// set, because `forward_callback_span` stays flat for a waiting rank even when
+/// its `forward_device_span`/`loss_callback_span` balloon from sync wait, while a
+/// genuinely degraded rank shows real inflation here too (confirmed against
+/// production logs where a waiting peer's `forward_callback_span` ratio was
+/// ~1.0 and the true injected-stress rank's was ~1.8x in the same windows).
+/// Deliberately NOT folded into `is_primary_compute_region`, which also gates the
+/// unrelated, narrower `suspected_device_compute_degradation` alert.
+fn is_source_evidence_region(region: &str) -> bool {
+    is_primary_compute_region(region) || region == "forward_callback_span"
+}
+
 fn iteration_gate_configured(
     expected_iteration_ms: Option<f64>,
     iteration_overrun_ratio: Option<f64>,
@@ -2070,7 +2085,7 @@ struct HistoryContext {
 
 impl HistoryContext {
     fn from_record(record: &MetricRecord) -> Self {
-        if !is_transfer_region(&record.region) && !is_primary_compute_region(&record.region) {
+        if !is_transfer_region(&record.region) && !is_source_evidence_region(&record.region) {
             return Self {
                 provider: String::new(),
                 model_layout_signature: String::new(),
@@ -2646,15 +2661,15 @@ fn analyze_window(
         history.prepare_window(key.window_id, now);
         let log_value = value.ln();
         let log_peer_ratio = ratio.ln();
-        let primary_compute = is_primary_compute_region(&record.region);
+        let source_evidence_region = is_source_evidence_region(&record.region);
         let self_baseline_ratio =
-            if primary_compute && history.log_values.len() >= args.temporal_min_samples {
+            if source_evidence_region && history.log_values.len() >= args.temporal_min_samples {
                 let mut baseline: Vec<_> = history.log_values.iter().copied().collect();
                 Some((log_value - median(&mut baseline)).exp())
             } else {
                 None
             };
-        let temporal = if transfer || primary_compute {
+        let temporal = if transfer || source_evidence_region {
             history.temporal_assessment(log_value, log_peer_ratio, args)
         } else {
             TemporalAssessment {
@@ -2687,7 +2702,7 @@ fn analyze_window(
         }
         let decision = history.observe_decision(signal_bad, args);
         if (transfer && (!temporal.ready || !signal_bad))
-            || (primary_compute
+            || (source_evidence_region
                 && !signal_bad
                 && self_baseline_ratio
                     .is_none_or(|ratio| ratio < args.device_corroborating_ratio_threshold))
@@ -4522,6 +4537,48 @@ mod tests {
         assert!(candidates
             .iter()
             .all(|c| c.source_evidence_regions.is_empty()));
+    }
+
+    #[test]
+    fn forward_callback_span_corroborates_source_when_waiter_stays_flat() {
+        // Mirrors a real production episode (jb-aitrain-...-163560564344248960,
+        // iterations 33-49): the injected-stress rank showed real self-degradation
+        // in `local_expert_compute` (~1.35x) and `forward_callback_span` (~1.84x),
+        // while a downstream DP-sync peer's `forward_callback_span` stayed ~1.0x
+        // even though its `loss_callback_span` ballooned ~62x from waiting. Before
+        // `forward_callback_span` was added to `is_source_evidence_region`, the
+        // waiter's huge `loss_callback_span` excess always outranked the true
+        // source, which never accumulated two corroborating regions.
+        let args = args();
+        let mut source_expert = iteration_candidate(18, 3.0, true);
+        source_expert.region = "local_expert_compute".into();
+        source_expert.self_baseline_ratio = Some(1.35);
+        let mut source_forward = source_expert.clone();
+        source_forward.region = "forward_callback_span".into();
+        source_forward.self_baseline_ratio = Some(1.84);
+        source_forward.estimated_excess_ms = 90.0;
+
+        let mut waiter_forward = iteration_candidate(26, 0.0, true);
+        waiter_forward.region = "forward_callback_span".into();
+        waiter_forward.self_baseline_ratio = Some(0.99);
+        waiter_forward.ratio = 0.99;
+        let mut waiter_loss = iteration_candidate(26, 375.0, true);
+        waiter_loss.region = "loss_callback_span".into();
+        waiter_loss.attribution_scope = "synchronization_coupled";
+        waiter_loss.ratio = 62.0;
+
+        let mut candidates = vec![source_expert, source_forward, waiter_forward, waiter_loss];
+        finalize_iteration_candidates(&mut candidates, 500.0, &args);
+
+        assert_eq!(candidates[0].global_rank, 18);
+        assert_eq!(candidates[0].attribution_role, "suspected_source");
+        assert_eq!(candidates[0].source_evidence_regions.len(), 2);
+        assert!(candidates
+            .iter()
+            .find(|c| c.global_rank == 26)
+            .is_some_and(
+                |c| c.attribution_role == "affected_rank" && c.source_evidence_regions.is_empty()
+            ));
     }
 
     #[test]
