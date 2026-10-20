@@ -117,7 +117,8 @@ Logs default to `$OUTPUT_DIR/straggler-logs/$JOB_ID`, or to
 - `STRAGGLER_MAX_PENDING_COHORTS` (default 0 = topology-derived)
 - `STRAGGLER_MAX_FINALIZED_TOMBSTONES` (default 0 = cohort-rate/TTL-derived)
 - `STRAGGLER_MAX_RANK_HISTORIES` (default 0 = world-size-derived, clamped to 200000..500000)
-- `STRAGGLER_ITERATION_TOP_K` (default 3)
+- `STRAGGLER_ITERATION_TOP_K` (default 3 distinct ranks)
+- `STRAGGLER_ITERATION_CANDIDATE_CAPACITY` (default 256 internal rank/region observations; separate from displayed Top-K)
 - `STRAGGLER_EXPECTED_PER_COHORT`
 - `STRAGGLER_MIN_SAMPLES`
 - `STRAGGLER_RATIO_THRESHOLD` (default 1.30; non-transfer regions)

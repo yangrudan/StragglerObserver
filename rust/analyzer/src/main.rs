@@ -162,6 +162,10 @@ struct Args {
     #[arg(long, default_value_t = 3)]
     iteration_top_k: usize,
 
+    /// Internal evidence capacity, independent of displayed distinct ranks.
+    #[arg(long, default_value_t = 256)]
+    iteration_candidate_capacity: usize,
+
     /// JSONL file for confirmed hook anomalies suppressed by a normal iteration.
     #[arg(long)]
     suppressed_anomaly_log: Option<PathBuf>,
@@ -205,6 +209,10 @@ impl Args {
             ("max-iteration-states", self.max_iteration_states),
             ("required-slow-iterations", self.required_slow_iterations),
             ("iteration-top-k", self.iteration_top_k),
+            (
+                "iteration-candidate-capacity",
+                self.iteration_candidate_capacity,
+            ),
             ("auto-debug-buffer-bytes", self.auto_debug_buffer_bytes),
             (
                 "auto-debug-recovery-iterations",
@@ -465,6 +473,49 @@ pub(crate) struct IterationCandidate {
     num_microbatches: i32,
     vp_stage: i32,
     call_index: i32,
+}
+
+fn candidate_evidence_order(
+    left: &IterationCandidate,
+    right: &IterationCandidate,
+) -> std::cmp::Ordering {
+    right
+        .high_confidence
+        .cmp(&left.high_confidence)
+        .then_with(|| {
+            (right.estimated_excess_ms * right.num_microbatches.max(1) as f64)
+                .total_cmp(&(left.estimated_excess_ms * left.num_microbatches.max(1) as f64))
+        })
+        .then_with(|| right.ratio.total_cmp(&left.ratio))
+        .then_with(|| left.global_rank.cmp(&right.global_rank))
+        .then_with(|| left.region.cmp(&right.region))
+}
+
+fn finalize_iteration_candidates(
+    candidates: &mut Vec<IterationCandidate>,
+    iteration_excess_ms: f64,
+    args: &Args,
+) {
+    for candidate in candidates.iter_mut() {
+        let projected_repetitions = candidate.num_microbatches.max(1) as f64;
+        candidate.projected_iteration_excess_ms =
+            candidate.estimated_excess_ms * projected_repetitions;
+        candidate.explanation_ratio = candidate.projected_iteration_excess_ms / iteration_excess_ms;
+        candidate.impact_confidence =
+            candidate.high_confidence && candidate.explanation_ratio >= args.min_explanation_ratio;
+        candidate.causal_confidence = candidate.impact_confidence;
+    }
+    candidates.sort_by(|left, right| {
+        right
+            .impact_confidence
+            .cmp(&left.impact_confidence)
+            .then_with(|| right.explanation_ratio.total_cmp(&left.explanation_ratio))
+            .then_with(|| right.ratio.total_cmp(&left.ratio))
+    });
+    // Nested spans are evidence for one rank, not independent Top-K entries.
+    let mut seen = std::collections::HashSet::new();
+    candidates.retain(|candidate| seen.insert((candidate.hostname.clone(), candidate.global_rank)));
+    candidates.truncate(args.iteration_top_k);
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1270,13 +1321,11 @@ impl IterationGate {
         } else {
             state.candidates.push(candidate);
         }
-        state.candidates.sort_by(|left, right| {
-            right
-                .estimated_excess_ms
-                .total_cmp(&left.estimated_excess_ms)
-                .then_with(|| right.ratio.total_cmp(&left.ratio))
-        });
-        state.candidates.truncate(args.iteration_top_k);
+        // Do not let a long, statistically normal span evict confirmed evidence.
+        state.candidates.sort_by(candidate_evidence_order);
+        state
+            .candidates
+            .truncate(args.iteration_candidate_capacity.max(args.iteration_top_k));
         if dropped_capacity {
             self.stats.hook_anomalies_dropped_capacity += 1;
         }
@@ -1351,23 +1400,7 @@ impl IterationGate {
             };
             let iteration_excess_ms = (timing.actual_ms - timing.expected_ms).max(f64::EPSILON);
             let mut candidates = state.candidates.clone();
-            for candidate in &mut candidates {
-                let projected_repetitions = candidate.num_microbatches.max(1) as f64;
-                candidate.projected_iteration_excess_ms =
-                    candidate.estimated_excess_ms * projected_repetitions;
-                candidate.explanation_ratio =
-                    candidate.projected_iteration_excess_ms / iteration_excess_ms;
-                candidate.impact_confidence = candidate.high_confidence
-                    && candidate.explanation_ratio >= args.min_explanation_ratio;
-                candidate.causal_confidence = candidate.impact_confidence;
-            }
-            candidates.sort_by(|left, right| {
-                right
-                    .impact_confidence
-                    .cmp(&left.impact_confidence)
-                    .then_with(|| right.explanation_ratio.total_cmp(&left.explanation_ratio))
-                    .then_with(|| right.ratio.total_cmp(&left.ratio))
-            });
+            finalize_iteration_candidates(&mut candidates, iteration_excess_ms, args);
             let signal_confidence_candidates = candidates
                 .iter()
                 .filter(|candidate| candidate.high_confidence)
@@ -3305,6 +3338,7 @@ mod tests {
             iteration_correlation_wait_ms: 5_000,
             required_slow_iterations: 1,
             iteration_top_k: 3,
+            iteration_candidate_capacity: 256,
             suppressed_anomaly_log: None,
             suppressed_anomaly_max_bytes: 64 * 1024 * 1024,
             suppressed_anomaly_retained_files: 5,
@@ -4352,6 +4386,26 @@ mod tests {
     }
 
     #[test]
+    fn confirmed_rank_survives_long_normal_span_and_nested_duplicates() {
+        let args = args();
+        let mut candidates = vec![
+            iteration_candidate(2, 194.0, false),
+            iteration_candidate(15, 137.29, true),
+            iteration_candidate(15, 137.28, true),
+            iteration_candidate(10, 38.64, true),
+        ];
+        candidates[0].num_microbatches = 1;
+        candidates[1].region = "forward_device_span".into();
+        candidates[2].region = "forward_callback_span".into();
+        finalize_iteration_candidates(&mut candidates, 1800.0, &args);
+        assert_eq!(
+            candidates.iter().map(|c| c.global_rank).collect::<Vec<_>>(),
+            vec![15, 10, 2]
+        );
+        assert!(!candidates[2].high_confidence);
+    }
+
+    #[test]
     fn slow_iteration_notifies_with_top_rank_evidence() {
         let mut args = args();
         args.iteration_correlation_wait_ms = 0;
@@ -4375,7 +4429,7 @@ mod tests {
                 &args,
             );
         }
-        assert_eq!(gate.states[&key].candidates.len(), 2);
+        assert_eq!(gate.states[&key].candidates.len(), 3);
         assert_eq!(gate.states[&key].candidates[0].global_rank, 2);
         assert_eq!(gate.states[&key].candidates[1].global_rank, 3);
 

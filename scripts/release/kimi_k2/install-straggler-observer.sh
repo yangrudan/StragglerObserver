@@ -194,6 +194,7 @@ if (( _straggler_rank == 0 )); then
       --min-explanation-ratio "${STRAGGLER_MIN_EXPLANATION_RATIO:-0.05}"
       --required-slow-iterations "${STRAGGLER_REQUIRED_SLOW_ITERATIONS:-5}"
       --iteration-top-k "${STRAGGLER_ITERATION_TOP_K:-3}"
+      --iteration-candidate-capacity "${STRAGGLER_ITERATION_CANDIDATE_CAPACITY:-256}"
       --suppressed-anomaly-log "$_straggler_suppressed_log"
       --suppressed-anomaly-max-bytes "${STRAGGLER_SUPPRESSED_ANOMALY_MAX_BYTES:-67108864}"
       --suppressed-anomaly-retained-files "${STRAGGLER_SUPPRESSED_ANOMALY_RETAINED_FILES:-5}"
