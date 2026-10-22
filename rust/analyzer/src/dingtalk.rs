@@ -600,19 +600,18 @@ fn build_iteration_payload(
         );
     } else if alert.impact_confidence_candidates == 0 {
         lines.push(format!(
-            "- 影响定位: 高解释度关联=`0`, 统计信号高置信度=`{}`, 最大解释度=`{:.2}%`；以下受影响 rank 与本次慢迭代关联较弱",
+            "- 影响定位: 前向路径候选=`{}`, 下游同步等待候选=`{}`；高解释度关联=`0`, 统计信号高置信度=`{}`, 最大单项解释度=`{:.2}%`；以下候选与本次慢迭代关联较弱",
+            alert.candidates.iter().filter(|c| is_forward_path_region(&c.region)).count(),
+            alert.candidates.iter().filter(|c| !is_forward_path_region(&c.region)).count(),
             alert.signal_confidence_candidates,
             alert.max_candidate_explanation_ratio * 100.0,
-        ));
-        lines.push(format!(
-            "- 弱相关受影响 rank: Top `{}`",
-            alert.candidates.len()
         ));
         lines.push(iteration_candidates_text(&alert.candidates));
     } else {
         lines.push(format!(
-            "- 影响定位: Top `{}` 受影响 rank，高解释度关联=`{}`, 统计信号高置信度=`{}`, 最大解释度=`{:.2}%`",
-            alert.candidates.len(),
+            "- 影响定位: 前向路径候选=`{}`, 下游同步等待候选=`{}`；高解释度关联=`{}`, 统计信号高置信度=`{}`, 最大单项解释度=`{:.2}%`",
+            alert.candidates.iter().filter(|c| is_forward_path_region(&c.region)).count(),
+            alert.candidates.iter().filter(|c| !is_forward_path_region(&c.region)).count(),
             alert.impact_confidence_candidates,
             alert.signal_confidence_candidates,
             alert.max_candidate_explanation_ratio * 100.0,
@@ -639,6 +638,18 @@ fn iteration_candidates_text(candidates: &[IterationCandidate]) -> String {
         .map(|(index, candidate)| iteration_candidate_text(index, candidate))
         .collect::<Vec<_>>()
         .join("\n\n")
+}
+
+fn is_forward_path_region(region: &str) -> bool {
+    matches!(
+        region,
+        "forward_callback_span"
+            | "mlp_compute"
+            | "local_expert_compute"
+            | "attention_core_compute"
+            | "optimizer_update_compute"
+    ) || region.contains("h2d")
+        || region.contains("d2h")
 }
 
 fn iteration_candidate_text(index: usize, candidate: &IterationCandidate) -> String {
@@ -766,6 +777,8 @@ fn rank_text_section(title: &str, entry: &RankTextEntry<'_>) -> String {
 
 fn attribution_scope_label(scope: &str) -> &str {
     match scope {
+        "forward_path_ep_coupled" => "前向路径/EP 耦合（需结合拓扑看传播）",
+        "downstream_sync_wait" => "下游同步等待（受影响位置）",
         "synchronization_coupled" => "同步耦合（可能是等待方）",
         "auxiliary_synchronization_possible" => "辅助观测（可能包含同步）",
         "direct_compute_observation" => "直接计算观测",
@@ -1279,10 +1292,10 @@ mod tests {
             candidates: vec![candidate],
         };
         let payload = build_payload(&DingTalkNotification::Iteration(Box::new(alert)));
-        assert!(payload.markdown.text.contains("影响定位: 高解释度关联=`0`"));
+        assert!(payload.markdown.text.contains("高解释度关联=`0`"));
         assert!(payload.markdown.text.contains("统计信号高置信度=`0`"));
-        assert!(payload.markdown.text.contains("与本次慢迭代关联较弱"));
-        assert!(payload.markdown.text.contains("弱相关受影响 rank: Top `1`"));
+        assert!(payload.markdown.text.contains("候选与本次慢迭代关联较弱"));
+        assert!(payload.markdown.text.contains("前向路径候选=`1`"));
         assert!(!payload.markdown.text.contains("根因"));
     }
 }

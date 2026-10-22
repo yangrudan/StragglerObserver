@@ -183,7 +183,9 @@ call_index       = 0
 
 | attribution_scope | Region | 归因边界 |
 | --- | --- | --- |
-| `synchronization_coupled` | `forward_device_span`、`iteration_device_span`、`forward_callback_span`、`loss_callback_span` | 会传播通信/peer 等待，不能独立作为本地计算退化证据 |
+| `forward_path_ep_coupled` | `forward_callback_span` | 前向回调和机内/机间 EP 路径的综合耗时；用于识别前向异常及拓扑传播，不单独证明 rank 是故障源 |
+| `downstream_sync_wait` | `loss_callback_span` | 前向之后的 loss/同步等待，作为下游影响证据，不参与故障源排序 |
+| `synchronization_coupled` | `forward_device_span`、`iteration_device_span` | 可能包含通信/peer 等待，不能独立作为本地计算退化证据 |
 | `auxiliary_synchronization_possible` | `optimizer_update_compute` | 仅辅助证据，可能包含分布式同步 |
 | `direct_compute_observation` | 三个主 compute region | 更接近本 rank 的直接计算退化，但不能替代硬件遥测 |
 | `direct_transfer_observation` | H2D/D2H region | 直接测量本调用；外部竞争注入进程本身不可见 |
@@ -723,13 +725,13 @@ rank 相对检测与作业影响采用以下组合：
 | --- | --- | --- |
 | 正常 | 有或无 | 输出 timing/NodeAlert JSON，不发送迭代钉钉通知 |
 | 超阈值但 streak 未满 | 有或无 | 输出 timing 和 diagnostic（含候选），不输出 slowdown/钉钉 |
-| 连续严重变慢且 streak 已满 | 有 | 输出 slowdown，附证据分级、按不同 rank 去重的 Top-K |
+| 连续严重变慢且 streak 已满 | 有 | 输出 slowdown，分别附前向/直接路径与下游同步等待候选，各自按不同 rank 取 Top-K |
 | 连续严重变慢且 streak 已满 | 无 | 输出 slowdown，标记未定位并提示排查通信、数据和 optimizer |
 
 Analyzer 会为同一 `JOB_ID + iteration_id` 暂存 timing 和受影响 rank 条目，允许来自不同 Agent 的两类 TCP batch
 记录乱序到达。连续慢轮数达到门槛后，当前 iteration 默认等待 5 秒再通知，使对应 cohort
 有时间 finalize。timing/slowdown JSON 与钉钉正文都会携带当前连续数和要求值。
-条目不要求已经形成 NodeAlert；所有 ratio 大于 1 的样本都可进入 Top-K。每项携带
+条目不要求已经形成 NodeAlert；所有 ratio 大于 1 的样本都可进入分组 Top-K。前向/直接路径使用独立的 `iteration_forward_top_k`（默认 12），下游等待使用 `iteration_top_k`（默认 3），避免大的 `loss_callback_span` 把 rank 的前向/EP 证据挤出列表。同一 rank 可在两个组分别出现，以保留不同阶段的证据。每项携带
 `attribution_role`、`attribution_scope`，pairwise 模式额外携带 `pair_peer`。
 `high_confidence=true` 表示统计信号通过 peer/temporal/absolute/streak 门槛；
 它和解释度都不直接证明故障源。Analyzer 将采样点的单次额外耗时乘以
@@ -955,6 +957,7 @@ python -m megatron_straggler_patch.launcher \
 | `--iteration-correlation-wait-ms` | 5000 | 慢 iteration 等待候选乱序到达的时间 |
 | `--required-slow-iterations` | 5 | 同一 JOB 严格连续慢 iteration 的告警门槛 |
 | `--iteration-top-k` | 3 | slowdown 告警最多携带的候选数 |
+| `--iteration-forward-top-k` | 12 | slowdown 告警最多携带的前向/直接路径 rank 数 |
 | `--suppressed-anomaly-log` | 未启用 | 被正常 iteration 门控抑制的 hook episode 独立 JSONL 路径 |
 | `--suppressed-anomaly-max-bytes` | 67108864 | 活跃 JSONL 的轮转上限（字节） |
 | `--suppressed-anomaly-retained-files` | 5 | 最多保留的轮转备份数 |
@@ -1226,16 +1229,12 @@ python python/tools/x1w_musa_probe.py
   分桶/回归归一化模型时，应同时允许按 region 配置独立的最小字节边界（而非仅
   一个全局 `transfer_min_bytes`），否则修复小工作量归一化后这类 region 仍会在
   过滤阶段被提前丢弃。
-- **流水线同步耦合 region 在压力传导后会出现 cohort 中位数自身被污染**，削弱
-  对真正源头 rank 的区分度。当慢 rank 造成的阻塞通过流水线/集合通信传导到其
-  它 rank 时，`iteration_device_span`、`forward_device_span`、
-  `forward_callback_span`（`attribution_scope == synchronization_coupled`）这些
-  region 在同一窗口内的 cohort median 会随多数 rank 一起被拖慢，源头 rank 相对
-  于这个被污染基线算出的 ratio 反而不够突出，可能导致其排名被挤出
-  `iteration_top_k`，或在最终通知里出现多个 ratio≈1.0 的“弱相关”候选而非单一
-  高置信根因。建议后续归因时尝试基于历史（跨窗口）基线或对受阻塞传导明显污染
-  的 cohort 成员做二次剔除后重新计算中位数，而非仅依赖当前窗口内的 cohort。
+- **流水线/EP 同步传播会让同机其他 rank 的前向回调耗时高于注入 rank**。因此
+  `forward_callback_span` 用来呈现前向/EP 路径异常并按独立 Top-K 保留；它不能单独
+  将其中耗时最大的 rank 标为故障源。`loss_callback_span` 独立归入下游等待候选，
+  不与前向候选争夺展示名额。根因标记仍要求同一 rank 至少两个主计算 region 出现
+  自身历史退化和 peer 异常；若无这类直接佐证，报告路径影响并保持根因未定位。
 
 短故障诊断使用 `straggler_iteration_diagnostic`，结构与 slowdown 相同，但不触发通知；
 `diagnostics_emitted` 与正式 `notifications_emitted` 分开统计。每轮关联等待后只输出一次。
-内部候选容量默认 256，通过 `--iteration-candidate-capacity` 调整；展示按不同 rank 去重后取 Top-K。
+内部候选容量默认 256，通过 `--iteration-candidate-capacity` 调整；展示按前向/直接路径和下游等待分组，各组按不同 rank 取 Top-K。`forward_callback_span` 可参与自身历史分析和前向路径候选排序，但只有多个主计算 region 的自身退化证据才能把 rank 标为 `suspected_source`；`loss_callback_span` 只作为下游影响展示。

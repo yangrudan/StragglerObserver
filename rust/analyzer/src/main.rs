@@ -162,6 +162,10 @@ struct Args {
     #[arg(long, default_value_t = 3)]
     iteration_top_k: usize,
 
+    /// Number of forward-path ranks retained in slowdown diagnostics.
+    #[arg(long, default_value_t = 12)]
+    iteration_forward_top_k: usize,
+
     /// Internal evidence capacity, independent of displayed distinct ranks.
     #[arg(long, default_value_t = 256)]
     iteration_candidate_capacity: usize,
@@ -209,6 +213,7 @@ impl Args {
             ("max-iteration-states", self.max_iteration_states),
             ("required-slow-iterations", self.required_slow_iterations),
             ("iteration-top-k", self.iteration_top_k),
+            ("iteration-forward-top-k", self.iteration_forward_top_k),
             (
                 "iteration-candidate-capacity",
                 self.iteration_candidate_capacity,
@@ -494,6 +499,13 @@ fn candidate_evidence_order(
         .then_with(|| left.region.cmp(&right.region))
 }
 
+fn is_forward_path_region(region: &str) -> bool {
+    is_source_evidence_region(region)
+        || region == "forward_callback_span"
+        || region == "optimizer_update_compute"
+        || is_transfer_region(region)
+}
+
 fn annotate_source_evidence(candidates: &mut [IterationCandidate], args: &Args) {
     let mut witnesses: HashMap<(String, i64, u64), (Vec<String>, bool)> = HashMap::new();
     for candidate in candidates.iter() {
@@ -523,16 +535,22 @@ fn annotate_source_evidence(candidates: &mut [IterationCandidate], args: &Args) 
     }
     for candidate in candidates.iter_mut() {
         candidate.source_evidence_regions.clear();
-        candidate.attribution_role = "affected_rank";
-        if let Some((regions, strong)) = witnesses.get(&(
-            candidate.hostname.clone(),
-            candidate.global_rank,
-            candidate.window_id,
-        )) {
-            if *strong && regions.len() >= 2 {
-                candidate.source_evidence_regions = regions.clone();
-                candidate.source_evidence_regions.sort();
-                candidate.attribution_role = "suspected_source";
+        candidate.attribution_role = if candidate.region == "forward_callback_span" {
+            "forward_path_affected"
+        } else {
+            "affected_rank"
+        };
+        if is_source_evidence_region(&candidate.region) {
+            if let Some((regions, strong)) = witnesses.get(&(
+                candidate.hostname.clone(),
+                candidate.global_rank,
+                candidate.window_id,
+            )) {
+                if *strong && regions.len() >= 2 {
+                    candidate.source_evidence_regions = regions.clone();
+                    candidate.source_evidence_regions.sort();
+                    candidate.attribution_role = "suspected_source";
+                }
             }
         }
     }
@@ -558,6 +576,9 @@ fn finalize_iteration_candidates(
         (!right.source_evidence_regions.is_empty())
             .cmp(&(!left.source_evidence_regions.is_empty()))
             .then_with(|| {
+                is_forward_path_region(&right.region).cmp(&is_forward_path_region(&left.region))
+            })
+            .then_with(|| {
                 (!right.source_evidence_regions.is_empty()
                     && is_source_evidence_region(&right.region))
                 .cmp(
@@ -569,10 +590,28 @@ fn finalize_iteration_candidates(
             .then_with(|| right.explanation_ratio.total_cmp(&left.explanation_ratio))
             .then_with(|| right.ratio.total_cmp(&left.ratio))
     });
-    // Nested spans are evidence for one rank, not independent Top-K entries.
+    // Keep forward-path evidence and downstream synchronization effects
+    // visible independently. A large loss wait must not evict forward evidence.
+    let mut selected = Vec::with_capacity(
+        args.iteration_top_k
+            .saturating_add(args.iteration_forward_top_k),
+    );
+    let mut counts = [0_usize; 2];
     let mut seen = std::collections::HashSet::new();
-    candidates.retain(|candidate| seen.insert((candidate.hostname.clone(), candidate.global_rank)));
-    candidates.truncate(args.iteration_top_k);
+    for candidate in candidates.drain(..) {
+        let group = usize::from(!is_forward_path_region(&candidate.region));
+        let key = (candidate.hostname.clone(), candidate.global_rank, group);
+        let group_limit = if group == 0 {
+            args.iteration_forward_top_k
+        } else {
+            args.iteration_top_k
+        };
+        if counts[group] < group_limit && seen.insert(key) {
+            counts[group] += 1;
+            selected.push(candidate);
+        }
+    }
+    *candidates = selected;
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1353,9 +1392,11 @@ impl IterationGate {
         }
         // Do not let a long, statistically normal span evict confirmed evidence.
         state.candidates.sort_by(candidate_evidence_order);
-        state
-            .candidates
-            .truncate(args.iteration_candidate_capacity.max(args.iteration_top_k));
+        state.candidates.truncate(
+            args.iteration_candidate_capacity
+                .max(args.iteration_top_k)
+                .max(args.iteration_forward_top_k),
+        );
         if dropped_capacity {
             self.stats.hook_anomalies_dropped_capacity += 1;
         }
@@ -1557,19 +1598,15 @@ fn is_primary_compute_region(region: &str) -> bool {
     )
 }
 
-/// Regions whose own elapsed time stays close to compute cost and therefore can
-/// corroborate that a rank is the causal source of a slowdown, not just a peer
-/// waiting on one. Includes `forward_callback_span` (batch prep + model compute,
-/// per docs) in addition to the narrower kernel-only `is_primary_compute_region`
-/// set, because `forward_callback_span` stays flat for a waiting rank even when
-/// its `forward_device_span`/`loss_callback_span` balloon from sync wait, while a
-/// genuinely degraded rank shows real inflation here too (confirmed against
-/// production logs where a waiting peer's `forward_callback_span` ratio was
-/// ~1.0 and the true injected-stress rank's was ~1.8x in the same windows).
-/// Deliberately NOT folded into `is_primary_compute_region`, which also gates the
-/// unrelated, narrower `suspected_device_compute_degradation` alert.
+/// Direct compute regions that can corroborate a source candidate. The broader
+/// forward callback helps identify an affected forward/EP path, but includes
+/// communication and peer waits and cannot alone identify the source rank.
 fn is_source_evidence_region(region: &str) -> bool {
-    is_primary_compute_region(region) || region == "forward_callback_span"
+    is_primary_compute_region(region)
+}
+
+fn is_temporal_baseline_region(region: &str) -> bool {
+    is_source_evidence_region(region) || region == "forward_callback_span"
 }
 
 fn iteration_gate_configured(
@@ -2085,7 +2122,7 @@ struct HistoryContext {
 
 impl HistoryContext {
     fn from_record(record: &MetricRecord) -> Self {
-        if !is_transfer_region(&record.region) && !is_source_evidence_region(&record.region) {
+        if !is_transfer_region(&record.region) && !is_temporal_baseline_region(&record.region) {
             return Self {
                 provider: String::new(),
                 model_layout_signature: String::new(),
@@ -2517,10 +2554,9 @@ fn alert_type(region: &str) -> String {
 
 fn attribution_scope(region: &str) -> &'static str {
     match region.to_ascii_lowercase().as_str() {
-        "forward_device_span"
-        | "iteration_device_span"
-        | "forward_callback_span"
-        | "loss_callback_span" => "synchronization_coupled",
+        "forward_callback_span" => "forward_path_ep_coupled",
+        "loss_callback_span" => "downstream_sync_wait",
+        "forward_device_span" | "iteration_device_span" => "synchronization_coupled",
         "optimizer_update_compute" => "auxiliary_synchronization_possible",
         "mlp_compute" | "local_expert_compute" | "attention_core_compute" => {
             "direct_compute_observation"
@@ -2661,15 +2697,15 @@ fn analyze_window(
         history.prepare_window(key.window_id, now);
         let log_value = value.ln();
         let log_peer_ratio = ratio.ln();
-        let source_evidence_region = is_source_evidence_region(&record.region);
+        let temporal_baseline_region = is_temporal_baseline_region(&record.region);
         let self_baseline_ratio =
-            if source_evidence_region && history.log_values.len() >= args.temporal_min_samples {
+            if temporal_baseline_region && history.log_values.len() >= args.temporal_min_samples {
                 let mut baseline: Vec<_> = history.log_values.iter().copied().collect();
                 Some((log_value - median(&mut baseline)).exp())
             } else {
                 None
             };
-        let temporal = if transfer || source_evidence_region {
+        let temporal = if transfer || temporal_baseline_region {
             history.temporal_assessment(log_value, log_peer_ratio, args)
         } else {
             TemporalAssessment {
@@ -2702,7 +2738,7 @@ fn analyze_window(
         }
         let decision = history.observe_decision(signal_bad, args);
         if (transfer && (!temporal.ready || !signal_bad))
-            || (source_evidence_region
+            || (temporal_baseline_region
                 && !signal_bad
                 && self_baseline_ratio
                     .is_none_or(|ratio| ratio < args.device_corroborating_ratio_threshold))
@@ -3047,12 +3083,13 @@ async fn main() -> Result<()> {
         "off"
     };
     eprintln!(
-        "straggler-analyzer bind={} pending_limit={} finalized_limit={} history_limit={} job_limit={} iteration_state_limit={} window_timeout_ms={} finalized_ttl_ms={} history_ttl_ms={} job_idle_ttl_ms={} iteration_state_ttl_ms={} iteration_correlation_wait_ms={} required_slow_iterations={} iteration_top_k={} ratio_threshold={} device_corroborating_ratio_threshold={} transfer_ratio_threshold={} robust_z_threshold={} history_windows={} required_bad_windows={} transfer_min_bytes={} transfer_min_excess_ms={} temporal_baseline_windows={} temporal_min_samples={} temporal_z_threshold={} episode_recovery_windows={} min_explanation_ratio={} debug_records_mode={} auto_debug_buffer_bytes={} auto_debug_recovery_iterations={} auto_debug_post_alert_iterations={} dingtalk_enabled={} suppressed_anomaly_log={} suppressed_anomaly_max_bytes={} suppressed_anomaly_retained_files={} suppressed_anomaly_max_candidates_per_iteration={}",
+        "straggler-analyzer bind={} pending_limit={} finalized_limit={} history_limit={} job_limit={} iteration_state_limit={} window_timeout_ms={} finalized_ttl_ms={} history_ttl_ms={} job_idle_ttl_ms={} iteration_state_ttl_ms={} iteration_correlation_wait_ms={} required_slow_iterations={} iteration_top_k={} iteration_forward_top_k={} ratio_threshold={} device_corroborating_ratio_threshold={} transfer_ratio_threshold={} robust_z_threshold={} history_windows={} required_bad_windows={} transfer_min_bytes={} transfer_min_excess_ms={} temporal_baseline_windows={} temporal_min_samples={} temporal_z_threshold={} episode_recovery_windows={} min_explanation_ratio={} debug_records_mode={} auto_debug_buffer_bytes={} auto_debug_recovery_iterations={} auto_debug_post_alert_iterations={} dingtalk_enabled={} suppressed_anomaly_log={} suppressed_anomaly_max_bytes={} suppressed_anomaly_retained_files={} suppressed_anomaly_max_candidates_per_iteration={}",
         args.bind, args.resolved_max_pending_cohorts(), args.resolved_max_finalized_tombstones(),
         args.resolved_max_rank_histories(), args.max_active_jobs, args.max_iteration_states, args.window_timeout_ms,
         args.finalized_ttl().as_millis(), args.rank_history_ttl_ms, args.job_idle_ttl_ms,
         args.iteration_state_ttl_ms, args.iteration_correlation_wait_ms,
-        args.required_slow_iterations, args.iteration_top_k, args.ratio_threshold,
+        args.required_slow_iterations, args.iteration_top_k, args.iteration_forward_top_k,
+        args.ratio_threshold,
         args.device_corroborating_ratio_threshold,
         args.transfer_ratio_threshold, args.robust_z_threshold,
         args.history_windows, args.required_bad_windows, args.transfer_min_bytes,
@@ -3408,6 +3445,7 @@ mod tests {
             iteration_correlation_wait_ms: 5_000,
             required_slow_iterations: 1,
             iteration_top_k: 3,
+            iteration_forward_top_k: 12,
             iteration_candidate_capacity: 256,
             suppressed_anomaly_log: None,
             suppressed_anomaly_max_bytes: 64 * 1024 * 1024,
@@ -4163,8 +4201,15 @@ mod tests {
 
     #[test]
     fn regions_expose_attribution_limits() {
+        assert_eq!(
+            attribution_scope("forward_callback_span"),
+            "forward_path_ep_coupled"
+        );
+        assert_eq!(
+            attribution_scope("loss_callback_span"),
+            "downstream_sync_wait"
+        );
         for region in ["forward_callback_span", "loss_callback_span"] {
-            assert_eq!(attribution_scope(region), "synchronization_coupled");
             assert!(!is_primary_compute_region(region));
             assert!(!is_device_compute_region(region));
         }
@@ -4540,15 +4585,7 @@ mod tests {
     }
 
     #[test]
-    fn forward_callback_span_corroborates_source_when_waiter_stays_flat() {
-        // Mirrors a real production episode (jb-aitrain-...-163560564344248960,
-        // iterations 33-49): the injected-stress rank showed real self-degradation
-        // in `local_expert_compute` (~1.35x) and `forward_callback_span` (~1.84x),
-        // while a downstream DP-sync peer's `forward_callback_span` stayed ~1.0x
-        // even though its `loss_callback_span` ballooned ~62x from waiting. Before
-        // `forward_callback_span` was added to `is_source_evidence_region`, the
-        // waiter's huge `loss_callback_span` excess always outranked the true
-        // source, which never accumulated two corroborating regions.
+    fn forward_path_evidence_is_kept_separate_from_downstream_loss_waits() {
         let args = args();
         let mut source_expert = iteration_candidate(18, 3.0, true);
         source_expert.region = "local_expert_compute".into();
@@ -4564,21 +4601,59 @@ mod tests {
         waiter_forward.ratio = 0.99;
         let mut waiter_loss = iteration_candidate(26, 375.0, true);
         waiter_loss.region = "loss_callback_span".into();
-        waiter_loss.attribution_scope = "synchronization_coupled";
+        waiter_loss.attribution_scope = "downstream_sync_wait";
         waiter_loss.ratio = 62.0;
 
         let mut candidates = vec![source_expert, source_forward, waiter_forward, waiter_loss];
         finalize_iteration_candidates(&mut candidates, 500.0, &args);
 
-        assert_eq!(candidates[0].global_rank, 18);
-        assert_eq!(candidates[0].attribution_role, "suspected_source");
-        assert_eq!(candidates[0].source_evidence_regions.len(), 2);
+        let source_callback = candidates
+            .iter()
+            .find(|c| c.global_rank == 18 && c.region == "forward_callback_span")
+            .unwrap();
+        assert_eq!(source_callback.attribution_role, "forward_path_affected");
+        assert!(source_callback.source_evidence_regions.is_empty());
+        assert!(candidates.iter().any(|c| {
+            c.global_rank == 26
+                && c.region == "loss_callback_span"
+                && c.attribution_scope == "downstream_sync_wait"
+        }));
         assert!(candidates
             .iter()
-            .find(|c| c.global_rank == 26)
-            .is_some_and(
-                |c| c.attribution_role == "affected_rank" && c.source_evidence_regions.is_empty()
-            ));
+            .all(|c| c.attribution_role != "suspected_source"));
+    }
+
+    #[test]
+    fn forward_path_limit_keeps_rank_evidence_beyond_downstream_top_k() {
+        let args = args();
+        let mut candidates = (0..8)
+            .map(|rank| {
+                let mut candidate = iteration_candidate(rank, 100.0 - rank as f64, true);
+                candidate.region = "forward_callback_span".into();
+                candidate
+            })
+            .collect::<Vec<_>>();
+        let mut rank18 = iteration_candidate(18, 50.0, true);
+        rank18.region = "forward_callback_span".into();
+        candidates.push(rank18);
+        for rank in 20..25 {
+            let mut waiter = iteration_candidate(rank, 200.0 - rank as f64, true);
+            waiter.region = "loss_callback_span".into();
+            candidates.push(waiter);
+        }
+
+        finalize_iteration_candidates(&mut candidates, 1_000.0, &args);
+
+        assert!(candidates.iter().any(|candidate| {
+            candidate.global_rank == 18 && candidate.region == "forward_callback_span"
+        }));
+        assert_eq!(
+            candidates
+                .iter()
+                .filter(|candidate| candidate.region == "loss_callback_span")
+                .count(),
+            args.iteration_top_k
+        );
     }
 
     #[test]
@@ -4611,7 +4686,10 @@ mod tests {
         assert!(candidates.iter().all(|c| c.impact_confidence));
         assert!(candidates.iter().all(|c| !c.causal_confidence));
         // Extrapolation is intentionally not disguised as a bounded probability.
-        assert!(candidates[0].explanation_ratio > 1.0);
+        assert!(candidates
+            .iter()
+            .find(|candidate| candidate.global_rank == 26)
+            .is_some_and(|candidate| candidate.explanation_ratio > 1.0));
     }
 
     #[test]
@@ -4629,7 +4707,7 @@ mod tests {
         finalize_iteration_candidates(&mut candidates, 1800.0, &args);
         assert_eq!(
             candidates.iter().map(|c| c.global_rank).collect::<Vec<_>>(),
-            vec![15, 10, 2]
+            vec![15, 10, 2, 15]
         );
         assert!(!candidates[2].high_confidence);
     }
