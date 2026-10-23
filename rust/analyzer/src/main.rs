@@ -514,6 +514,14 @@ struct TopologySpanObservation {
     self_baseline_ms: f64,
 }
 
+struct TopologyHostDelta {
+    hostname: String,
+    host_ip: String,
+    change_ms: f64,
+    rank_samples: usize,
+    ep_ranks: Vec<i32>,
+}
+
 fn candidate_evidence_order(
     left: &IterationCandidate,
     right: &IterationCandidate,
@@ -769,8 +777,7 @@ fn topology_residuals(observations: &[TopologySpanObservation]) -> Vec<TopologyR
             .push(observation);
     }
 
-    let mut hosts_by_pp: BTreeMap<i32, Vec<(String, String, f64, usize, Vec<i32>)>> =
-        BTreeMap::new();
+    let mut hosts_by_pp: BTreeMap<i32, Vec<TopologyHostDelta>> = BTreeMap::new();
     for ((pp_rank, hostname), samples) in by_host {
         let ep_ranks: HashSet<_> = samples.iter().map(|sample| sample.ep_rank).collect();
         if ep_ranks.len() < TOPOLOGY_MIN_EP_SAMPLES_PER_HOST {
@@ -788,13 +795,16 @@ fn topology_residuals(observations: &[TopologySpanObservation]) -> Vec<TopologyR
             .unwrap_or_default();
         let mut ep_ranks: Vec<_> = ep_ranks.into_iter().collect();
         ep_ranks.sort_unstable();
-        hosts_by_pp.entry(pp_rank).or_default().push((
-            hostname,
-            host_ip,
-            host_change,
-            samples.len(),
-            ep_ranks,
-        ));
+        hosts_by_pp
+            .entry(pp_rank)
+            .or_default()
+            .push(TopologyHostDelta {
+                hostname,
+                host_ip,
+                change_ms: host_change,
+                rank_samples: samples.len(),
+                ep_ranks,
+            });
     }
 
     let mut candidates = Vec::new();
@@ -802,15 +812,13 @@ fn topology_residuals(observations: &[TopologySpanObservation]) -> Vec<TopologyR
         if hosts.len() < 4 {
             continue;
         }
-        for (index, (hostname, host_ip, host_change, rank_samples, ep_ranks)) in
-            hosts.iter().enumerate()
-        {
+        for (index, host) in hosts.iter().enumerate() {
             // Compare against the other hosts, excluding this host from its peer baseline.
             let mut peer_changes: Vec<_> = hosts
                 .iter()
                 .enumerate()
                 .filter(|(peer_index, _)| peer_index != &index)
-                .map(|(_, host)| host.2)
+                .map(|(_, peer)| peer.change_ms)
                 .collect();
             let peer_median = median(&mut peer_changes);
             let mut deviations: Vec<_> = peer_changes
@@ -820,25 +828,25 @@ fn topology_residuals(observations: &[TopologySpanObservation]) -> Vec<TopologyR
             let peer_mad = median(&mut deviations);
             let threshold =
                 TOPOLOGY_RESIDUAL_MIN_MS.max(TOPOLOGY_RESIDUAL_MAD_MULTIPLIER * 1.4826 * peer_mad);
-            let residual = host_change - peer_median;
+            let residual = host.change_ms - peer_median;
             if residual.abs() < threshold {
                 continue;
             }
             candidates.push(TopologyResidualCandidate {
-                hostname: hostname.clone(),
-                host_ip: host_ip.clone(),
+                hostname: host.hostname.clone(),
+                host_ip: host.host_ip.clone(),
                 pp_rank,
                 direction: if residual < 0.0 {
                     "lower_change_than_peer_hosts"
                 } else {
                     "higher_change_than_peer_hosts"
                 },
-                host_median_change_ms: *host_change,
+                host_median_change_ms: host.change_ms,
                 peer_median_change_ms: peer_median,
                 signed_residual_ms: residual,
                 deviation_score: residual.abs() / threshold,
-                rank_samples: *rank_samples,
-                ep_ranks: ep_ranks.clone(),
+                rank_samples: host.rank_samples,
+                ep_ranks: host.ep_ranks.clone(),
                 consecutive_iterations: 1,
             });
         }
@@ -5454,7 +5462,7 @@ mod tests {
                     result.push(TopologySpanObservation {
                         hostname: format!("host-{dp}"),
                         host_ip: format!("10.0.{dp}.1"),
-                        global_rank: (1 * 32 + dp * 8 + ep) as i64,
+                        global_rank: (32 + dp * 8 + ep) as i64,
                         pp_rank: 1,
                         ep_rank: ep as i32,
                         elapsed_ms: 100.0 + change,
