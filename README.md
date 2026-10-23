@@ -544,6 +544,15 @@ Analyzer 默认要求同一 JOB 的 iteration ID 严格连续慢 5 轮，才在�
 `causal_confidence` 保留字段兼容，但当前没有足够的因果证据时固定为 `false`，
 不再作为 `impact_confidence` 的别名。解释度是采样外推估计，可能超过 100%，不是概率或已验证的耗时分解。
 
+慢迭代告警还会单独给出 `topology_residual_candidates`：Analyzer 对每个 rank 的
+`forward_callback_span` 使用已积累的自身历史中位数，计算有符号耗时变化；再按 PP 和主机
+聚合各 EP rank 的变化中位数，并与同 PP 的其他主机比较。主机相对残差超过
+`max(25 ms, 4.5 × 1.4826 × peer-host MAD)` 且同方向持续至少 3 个连续 iteration，才列为拓扑残差候选。
+这个双向检查会同时保留“变化更多”和“变化更少”的主机；后者可能是同步传播线索，也可能是
+负载或采样差异。钉钉最多显示 3 台不同主机，按“残差绝对值/阈值”排序，同机多个 PP 只保留
+分数最高的一项；再与 rank 候选按主机合并，拓扑残差机器优先，钉钉每台机器只摘要最强 rank
+证据。JSON 仍保留完整 rank 候选。该字段只用于优先排查，不提升 rank 的统计置信度，也不证明故障源。
+
 本地与 Kimi 启动脚本默认把“hook 已形成异常 episode，但对应 iteration 未达到慢阈值”
 的记录单独写入 `suppressed-hook-anomalies.jsonl`。该文件不触发钉钉，用于保留被作业级
 门控抑制的局部退化证据；只在 episode 首次确认时写入，并在同一 iteration 内按

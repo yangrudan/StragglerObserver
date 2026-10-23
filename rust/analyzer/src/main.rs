@@ -488,6 +488,32 @@ pub(crate) struct IterationCandidate {
     call_index: i32,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct TopologyResidualCandidate {
+    hostname: String,
+    host_ip: String,
+    pp_rank: i32,
+    direction: &'static str,
+    host_median_change_ms: f64,
+    peer_median_change_ms: f64,
+    signed_residual_ms: f64,
+    deviation_score: f64,
+    rank_samples: usize,
+    ep_ranks: Vec<i32>,
+    consecutive_iterations: usize,
+}
+
+#[derive(Clone, Debug)]
+struct TopologySpanObservation {
+    hostname: String,
+    host_ip: String,
+    global_rank: i64,
+    pp_rank: i32,
+    ep_rank: i32,
+    elapsed_ms: f64,
+    self_baseline_ms: f64,
+}
+
 fn candidate_evidence_order(
     left: &IterationCandidate,
     right: &IterationCandidate,
@@ -648,6 +674,7 @@ pub(crate) struct IterationSlowdownAlert {
     causal_confidence_candidates: usize,
     max_candidate_explanation_ratio: f64,
     pub(crate) candidates: Vec<IterationCandidate>,
+    pub(crate) topology_residual_candidates: Vec<TopologyResidualCandidate>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -720,10 +747,168 @@ struct IterationState {
     last_seen: Instant,
     timing: Option<IterationTiming>,
     candidates: Vec<IterationCandidate>,
+    topology_observations: Vec<TopologySpanObservation>,
     suppressed_candidates: Vec<IterationCandidate>,
     suppressed_written: HashSet<SuppressedCandidateKey>,
     diagnosed: bool,
     notified: bool,
+}
+
+const TOPOLOGY_RESIDUAL_MIN_MS: f64 = 25.0;
+const TOPOLOGY_RESIDUAL_MAD_MULTIPLIER: f64 = 4.5;
+const TOPOLOGY_RESIDUAL_REQUIRED_ITERATIONS: usize = 3;
+const TOPOLOGY_MIN_EP_SAMPLES_PER_HOST: usize = 4;
+const TOPOLOGY_MACHINE_TOP_K: usize = 3;
+
+fn topology_residuals(observations: &[TopologySpanObservation]) -> Vec<TopologyResidualCandidate> {
+    let mut by_host: BTreeMap<(i32, String), Vec<&TopologySpanObservation>> = BTreeMap::new();
+    for observation in observations {
+        by_host
+            .entry((observation.pp_rank, observation.hostname.clone()))
+            .or_default()
+            .push(observation);
+    }
+
+    let mut hosts_by_pp: BTreeMap<i32, Vec<(String, String, f64, usize, Vec<i32>)>> =
+        BTreeMap::new();
+    for ((pp_rank, hostname), samples) in by_host {
+        let ep_ranks: HashSet<_> = samples.iter().map(|sample| sample.ep_rank).collect();
+        if ep_ranks.len() < TOPOLOGY_MIN_EP_SAMPLES_PER_HOST {
+            continue;
+        }
+        let mut changes: Vec<_> = samples
+            .iter()
+            .map(|sample| sample.elapsed_ms - sample.self_baseline_ms)
+            .collect();
+        let host_change = median(&mut changes);
+        let host_ip = samples
+            .iter()
+            .find(|sample| !sample.host_ip.is_empty())
+            .map(|sample| sample.host_ip.clone())
+            .unwrap_or_default();
+        let mut ep_ranks: Vec<_> = ep_ranks.into_iter().collect();
+        ep_ranks.sort_unstable();
+        hosts_by_pp.entry(pp_rank).or_default().push((
+            hostname,
+            host_ip,
+            host_change,
+            samples.len(),
+            ep_ranks,
+        ));
+    }
+
+    let mut candidates = Vec::new();
+    for (pp_rank, hosts) in hosts_by_pp {
+        if hosts.len() < 4 {
+            continue;
+        }
+        for (index, (hostname, host_ip, host_change, rank_samples, ep_ranks)) in
+            hosts.iter().enumerate()
+        {
+            // Compare against the other hosts, excluding this host from its peer baseline.
+            let mut peer_changes: Vec<_> = hosts
+                .iter()
+                .enumerate()
+                .filter(|(peer_index, _)| peer_index != &index)
+                .map(|(_, host)| host.2)
+                .collect();
+            let peer_median = median(&mut peer_changes);
+            let mut deviations: Vec<_> = peer_changes
+                .iter()
+                .map(|change| (change - peer_median).abs())
+                .collect();
+            let peer_mad = median(&mut deviations);
+            let threshold =
+                TOPOLOGY_RESIDUAL_MIN_MS.max(TOPOLOGY_RESIDUAL_MAD_MULTIPLIER * 1.4826 * peer_mad);
+            let residual = host_change - peer_median;
+            if residual.abs() < threshold {
+                continue;
+            }
+            candidates.push(TopologyResidualCandidate {
+                hostname: hostname.clone(),
+                host_ip: host_ip.clone(),
+                pp_rank,
+                direction: if residual < 0.0 {
+                    "lower_change_than_peer_hosts"
+                } else {
+                    "higher_change_than_peer_hosts"
+                },
+                host_median_change_ms: *host_change,
+                peer_median_change_ms: peer_median,
+                signed_residual_ms: residual,
+                deviation_score: residual.abs() / threshold,
+                rank_samples: *rank_samples,
+                ep_ranks: ep_ranks.clone(),
+                consecutive_iterations: 1,
+            });
+        }
+    }
+    candidates
+}
+
+fn topology_machine_top_k(
+    mut candidates: Vec<TopologyResidualCandidate>,
+) -> Vec<TopologyResidualCandidate> {
+    candidates.sort_by(|left, right| {
+        right
+            .deviation_score
+            .total_cmp(&left.deviation_score)
+            .then_with(|| {
+                right
+                    .consecutive_iterations
+                    .cmp(&left.consecutive_iterations)
+            })
+            .then_with(|| {
+                right
+                    .signed_residual_ms
+                    .abs()
+                    .total_cmp(&left.signed_residual_ms.abs())
+            })
+    });
+    let mut seen_hosts = HashSet::new();
+    candidates
+        .into_iter()
+        .filter(|candidate| seen_hosts.insert(candidate.hostname.clone()))
+        .take(TOPOLOGY_MACHINE_TOP_K)
+        .collect()
+}
+
+fn persistent_topology_residuals(
+    states: &HashMap<IterationKey, IterationState>,
+    key: &IterationKey,
+    current: &[TopologySpanObservation],
+) -> Vec<TopologyResidualCandidate> {
+    let mut candidates = topology_residuals(current);
+    for candidate in &mut candidates {
+        let sign = candidate.signed_residual_ms.signum();
+        for offset in 1..TOPOLOGY_RESIDUAL_REQUIRED_ITERATIONS {
+            let Some(previous_id) = key.iteration_id.checked_sub(offset as i64) else {
+                break;
+            };
+            let previous_key = IterationKey {
+                job_id: key.job_id.clone(),
+                iteration_id: previous_id,
+            };
+            let Some(previous) = states.get(&previous_key) else {
+                break;
+            };
+            let matched = topology_residuals(&previous.topology_observations)
+                .into_iter()
+                .any(|previous_candidate| {
+                    previous_candidate.hostname == candidate.hostname
+                        && previous_candidate.pp_rank == candidate.pp_rank
+                        && previous_candidate.signed_residual_ms.signum() == sign
+                });
+            if !matched {
+                break;
+            }
+            candidate.consecutive_iterations += 1;
+        }
+    }
+    candidates.retain(|candidate| {
+        candidate.consecutive_iterations >= TOPOLOGY_RESIDUAL_REQUIRED_ITERATIONS
+    });
+    topology_machine_top_k(candidates)
 }
 
 #[derive(Serialize)]
@@ -1213,6 +1398,7 @@ impl IterationGate {
                     last_seen: now,
                     timing: None,
                     candidates: Vec::new(),
+                    topology_observations: Vec::new(),
                     suppressed_candidates: Vec::new(),
                     suppressed_written: HashSet::new(),
                     diagnosed: false,
@@ -1223,6 +1409,30 @@ impl IterationGate {
         let state = self.states.get_mut(&key).expect("iteration state exists");
         state.last_seen = now;
         state
+    }
+
+    fn observe_topology_sample(
+        &mut self,
+        key: IterationKey,
+        observation: TopologySpanObservation,
+        warmup: u64,
+        now: Instant,
+        resources: &mut ResourceCounters,
+        args: &Args,
+    ) {
+        if key.iteration_id < 0 || key.iteration_id < warmup as i64 {
+            return;
+        }
+        let state = self.state_mut(key, now, resources, args);
+        if state.diagnosed
+            || state
+                .topology_observations
+                .iter()
+                .any(|existing| existing.global_rank == observation.global_rank)
+        {
+            return;
+        }
+        state.topology_observations.push(observation);
     }
 
     fn observe_timing(
@@ -1477,15 +1687,23 @@ impl IterationGate {
             .map(|(key, _)| key.clone())
             .collect();
         for key in ready {
-            let Some(state) = self.states.get_mut(&key) else {
-                continue;
-            };
-            let Some(timing) = state.timing.as_ref() else {
+            let Some((timing, mut candidates, topology_observations)) =
+                self.states.get(&key).and_then(|state| {
+                    state.timing.as_ref().map(|timing| {
+                        (
+                            timing.clone(),
+                            state.candidates.clone(),
+                            state.topology_observations.clone(),
+                        )
+                    })
+                })
+            else {
                 continue;
             };
             let iteration_excess_ms = (timing.actual_ms - timing.expected_ms).max(f64::EPSILON);
-            let mut candidates = state.candidates.clone();
             finalize_iteration_candidates(&mut candidates, iteration_excess_ms, args);
+            let topology_residual_candidates =
+                persistent_topology_residuals(&self.states, &key, &topology_observations);
             let signal_confidence_candidates = candidates
                 .iter()
                 .filter(|candidate| candidate.high_confidence)
@@ -1524,17 +1742,22 @@ impl IterationGate {
                 causal_confidence_candidates,
                 max_candidate_explanation_ratio,
                 candidates,
+                topology_residual_candidates,
             };
             if let Ok(line) = serde_json::to_string(&alert) {
                 println!("{line}");
             }
-            state.diagnosed = true;
+            if let Some(state) = self.states.get_mut(&key) {
+                state.diagnosed = true;
+            }
             if !notification_eligible {
                 self.stats.diagnostics_emitted += 1;
                 continue;
             }
             dingtalk.enqueue_iteration(&alert);
-            state.notified = true;
+            if let Some(state) = self.states.get_mut(&key) {
+                state.notified = true;
+            }
             self.stats.notifications_emitted += 1;
             if signal_confidence_candidates > 0 {
                 self.stats.notifications_with_high_confidence += 1;
@@ -2714,13 +2937,14 @@ fn analyze_window(
         let log_value = value.ln();
         let log_peer_ratio = ratio.ln();
         let temporal_baseline_region = is_temporal_baseline_region(&record.region);
-        let self_baseline_ratio =
+        let self_baseline_ms =
             if temporal_baseline_region && history.log_values.len() >= args.temporal_min_samples {
                 let mut baseline: Vec<_> = history.log_values.iter().copied().collect();
-                Some((log_value - median(&mut baseline)).exp())
+                Some(median(&mut baseline).exp())
             } else {
                 None
             };
+        let self_baseline_ratio = self_baseline_ms.map(|baseline| value / baseline);
         let temporal = if transfer || temporal_baseline_region {
             history.temporal_assessment(log_value, log_peer_ratio, args)
         } else {
@@ -2732,6 +2956,35 @@ fn analyze_window(
                 dynamic_excess_threshold_ms: 0.0,
             }
         };
+        if record.region == "forward_callback_span"
+            && iteration_gate_configured(
+                record.expected_iteration_ms,
+                record.iteration_overrun_ratio,
+                record.iteration_warmup,
+            )
+        {
+            if let Some(self_baseline_ms) = self_baseline_ms {
+                iteration_gate.observe_topology_sample(
+                    IterationKey {
+                        job_id: record.job_id.clone(),
+                        iteration_id: record.iteration_id,
+                    },
+                    TopologySpanObservation {
+                        hostname: record.hostname.clone(),
+                        host_ip: record.host_ip.clone(),
+                        global_rank: record.global_rank,
+                        pp_rank: record.pp_rank,
+                        ep_rank: record.ep_rank,
+                        elapsed_ms: record.elapsed_ms,
+                        self_baseline_ms,
+                    },
+                    record.iteration_warmup.unwrap_or_default(),
+                    now,
+                    resources,
+                    args,
+                );
+            }
+        }
         let absolute_excess_bad =
             !transfer || estimated_excess_ms >= temporal.dynamic_excess_threshold_ms;
         let temporal_bad = !transfer
@@ -5190,6 +5443,93 @@ mod tests {
         assert_eq!(stats.alerts_emitted, 0);
         assert!(stats.decisions_temporal_baseline_warming >= 4);
         assert!(stats.decisions_temporal_z_below_threshold >= 1);
+    }
+
+    #[test]
+    fn persistent_topology_residual_finds_host_with_lower_callback_change() {
+        fn observations(changes: [f64; 4]) -> Vec<TopologySpanObservation> {
+            let mut result = Vec::new();
+            for (dp, change) in changes.into_iter().enumerate() {
+                for ep in 0..8 {
+                    result.push(TopologySpanObservation {
+                        hostname: format!("host-{dp}"),
+                        host_ip: format!("10.0.{dp}.1"),
+                        global_rank: (1 * 32 + dp * 8 + ep) as i64,
+                        pp_rank: 1,
+                        ep_rank: ep as i32,
+                        elapsed_ms: 100.0 + change,
+                        self_baseline_ms: 100.0,
+                    });
+                }
+            }
+            result
+        }
+
+        let now = Instant::now();
+        let mut states = HashMap::new();
+        for iteration_id in [10, 11] {
+            states.insert(
+                IterationKey {
+                    job_id: "job".into(),
+                    iteration_id,
+                },
+                IterationState {
+                    last_seen: now,
+                    timing: None,
+                    candidates: Vec::new(),
+                    topology_observations: observations([260.0, 270.0, 145.0, 260.0]),
+                    suppressed_candidates: Vec::new(),
+                    suppressed_written: HashSet::new(),
+                    diagnosed: true,
+                    notified: false,
+                },
+            );
+        }
+        let key = IterationKey {
+            job_id: "job".into(),
+            iteration_id: 12,
+        };
+        let candidates = persistent_topology_residuals(
+            &states,
+            &key,
+            &observations([260.0, 270.0, 145.0, 260.0]),
+        );
+
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].hostname, "host-2");
+        assert_eq!(candidates[0].direction, "lower_change_than_peer_hosts");
+        assert_eq!(candidates[0].consecutive_iterations, 3);
+        assert!((candidates[0].signed_residual_ms + 115.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn topology_machine_top_k_returns_three_distinct_hosts_by_threshold_score() {
+        let candidate = |hostname: &str, pp_rank: i32, score: f64| TopologyResidualCandidate {
+            hostname: hostname.into(),
+            host_ip: String::new(),
+            pp_rank,
+            direction: "lower_change_than_peer_hosts",
+            host_median_change_ms: 0.0,
+            peer_median_change_ms: 0.0,
+            signed_residual_ms: -score * 25.0,
+            deviation_score: score,
+            rank_samples: 8,
+            ep_ranks: (0..8).collect(),
+            consecutive_iterations: 3,
+        };
+        let candidates = topology_machine_top_k(vec![
+            candidate("host-a", 0, 5.0),
+            candidate("host-a", 1, 6.0),
+            candidate("host-b", 0, 4.0),
+            candidate("host-c", 0, 3.0),
+            candidate("host-d", 0, 2.0),
+        ]);
+
+        assert_eq!(candidates.len(), 3);
+        assert_eq!(candidates[0].hostname, "host-a");
+        assert_eq!(candidates[0].pp_rank, 1);
+        assert_eq!(candidates[1].hostname, "host-b");
+        assert_eq!(candidates[2].hostname, "host-c");
     }
 
     #[test]

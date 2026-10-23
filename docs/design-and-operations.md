@@ -752,6 +752,16 @@ slowdown JSON 输出 `signal_confidence_candidates`、`impact_confidence_candida
 单位工作量条目的估算额外耗时为 `elapsed_ms - comparison_baseline * work_units`，
 原始耗时模式为 `elapsed_ms - comparison_baseline`。
 
+慢迭代诊断还独立输出 `topology_residual_candidates`。对 `forward_callback_span`，Analyzer
+使用每 rank 的历史中位数计算有符号耗时变化，在每个 PP 内按主机聚合同一主机上不同 EP rank
+的变化中位数，再与其他主机的中位数比较。主机偏离达到
+`max(25 ms, 4.5 × 1.4826 × peer-host MAD)` 并同方向连续至少 3 轮，才显示为拓扑残差候选。
+检测包含高于和低于同 PP 主机变化的两侧偏离；低侧偏离可能表示该机进入同步点的时间与同伴
+不同，不能据此认定它是源或等待方。该候选不增加 `high_confidence`、`impact_confidence` 或
+`causal_confidence` 计数，仅作为机器级排查线索。钉钉最多输出 3 台不同主机，按残差绝对值与
+自适应阈值的比值排序；同一主机若出现在多个 PP，只保留得分最高的 PP 项。再与 rank 候选按
+主机合并，拓扑偏离机器优先展示，每台机器只摘要最强 rank 证据；原始 JSON 保留完整 rank 列表。
+
 未设置理论迭代时间、但设置了 overrun ratio 或 warmup 时，会安装计时 hook 并自动学习
 基线；三个 iteration 变量全空或配置非法时，hook 停用，NodeAlert 保持原来的直接通知
 行为。iteration 状态同样具有 TTL
