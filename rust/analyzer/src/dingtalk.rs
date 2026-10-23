@@ -600,18 +600,20 @@ fn build_iteration_payload(
         );
     } else if alert.impact_confidence_candidates == 0 {
         lines.push(format!(
-            "- 影响定位: 前向路径候选=`{}`, 下游同步等待候选=`{}`；高解释度关联=`0`, 统计信号高置信度=`{}`, 最大单项解释度=`{:.2}%`；以下候选与本次慢迭代关联较弱",
-            alert.candidates.iter().filter(|c| is_forward_path_region(&c.region)).count(),
-            alert.candidates.iter().filter(|c| !is_forward_path_region(&c.region)).count(),
+            "- 影响定位: 前向/直接路径候选=`{}`, 下游 loss 等待候选=`{}`, 辅助/同步候选=`{}`；高解释度关联=`0`, 统计信号高置信度=`{}`, 最大单项解释度=`{:.2}%`；以下候选与本次慢迭代关联较弱",
+            alert.candidates.iter().filter(|c| iteration_candidate_group(&c.region) == 0).count(),
+            alert.candidates.iter().filter(|c| iteration_candidate_group(&c.region) == 1).count(),
+            alert.candidates.iter().filter(|c| iteration_candidate_group(&c.region) == 2).count(),
             alert.signal_confidence_candidates,
             alert.max_candidate_explanation_ratio * 100.0,
         ));
         lines.push(iteration_candidates_text(&alert.candidates));
     } else {
         lines.push(format!(
-            "- 影响定位: 前向路径候选=`{}`, 下游同步等待候选=`{}`；高解释度关联=`{}`, 统计信号高置信度=`{}`, 最大单项解释度=`{:.2}%`",
-            alert.candidates.iter().filter(|c| is_forward_path_region(&c.region)).count(),
-            alert.candidates.iter().filter(|c| !is_forward_path_region(&c.region)).count(),
+            "- 影响定位: 前向/直接路径候选=`{}`, 下游 loss 等待候选=`{}`, 辅助/同步候选=`{}`；高解释度关联=`{}`, 统计信号高置信度=`{}`, 最大单项解释度=`{:.2}%`",
+            alert.candidates.iter().filter(|c| iteration_candidate_group(&c.region) == 0).count(),
+            alert.candidates.iter().filter(|c| iteration_candidate_group(&c.region) == 1).count(),
+            alert.candidates.iter().filter(|c| iteration_candidate_group(&c.region) == 2).count(),
             alert.impact_confidence_candidates,
             alert.signal_confidence_candidates,
             alert.max_candidate_explanation_ratio * 100.0,
@@ -643,13 +645,18 @@ fn iteration_candidates_text(candidates: &[IterationCandidate]) -> String {
 fn is_forward_path_region(region: &str) -> bool {
     matches!(
         region,
-        "forward_callback_span"
-            | "mlp_compute"
-            | "local_expert_compute"
-            | "attention_core_compute"
-            | "optimizer_update_compute"
+        "forward_callback_span" | "mlp_compute" | "local_expert_compute" | "attention_core_compute"
     ) || region.contains("h2d")
         || region.contains("d2h")
+}
+
+fn iteration_candidate_group(region: &str) -> usize {
+    match region {
+        "loss_callback_span" => 1,
+        "optimizer_update_compute" | "forward_device_span" | "iteration_device_span" => 2,
+        _ if is_forward_path_region(region) => 0,
+        _ => 2,
+    }
 }
 
 fn iteration_candidate_text(index: usize, candidate: &IterationCandidate) -> String {
@@ -1295,7 +1302,7 @@ mod tests {
         assert!(payload.markdown.text.contains("高解释度关联=`0`"));
         assert!(payload.markdown.text.contains("统计信号高置信度=`0`"));
         assert!(payload.markdown.text.contains("候选与本次慢迭代关联较弱"));
-        assert!(payload.markdown.text.contains("前向路径候选=`1`"));
+        assert!(payload.markdown.text.contains("前向/直接路径候选=`1`"));
         assert!(!payload.markdown.text.contains("根因"));
     }
 }

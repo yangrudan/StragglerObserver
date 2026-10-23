@@ -195,6 +195,7 @@ if (( _straggler_rank == 0 )); then
       --required-slow-iterations "${STRAGGLER_REQUIRED_SLOW_ITERATIONS:-5}"
       --iteration-top-k "${STRAGGLER_ITERATION_TOP_K:-3}"
       --iteration-forward-top-k "${STRAGGLER_ITERATION_FORWARD_TOP_K:-12}"
+      --iteration-auxiliary-top-k "${STRAGGLER_ITERATION_AUXILIARY_TOP_K:-3}"
       --iteration-candidate-capacity "${STRAGGLER_ITERATION_CANDIDATE_CAPACITY:-256}"
       --suppressed-anomaly-log "$_straggler_suppressed_log"
       --suppressed-anomaly-max-bytes "${STRAGGLER_SUPPRESSED_ANOMALY_MAX_BYTES:-67108864}"

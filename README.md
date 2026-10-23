@@ -255,7 +255,7 @@ hook 安装最多警告一次。loss 的返回值（含两项或三项形式）�
 `downstream_sync_wait`，只描述下游影响。它们记录当前设备流上的 Event 区段，不额外
 同步，不能解释成纯计算或纯通信时间。不同 region 的 VP/site 轮转可能选择不同调用，
 不能跨调用相减；即使调用一致，scheduler 自身处理和异步执行也使三者不保证可加。
-慢迭代告警分别保留前向/直接路径与下游等待候选，避免大的 loss 等待挤掉前向/EP 线索。
+慢迭代告警分别保留前向/直接路径、下游 loss 等待、optimizer/device 同步辅助候选，避免不同阶段互相挤掉线索。
 callback 可参与路径判断，但不会单独把 rank 标成 `suspected_source`。
 
 若入口由另一个 Python 模块控制，也可以在导入 Megatron 训练入口前执行：
@@ -536,8 +536,8 @@ Analyzer 默认要求同一 JOB 的 iteration ID 严格连续慢 5 轮，才在�
 每个慢迭代等待默认 5 秒关联乱序到达的样本。连续轮数不足时输出
 `straggler_iteration_diagnostic`（包含候选、证据与连续轮数，不发送钉钉）；达到连续阈值时
 输出原有 `straggler_iteration_slowdown` 并进入通知策略。`diagnostics_emitted` 单独统计短故障诊断。
-慢迭代候选按“前向/直接路径”和“下游同步等待”分别取 Top-K；同一 rank 可在两组分别出现，
-用于保留阶段差异。条目仍称为“受影响 rank”。其单次额外耗时按 `num_microbatches` 投影到整轮，
+慢迭代候选按“前向/直接路径”“下游 loss 等待”“辅助/同步”分别取 Top-K；同一 rank 可在不同组分别出现，
+用于保留阶段差异。`optimizer_update_compute` 属辅助证据，`forward_device_span` 属同步证据，两者不会挤占前向或 loss 配额。条目仍称为“受影响 rank”。其单次额外耗时按 `num_microbatches` 投影到整轮，
 并除以迭代相对理论值的总额外耗时得到 `explanation_ratio`。`high_confidence=true`
 表示统计信号已确认；只有解释度达到 `STRAGGLER_MIN_EXPLANATION_RATIO` 时，
 `impact_confidence=true` 才表示它与本次慢迭代有较强解释关联，而不是已证明的根因。
@@ -579,7 +579,7 @@ rank 检测条件的 `NodeAlert` 直接通知。配置理论迭代时间后，ra
 
 - iteration 正常：保留 JSON 候选，不发钉钉；
 - iteration 超阈值但连续数不足：输出 timing 与 iteration diagnostic，保留候选但不发 slowdown/钉钉；
-- iteration 连续严重变慢且有候选：发送实际/理论耗时，并分别附前向/直接路径与下游等待候选；
+- iteration 连续严重变慢且有候选：发送实际/理论耗时，并分别附前向/直接路径、下游 loss 等待和辅助/同步候选；
 - iteration 连续严重变慢但无候选：仍发送 job 级告警，提示检查通信、数据或 optimizer。
 
 当慢迭代只有低置信度条目时，通知把 Top-K 标为“弱相关受影响 rank”；这些条目仅用于

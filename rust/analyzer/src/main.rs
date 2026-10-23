@@ -166,6 +166,10 @@ struct Args {
     #[arg(long, default_value_t = 12)]
     iteration_forward_top_k: usize,
 
+    /// Number of optimizer and synchronization ranks retained in slowdown diagnostics.
+    #[arg(long, default_value_t = 3)]
+    iteration_auxiliary_top_k: usize,
+
     /// Internal evidence capacity, independent of displayed distinct ranks.
     #[arg(long, default_value_t = 256)]
     iteration_candidate_capacity: usize,
@@ -214,6 +218,7 @@ impl Args {
             ("required-slow-iterations", self.required_slow_iterations),
             ("iteration-top-k", self.iteration_top_k),
             ("iteration-forward-top-k", self.iteration_forward_top_k),
+            ("iteration-auxiliary-top-k", self.iteration_auxiliary_top_k),
             (
                 "iteration-candidate-capacity",
                 self.iteration_candidate_capacity,
@@ -502,8 +507,16 @@ fn candidate_evidence_order(
 fn is_forward_path_region(region: &str) -> bool {
     is_source_evidence_region(region)
         || region == "forward_callback_span"
-        || region == "optimizer_update_compute"
         || is_transfer_region(region)
+}
+
+fn iteration_candidate_group(region: &str) -> usize {
+    match region {
+        "loss_callback_span" => 1,
+        "optimizer_update_compute" | "forward_device_span" | "iteration_device_span" => 2,
+        _ if is_forward_path_region(region) => 0,
+        _ => 2,
+    }
 }
 
 fn annotate_source_evidence(candidates: &mut [IterationCandidate], args: &Args) {
@@ -576,7 +589,8 @@ fn finalize_iteration_candidates(
         (!right.source_evidence_regions.is_empty())
             .cmp(&(!left.source_evidence_regions.is_empty()))
             .then_with(|| {
-                is_forward_path_region(&right.region).cmp(&is_forward_path_region(&left.region))
+                iteration_candidate_group(&left.region)
+                    .cmp(&iteration_candidate_group(&right.region))
             })
             .then_with(|| {
                 (!right.source_evidence_regions.is_empty()
@@ -590,21 +604,22 @@ fn finalize_iteration_candidates(
             .then_with(|| right.explanation_ratio.total_cmp(&left.explanation_ratio))
             .then_with(|| right.ratio.total_cmp(&left.ratio))
     });
-    // Keep forward-path evidence and downstream synchronization effects
-    // visible independently. A large loss wait must not evict forward evidence.
+    // Keep forward-path evidence, downstream loss waits, and auxiliary/device
+    // synchronization observations in separate budgets.
     let mut selected = Vec::with_capacity(
         args.iteration_top_k
-            .saturating_add(args.iteration_forward_top_k),
+            .saturating_add(args.iteration_forward_top_k)
+            .saturating_add(args.iteration_auxiliary_top_k),
     );
-    let mut counts = [0_usize; 2];
+    let mut counts = [0_usize; 3];
     let mut seen = std::collections::HashSet::new();
     for candidate in candidates.drain(..) {
-        let group = usize::from(!is_forward_path_region(&candidate.region));
+        let group = iteration_candidate_group(&candidate.region);
         let key = (candidate.hostname.clone(), candidate.global_rank, group);
-        let group_limit = if group == 0 {
-            args.iteration_forward_top_k
-        } else {
-            args.iteration_top_k
+        let group_limit = match group {
+            0 => args.iteration_forward_top_k,
+            1 => args.iteration_top_k,
+            _ => args.iteration_auxiliary_top_k,
         };
         if counts[group] < group_limit && seen.insert(key) {
             counts[group] += 1;
@@ -1395,7 +1410,8 @@ impl IterationGate {
         state.candidates.truncate(
             args.iteration_candidate_capacity
                 .max(args.iteration_top_k)
-                .max(args.iteration_forward_top_k),
+                .max(args.iteration_forward_top_k)
+                .max(args.iteration_auxiliary_top_k),
         );
         if dropped_capacity {
             self.stats.hook_anomalies_dropped_capacity += 1;
@@ -3083,12 +3099,13 @@ async fn main() -> Result<()> {
         "off"
     };
     eprintln!(
-        "straggler-analyzer bind={} pending_limit={} finalized_limit={} history_limit={} job_limit={} iteration_state_limit={} window_timeout_ms={} finalized_ttl_ms={} history_ttl_ms={} job_idle_ttl_ms={} iteration_state_ttl_ms={} iteration_correlation_wait_ms={} required_slow_iterations={} iteration_top_k={} iteration_forward_top_k={} ratio_threshold={} device_corroborating_ratio_threshold={} transfer_ratio_threshold={} robust_z_threshold={} history_windows={} required_bad_windows={} transfer_min_bytes={} transfer_min_excess_ms={} temporal_baseline_windows={} temporal_min_samples={} temporal_z_threshold={} episode_recovery_windows={} min_explanation_ratio={} debug_records_mode={} auto_debug_buffer_bytes={} auto_debug_recovery_iterations={} auto_debug_post_alert_iterations={} dingtalk_enabled={} suppressed_anomaly_log={} suppressed_anomaly_max_bytes={} suppressed_anomaly_retained_files={} suppressed_anomaly_max_candidates_per_iteration={}",
+        "straggler-analyzer bind={} pending_limit={} finalized_limit={} history_limit={} job_limit={} iteration_state_limit={} window_timeout_ms={} finalized_ttl_ms={} history_ttl_ms={} job_idle_ttl_ms={} iteration_state_ttl_ms={} iteration_correlation_wait_ms={} required_slow_iterations={} iteration_top_k={} iteration_forward_top_k={} iteration_auxiliary_top_k={} ratio_threshold={} device_corroborating_ratio_threshold={} transfer_ratio_threshold={} robust_z_threshold={} history_windows={} required_bad_windows={} transfer_min_bytes={} transfer_min_excess_ms={} temporal_baseline_windows={} temporal_min_samples={} temporal_z_threshold={} episode_recovery_windows={} min_explanation_ratio={} debug_records_mode={} auto_debug_buffer_bytes={} auto_debug_recovery_iterations={} auto_debug_post_alert_iterations={} dingtalk_enabled={} suppressed_anomaly_log={} suppressed_anomaly_max_bytes={} suppressed_anomaly_retained_files={} suppressed_anomaly_max_candidates_per_iteration={}",
         args.bind, args.resolved_max_pending_cohorts(), args.resolved_max_finalized_tombstones(),
         args.resolved_max_rank_histories(), args.max_active_jobs, args.max_iteration_states, args.window_timeout_ms,
         args.finalized_ttl().as_millis(), args.rank_history_ttl_ms, args.job_idle_ttl_ms,
         args.iteration_state_ttl_ms, args.iteration_correlation_wait_ms,
         args.required_slow_iterations, args.iteration_top_k, args.iteration_forward_top_k,
+        args.iteration_auxiliary_top_k,
         args.ratio_threshold,
         args.device_corroborating_ratio_threshold,
         args.transfer_ratio_threshold, args.robust_z_threshold,
@@ -3446,6 +3463,7 @@ mod tests {
             required_slow_iterations: 1,
             iteration_top_k: 3,
             iteration_forward_top_k: 12,
+            iteration_auxiliary_top_k: 3,
             iteration_candidate_capacity: 256,
             suppressed_anomaly_log: None,
             suppressed_anomaly_max_bytes: 64 * 1024 * 1024,
@@ -4654,6 +4672,62 @@ mod tests {
                 .count(),
             args.iteration_top_k
         );
+    }
+
+    #[test]
+    fn auxiliary_and_device_sync_candidates_do_not_consume_path_or_loss_slots() {
+        let args = args();
+        let mut candidates = Vec::new();
+        for rank in 0..5 {
+            let mut optimizer = iteration_candidate(rank, 500.0 - rank as f64, true);
+            optimizer.region = "optimizer_update_compute".into();
+            candidates.push(optimizer);
+        }
+        for rank in 50..55 {
+            let mut forward = iteration_candidate(rank, 50.0 - (rank - 50) as f64, true);
+            forward.region = "forward_callback_span".into();
+            candidates.push(forward);
+        }
+        for rank in 60..65 {
+            let mut loss = iteration_candidate(rank, 400.0 - rank as f64, true);
+            loss.region = "loss_callback_span".into();
+            candidates.push(loss);
+            let mut device = iteration_candidate(rank + 10, 300.0 - rank as f64, true);
+            device.region = "forward_device_span".into();
+            candidates.push(device);
+        }
+
+        finalize_iteration_candidates(&mut candidates, 1_000.0, &args);
+
+        assert_eq!(
+            candidates
+                .iter()
+                .filter(|candidate| candidate.region == "forward_callback_span")
+                .count(),
+            5
+        );
+        assert_eq!(
+            candidates
+                .iter()
+                .filter(|candidate| candidate.region == "loss_callback_span")
+                .count(),
+            args.iteration_top_k
+        );
+        assert_eq!(
+            candidates
+                .iter()
+                .filter(|candidate| {
+                    matches!(
+                        candidate.region.as_str(),
+                        "optimizer_update_compute" | "forward_device_span"
+                    )
+                })
+                .count(),
+            args.iteration_auxiliary_top_k
+        );
+        assert_eq!(iteration_candidate_group("optimizer_update_compute"), 2);
+        assert_eq!(iteration_candidate_group("forward_device_span"), 2);
+        assert_eq!(iteration_candidate_group("loss_callback_span"), 1);
     }
 
     #[test]

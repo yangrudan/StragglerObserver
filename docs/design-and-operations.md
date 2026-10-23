@@ -731,7 +731,7 @@ rank 相对检测与作业影响采用以下组合：
 Analyzer 会为同一 `JOB_ID + iteration_id` 暂存 timing 和受影响 rank 条目，允许来自不同 Agent 的两类 TCP batch
 记录乱序到达。连续慢轮数达到门槛后，当前 iteration 默认等待 5 秒再通知，使对应 cohort
 有时间 finalize。timing/slowdown JSON 与钉钉正文都会携带当前连续数和要求值。
-条目不要求已经形成 NodeAlert；所有 ratio 大于 1 的样本都可进入分组 Top-K。前向/直接路径使用独立的 `iteration_forward_top_k`（默认 12），下游等待使用 `iteration_top_k`（默认 3），避免大的 `loss_callback_span` 把 rank 的前向/EP 证据挤出列表。同一 rank 可在两个组分别出现，以保留不同阶段的证据。每项携带
+条目不要求已经形成 NodeAlert；所有 ratio 大于 1 的样本都可进入分组 Top-K。前向/直接路径使用独立的 `iteration_forward_top_k`（默认 12），下游 loss 等待使用 `iteration_top_k`（默认 3），optimizer、device/iteration 同步等辅助证据使用 `iteration_auxiliary_top_k`（默认 3）。三组各自排序，避免辅助观测或 loss 等待挤掉前向/EP 线索。同一 rank 可在不同组分别出现，以保留阶段差异。每项携带
 `attribution_role`、`attribution_scope`，pairwise 模式额外携带 `pair_peer`。
 `high_confidence=true` 表示统计信号通过 peer/temporal/absolute/streak 门槛；
 它和解释度都不直接证明故障源。Analyzer 将采样点的单次额外耗时乘以
@@ -958,6 +958,7 @@ python -m megatron_straggler_patch.launcher \
 | `--required-slow-iterations` | 5 | 同一 JOB 严格连续慢 iteration 的告警门槛 |
 | `--iteration-top-k` | 3 | slowdown 告警最多携带的候选数 |
 | `--iteration-forward-top-k` | 12 | slowdown 告警最多携带的前向/直接路径 rank 数 |
+| `--iteration-auxiliary-top-k` | 3 | slowdown 告警最多携带的 optimizer/device 同步辅助 rank 数 |
 | `--suppressed-anomaly-log` | 未启用 | 被正常 iteration 门控抑制的 hook episode 独立 JSONL 路径 |
 | `--suppressed-anomaly-max-bytes` | 67108864 | 活跃 JSONL 的轮转上限（字节） |
 | `--suppressed-anomaly-retained-files` | 5 | 最多保留的轮转备份数 |
@@ -1237,4 +1238,4 @@ python python/tools/x1w_musa_probe.py
 
 短故障诊断使用 `straggler_iteration_diagnostic`，结构与 slowdown 相同，但不触发通知；
 `diagnostics_emitted` 与正式 `notifications_emitted` 分开统计。每轮关联等待后只输出一次。
-内部候选容量默认 256，通过 `--iteration-candidate-capacity` 调整；展示按前向/直接路径和下游等待分组，各组按不同 rank 取 Top-K。`forward_callback_span` 可参与自身历史分析和前向路径候选排序，但只有多个主计算 region 的自身退化证据才能把 rank 标为 `suspected_source`；`loss_callback_span` 只作为下游影响展示。
+内部候选容量默认 256，通过 `--iteration-candidate-capacity` 调整；展示分为前向/直接路径、下游 loss 等待、辅助/同步三组，各组按不同 rank 取 Top-K。`optimizer_update_compute` 不算前向证据，`forward_device_span` 不算 loss 等待证据。`forward_callback_span` 可参与自身历史分析和前向路径候选排序，但只有多个主计算 region 的自身退化证据才能把 rank 标为 `suspected_source`；`loss_callback_span` 只作为下游影响展示。
