@@ -761,6 +761,8 @@ slowdown JSON 输出 `signal_confidence_candidates`、`impact_confidence_candida
 `causal_confidence` 计数，仅作为机器级排查线索。钉钉最多输出 3 台不同主机，按残差绝对值与
 自适应阈值的比值排序；同一主机若出现在多个 PP，只保留得分最高的 PP 项。再与 rank 候选按
 主机合并，拓扑偏离机器优先展示，每台机器只摘要最强 rank 证据；原始 JSON 保留完整 rank 列表。
+没有拓扑偏离时，高置信的前向路径或直接计算证据优先于 loss callback 和同步等待候选；解释度只在
+证据类别相同时参与排序。
 
 未设置理论迭代时间、但设置了 overrun ratio 或 warmup 时，会安装计时 hook 并自动学习
 基线；三个 iteration 变量全空或配置非法时，hook 停用，NodeAlert 保持原来的直接通知

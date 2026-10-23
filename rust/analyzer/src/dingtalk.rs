@@ -600,14 +600,14 @@ fn build_iteration_payload(
         );
     } else if alert.impact_confidence_candidates == 0 {
         lines.push(format!(
-            "- 影响定位: rank 证据=`{}` 条；高解释度关联=`0`, 统计信号高置信度=`{}`, 最大单项解释度=`{:.2}%`；下方按机器聚合，拓扑残差优先，只展示 Top 3",
+            "- 影响定位: rank 证据=`{}` 条；高解释度关联=`0`, 统计信号高置信度=`{}`, 最大单项解释度=`{:.2}%`；下方按机器聚合，拓扑偏离及前向/直接计算优先于下游等待，只展示 Top 3",
             alert.candidates.len(),
             alert.signal_confidence_candidates,
             alert.max_candidate_explanation_ratio * 100.0,
         ));
     } else {
         lines.push(format!(
-            "- 影响定位: rank 证据=`{}` 条；高解释度关联=`{}`, 统计信号高置信度=`{}`, 最大单项解释度=`{:.2}%`；下方按机器聚合，拓扑残差优先，只展示 Top 3",
+            "- 影响定位: rank 证据=`{}` 条；高解释度关联=`{}`, 统计信号高置信度=`{}`, 最大单项解释度=`{:.2}%`；下方按机器聚合，拓扑偏离及前向/直接计算优先于下游等待，只展示 Top 3",
             alert.candidates.len(),
             alert.impact_confidence_candidates,
             alert.signal_confidence_candidates,
@@ -637,6 +637,41 @@ struct MachineCandidateSummary<'a> {
     host_ip: String,
     rank_candidates: Vec<&'a IterationCandidate>,
     topology: Option<&'a crate::TopologyResidualCandidate>,
+}
+
+fn is_primary_machine_evidence(candidate: &IterationCandidate) -> bool {
+    matches!(
+        candidate.attribution_scope,
+        "forward_path_ep_coupled" | "direct_compute_observation" | "direct_transfer_observation"
+    )
+}
+
+fn machine_evidence_tier(summary: &MachineCandidateSummary<'_>) -> u8 {
+    if summary.topology.is_some() {
+        return 5;
+    }
+    if summary
+        .rank_candidates
+        .iter()
+        .any(|candidate| candidate.high_confidence && is_primary_machine_evidence(candidate))
+    {
+        return 4;
+    }
+    if summary
+        .rank_candidates
+        .iter()
+        .any(|candidate| candidate.high_confidence)
+    {
+        return 3;
+    }
+    if summary
+        .rank_candidates
+        .iter()
+        .any(|candidate| is_primary_machine_evidence(candidate))
+    {
+        return 2;
+    }
+    u8::from(!summary.rank_candidates.is_empty())
 }
 
 fn top_machine_summaries(alert: &IterationSlowdownAlert) -> Vec<MachineCandidateSummary<'_>> {
@@ -671,17 +706,18 @@ fn top_machine_summaries(alert: &IterationSlowdownAlert) -> Vec<MachineCandidate
 
     let mut summaries: Vec<_> = by_host.into_values().collect();
     summaries.sort_by(|left, right| {
-        let rank_signal = |summary: &MachineCandidateSummary<'_>| {
-            summary
-                .rank_candidates
-                .iter()
-                .any(|candidate| candidate.high_confidence)
-        };
         let rank_impact = |summary: &MachineCandidateSummary<'_>| {
             summary
                 .rank_candidates
                 .iter()
                 .any(|candidate| candidate.impact_confidence)
+        };
+        let high_confidence_count = |summary: &MachineCandidateSummary<'_>| {
+            summary
+                .rank_candidates
+                .iter()
+                .filter(|candidate| candidate.high_confidence)
+                .count()
         };
         let max_explanation = |summary: &MachineCandidateSummary<'_>| {
             summary
@@ -691,10 +727,10 @@ fn top_machine_summaries(alert: &IterationSlowdownAlert) -> Vec<MachineCandidate
                 .max_by(f64::total_cmp)
                 .unwrap_or(0.0)
         };
-        right
-            .topology
-            .is_some()
-            .cmp(&left.topology.is_some())
+        machine_evidence_tier(right)
+            .cmp(&machine_evidence_tier(left))
+            .then_with(|| rank_impact(right).cmp(&rank_impact(left)))
+            .then_with(|| high_confidence_count(right).cmp(&high_confidence_count(left)))
             .then_with(|| {
                 right
                     .topology
@@ -705,8 +741,6 @@ fn top_machine_summaries(alert: &IterationSlowdownAlert) -> Vec<MachineCandidate
                             .map_or(0.0, |candidate| candidate.deviation_score),
                     )
             })
-            .then_with(|| rank_signal(right).cmp(&rank_signal(left)))
-            .then_with(|| rank_impact(right).cmp(&rank_impact(left)))
             .then_with(|| max_explanation(right).total_cmp(&max_explanation(left)))
             .then_with(|| left.hostname.cmp(&right.hostname))
     });
@@ -1202,9 +1236,9 @@ mod tests {
             ep_rank: node.ep_rank,
             expert_dp_rank: node.expert_dp_rank,
             attribution_role: "affected_rank",
-            attribution_scope: "direct_compute_observation",
+            attribution_scope: "forward_path_ep_coupled",
             pair_peer: node.pair_peer,
-            region: node.region,
+            region: "forward_callback_span".into(),
             window_id: node.window_id,
             elapsed_ms: node.elapsed_ms,
             work_units: node.work_units,
@@ -1232,6 +1266,14 @@ mod tests {
             vp_stage: node.vp_stage,
             call_index: node.call_index,
         };
+        let mut loss_candidate = candidate.clone();
+        loss_candidate.hostname = "loss-host".into();
+        loss_candidate.host_ip = "10.0.0.27".into();
+        loss_candidate.global_rank = 26;
+        loss_candidate.region = "loss_callback_span".into();
+        loss_candidate.attribution_scope = "downstream_sync_wait";
+        loss_candidate.explanation_ratio = 1.0151;
+        loss_candidate.projected_iteration_excess_ms = 22_500.0;
         let alert = IterationSlowdownAlert {
             schema_version: 1,
             event: "straggler_iteration_slowdown",
@@ -1243,12 +1285,12 @@ mod tests {
             overrun_threshold: 0.8,
             consecutive_slow_iterations: 3,
             required_slow_iterations: 3,
-            signal_confidence_candidates: 1,
-            high_confidence_candidates: 1,
+            signal_confidence_candidates: 2,
+            high_confidence_candidates: 2,
             causal_confidence_candidates: 0,
-            impact_confidence_candidates: 1,
-            max_candidate_explanation_ratio: 0.49,
-            candidates: vec![candidate],
+            impact_confidence_candidates: 2,
+            max_candidate_explanation_ratio: 1.0151,
+            candidates: vec![candidate, loss_candidate],
             topology_residual_candidates: Vec::new(),
         };
         let notification = DingTalkNotification::Iteration(Box::new(alert));
@@ -1258,6 +1300,7 @@ mod tests {
         assert!(payload.markdown.text.contains("连续慢迭代: `3/3`"));
         assert!(payload.markdown.text.contains("#### 前 3 名机器级排查候选"));
         assert!(payload.markdown.text.contains("机器 #1：`train-02`"));
+        assert!(payload.markdown.text.contains("机器 #2：`loss-host`"));
         assert!(payload
             .markdown
             .text
@@ -1265,7 +1308,7 @@ mod tests {
         assert!(payload
             .markdown
             .text
-            .contains("global10 / local_expert_compute"));
+            .contains("global10 / forward_callback_span"));
         assert!(payload
             .markdown
             .text
