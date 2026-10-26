@@ -11,6 +11,7 @@ use straggler_protocol::NodeAlert;
 use tokio::sync::mpsc;
 use tokio::time;
 
+use crate::charts::ChartPublisher;
 use crate::{IterationCandidate, IterationSlowdownAlert};
 
 pub(crate) const WEBHOOK_ENV: &str = "STRAGGLER_DINGTALK_WEBHOOK";
@@ -59,6 +60,7 @@ pub(crate) struct DingTalkCountersSnapshot {
 
 pub(crate) struct DingTalkNotifier {
     sender: Option<mpsc::Sender<QueuedNotification>>,
+    charts_enabled: bool,
     counters: Arc<DingTalkCounters>,
     cooldown: Duration,
     cooldown_state: Arc<Mutex<CooldownState>>,
@@ -92,12 +94,15 @@ impl DingTalkNotifier {
         let counters = Arc::new(DingTalkCounters::default());
         let cooldown_state = Arc::new(Mutex::new(CooldownState::new()));
         let (sender, receiver) = mpsc::channel(QUEUE_CAPACITY);
+        let chart_publisher = ChartPublisher::from_env()?;
+        let charts_enabled = chart_publisher.is_some();
         tokio::spawn(run_worker(
             client,
             webhook,
             receiver,
             Arc::clone(&counters),
             Arc::clone(&cooldown_state),
+            chart_publisher,
         ));
         eprintln!(
             "straggler-analyzer dingtalk_enabled=true cooldown_seconds={} queue_capacity={} delivery_retry_initial_seconds={} delivery_retry_max_seconds={}",
@@ -108,6 +113,7 @@ impl DingTalkNotifier {
         );
         Ok(Self {
             sender: Some(sender),
+            charts_enabled,
             counters,
             cooldown,
             cooldown_state,
@@ -117,6 +123,7 @@ impl DingTalkNotifier {
     pub(crate) fn disabled() -> Self {
         Self {
             sender: None,
+            charts_enabled: false,
             counters: Arc::new(DingTalkCounters::default()),
             cooldown: Duration::ZERO,
             cooldown_state: Arc::new(Mutex::new(CooldownState::new())),
@@ -125,6 +132,10 @@ impl DingTalkNotifier {
 
     pub(crate) fn enabled(&self) -> bool {
         self.sender.is_some()
+    }
+
+    pub(crate) fn charts_enabled(&self) -> bool {
+        self.enabled() && self.charts_enabled
     }
 
     pub(crate) fn enqueue(&self, alert: &NodeAlert) {
@@ -367,6 +378,7 @@ async fn run_worker(
     receiver: mpsc::Receiver<QueuedNotification>,
     counters: Arc<DingTalkCounters>,
     cooldown_state: Arc<Mutex<CooldownState>>,
+    chart_publisher: Option<ChartPublisher>,
 ) {
     run_worker_with_policy(
         client,
@@ -379,6 +391,7 @@ async fn run_worker(
             initial_delay: DELIVERY_RETRY_INITIAL_DELAY,
             max_delay: DELIVERY_RETRY_MAX_DELAY,
         },
+        chart_publisher,
     )
     .await;
 }
@@ -390,9 +403,11 @@ async fn run_worker_with_policy(
     counters: Arc<DingTalkCounters>,
     cooldown_state: Arc<Mutex<CooldownState>>,
     retry_policy: DeliveryRetryPolicy<'_>,
+    chart_publisher: Option<ChartPublisher>,
 ) {
     while let Some(queued) = receiver.recv().await {
-        let payload = build_payload(&queued.notification);
+        let mut payload = build_payload(&queued.notification);
+        append_chart(&mut payload, &queued.notification, chart_publisher.as_ref()).await;
         let mut failed_rounds = 0_u64;
         let mut retry_delay = retry_policy.initial_delay;
         loop {
@@ -441,6 +456,45 @@ async fn run_worker_with_policy(
                         .min(retry_policy.max_delay.max(retry_policy.initial_delay));
                 }
             }
+        }
+    }
+}
+
+async fn append_chart(
+    payload: &mut DingTalkPayload,
+    notification: &DingTalkNotification,
+    publisher: Option<&ChartPublisher>,
+) {
+    let (Some(publisher), DingTalkNotification::Iteration(alert)) = (publisher, notification)
+    else {
+        return;
+    };
+    let Some(snapshot) = alert.chart.clone() else {
+        payload
+            .markdown
+            .text
+            .push_str("\n\n- 本轮缺少可用的前向采样，未生成 rank 对比图。");
+        return;
+    };
+    let publisher = publisher.clone();
+    let job_id = alert.job_id.clone();
+    let iteration_id = alert.iteration_id;
+    let result =
+        tokio::task::spawn_blocking(move || publisher.publish(&job_id, iteration_id, &snapshot))
+            .await;
+    match result {
+        Ok(Ok(markdown)) => {
+            payload.markdown.text.push_str("\n\n");
+            payload.markdown.text.push_str(&markdown);
+        }
+        error => {
+            eprintln!(
+                "straggler-analyzer dingtalk_chart_failed {} reason={error:?}",
+                notification.failure_context()
+            );
+            payload.markdown.text.push_str(
+                "\n\n- rank 对比图生成失败，文字告警正常发送，请检查 Analyzer 图表日志。",
+            );
         }
     }
 }
@@ -1023,12 +1077,89 @@ mod tests {
         (
             DingTalkNotifier {
                 sender: Some(sender),
+                charts_enabled: false,
                 counters: Arc::new(DingTalkCounters::default()),
                 cooldown,
                 cooldown_state: Arc::new(Mutex::new(CooldownState::new())),
             },
             receiver,
         )
+    }
+
+    #[tokio::test]
+    async fn iteration_chart_is_appended_and_render_failure_preserves_text_alert() {
+        let notification = DingTalkNotification::Iteration(Box::new(IterationSlowdownAlert {
+            schema_version: 1,
+            event: "straggler_iteration_slowdown",
+            job_id: "chart-job".into(),
+            iteration_id: 208,
+            actual_iteration_ms: 184_216.0,
+            expected_iteration_ms: 32_510.0,
+            overrun_ratio: 4.66,
+            overrun_threshold: 0.2,
+            consecutive_slow_iterations: 5,
+            required_slow_iterations: 5,
+            signal_confidence_candidates: 0,
+            high_confidence_candidates: 0,
+            impact_confidence_candidates: 0,
+            causal_confidence_candidates: 0,
+            max_candidate_explanation_ratio: 0.0,
+            candidates: Vec::new(),
+            topology_residual_candidates: Vec::new(),
+            chart: Some(crate::charts::ChartSnapshot {
+                points: vec![crate::charts::ChartPoint {
+                    rank: 50,
+                    hostname: "host".into(),
+                    pp: 1,
+                    elapsed_ms: 932.3,
+                    baseline_ms: Some(85.0),
+                }],
+                baseline_iterations: vec![200, 201, 202, 203],
+                truncated: false,
+            }),
+        }));
+        let directory = std::env::temp_dir().join(format!(
+            "straggler-notifier-chart-test-{}",
+            std::process::id()
+        ));
+        let mut publisher = ChartPublisher {
+            directory: directory.clone(),
+            base_url: Some(Url::parse("https://images.example.test/charts/").unwrap()),
+        };
+        let mut payload = build_payload_with_output_dir(&notification, Some("/train/output"));
+        append_chart(&mut payload, &notification, Some(&publisher)).await;
+        assert!(payload
+            .markdown
+            .text
+            .contains("![各 rank 前向耗时对比 1](https://images.example.test/charts/"));
+        assert!(
+            payload.markdown.text.find("OUTPUT_DIR").unwrap()
+                < payload.markdown.text.find("![各 rank").unwrap()
+        );
+
+        // A Webhook-only deployment saves a real chart and states the missing mapping.
+        publisher.base_url = None;
+        let mut local_payload = build_payload_with_output_dir(&notification, None);
+        append_chart(&mut local_payload, &notification, Some(&publisher)).await;
+        assert!(local_payload
+            .markdown
+            .text
+            .contains("图表文件（Analyzer 所在服务器）"));
+        assert!(local_payload
+            .markdown
+            .text
+            .contains(&directory.display().to_string()));
+        assert!(!local_payload.markdown.text.contains("!["));
+
+        let blocked = directory.join("not-a-directory");
+        std::fs::write(&blocked, "test").unwrap();
+        publisher.directory = blocked;
+        let mut fallback = build_payload_with_output_dir(&notification, None);
+        let original = fallback.markdown.text.clone();
+        append_chart(&mut fallback, &notification, Some(&publisher)).await;
+        assert!(fallback.markdown.text.starts_with(&original));
+        assert!(fallback.markdown.text.contains("文字告警正常发送"));
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
@@ -1159,6 +1290,7 @@ mod tests {
                     initial_delay: Duration::from_millis(1),
                     max_delay: Duration::from_millis(1),
                 },
+                None,
             ),
         )
         .await
@@ -1292,6 +1424,7 @@ mod tests {
             max_candidate_explanation_ratio: 1.0151,
             candidates: vec![candidate, loss_candidate],
             topology_residual_candidates: Vec::new(),
+            chart: None,
         };
         let notification = DingTalkNotification::Iteration(Box::new(alert));
         let payload = build_payload_with_output_dir(&notification, None);
@@ -1384,6 +1517,7 @@ mod tests {
             impact_confidence_candidates: 0,
             max_candidate_explanation_ratio: 0.000_004_878,
             candidates: vec![candidate],
+            chart: None,
             topology_residual_candidates: vec![crate::TopologyResidualCandidate {
                 hostname: "host-2".into(),
                 host_ip: "10.0.2.1".into(),

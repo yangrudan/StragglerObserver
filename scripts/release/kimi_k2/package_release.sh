@@ -103,6 +103,7 @@ find "$release_root/python" -type d \( -name __pycache__ -o -name '*.egg-info' \
 install -m 0644 -- "$ROOT/python/pyproject.toml" "$release_root/python/"
 install -m 0755 -- "$ROOT/rust/target/release/straggler-analyzer" "$release_root/rust/"
 install -m 0755 -- "$ROOT/rust/target/release/straggler-node-agent" "$release_root/rust/"
+install -m 0644 -- "$ROOT/rust/analyzer/assets/FONT-LICENSE.txt" "$release_root/rust/CHART-FONT-LICENSE.txt"
 install -m 0755 -- \
   "$ROOT/scripts/release/kimi_k2/source_kimi_k2_straggler.sh" \
   "$ROOT/scripts/release/kimi_k2/install-straggler-observer.sh" \
@@ -130,6 +131,7 @@ for required_path in \
   straggler-observer/python/pyproject.toml \
   straggler-observer/rust/straggler-analyzer \
   straggler-observer/rust/straggler-node-agent \
+  straggler-observer/rust/CHART-FONT-LICENSE.txt \
   straggler-observer/scripts/install-straggler-observer.sh \
   straggler-observer/scripts/bin/torchrun; do
   grep -Fxq "$required_path" <<<"$listing" || fail "archive is missing $required_path"

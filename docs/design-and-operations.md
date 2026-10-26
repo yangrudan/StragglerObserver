@@ -580,7 +580,10 @@ signal/impact 置信度。单项 NodeAlert 分为受影响 rank 与 pair peer �
 median/MAD cohort 没有唯一 pair，因此 `pair_peer` 为空或省略，并在钉钉中显示“无固定 pair”。
 `host_ip` 由 Analyzer 以 TCP 对端地址覆盖填充；它是
 Analyzer 实际观察到的源 IP，在 NAT 或代理环境下不保证等于物理机管理 IP。
-正文不使用表格、图片或 emoji 箭头，保证不同钉钉客户端都能直接阅读、搜索和复制。
+正文保留可直接阅读、搜索和复制的纵向文字；慢迭代消息末尾可附动态 rank 前向耗时
+柱状图。图表使用全部已收到的原始前向采样，不受文字机器 Top 3 或 rank 候选 Top-K
+截断。正常对照仅来自此前最近 4 个正常迭代；按 PP 动态选取变化明显的阶段，并保留
+阶段内较正常的 rank 作为对照，不将图表差异解释为因果证明。
 
 ### 设备计算退化融合
 
@@ -1074,6 +1077,17 @@ Analyzer 每次输出 straggler_analyzer_stats 时会 best-effort 读取 Linux /
 - 告警关联的 MUSA/GPU 频率、温度、功耗、ECC、PCIe 与 NUMA 数据。
 
 ### 17.1 钉钉通知
+
+慢迭代通知默认在后台生成 PNG 柱状图，使用 Rust 渲染和内嵌中文字体。
+发布启动器默认将图片写在 `analyzer.log` 同一目录；直接重定向输出时也自动检测日志
+目录。`STRAGGLER_DINGTALK_CHART_DIR` 可覆盖保存位置；无法检测日志目录时回退到
+`$OUTPUT_DIR/straggler-charts`，否则 `./straggler-charts`。消息末尾列出每张图的服务器
+绝对路径。可选的 `STRAGGLER_DINGTALK_CHART_BASE_URL` 指定目录的 HTTP(S) 图片
+服务地址。Webhook 本身不能上传本地 PNG；未提供图片地址时正常保存图片并发送路径，
+配置地址后额外附 Markdown 图片。服务器文件路径在钉钉里仅显示为文字。
+设置 `STRAGGLER_DINGTALK_CHART_ENABLED=false` 可关闭图表和对应缓存。
+图表只在通过冷却和入队后绘制；绘图失败继续发送文字，图片文件最多保留 128 张。
+数据缓存有独立的作业、待关联迭代、rank 和调用样本上限，并跟随作业 TTL 清理。
 
 在 Analyzer 进程环境中设置 `STRAGGLER_DINGTALK_WEBHOOK` 即可启用钉钉自定义机器人
 通知；未设置或为空时保持关闭。Webhook 是密钥，应通过 Kubernetes Secret、Slurm

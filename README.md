@@ -584,6 +584,42 @@ export STRAGGLER_DINGTALK_COOLDOWN_SECONDS=300
 /opt/straggler/bin/straggler-analyzer [ANALYZER ARGS ...]
 ```
 
+慢迭代消息末尾默认生成 rank 前向耗时柱状图。图表使用独立保留的
+`forward_callback_span` 原始采样，不受机器 Top 3 或 rank 候选 Top-K 截断；正常对照是
+同 rank、同机器、同布局此前最近 4 个正常迭代的中位数，故障期间冻结基线。
+同一迭代多个采样回调先取中位数；缺少正常历史时只画本轮值并明确提示。
+按自身历史变化同时达到 25 ms 和 20% 来选择需要展示的 PP，保留这些 PP 内的正常
+rank 作为对照；没有明显变化或历史不足时展示现有 PP。这是图表展示规则，不改变告警
+阈值、机器排名或故障源判定。每张图最多两栏、每栏 32 个 rank，超过时自动分页，
+最多 8 张；图中注明实际展示与采样 rank 数，达到采样容量时提示。
+
+使用发布包启动时，图片默认直接保存在 `analyzer.log` 同一目录，钉钉消息末尾列出
+每一张 PNG 的绝对路径，无需额外设置图片目录或网址。例如：
+
+```text
+/path/to/straggler-logs/JOB/TIMESTAMP/analyzer.log
+/path/to/straggler-logs/JOB/TIMESTAMP/straggler-chart-...-iteration-208-1.png
+```
+
+直接启动 Analyzer 并将标准输出或错误输出重定向到日志文件时，也会自动检测该文件
+所在目录；输出经 `tee` 等管道转发、无法检测日志文件时，回退到
+`$OUTPUT_DIR/straggler-charts`（未设 `OUTPUT_DIR` 时为 `./straggler-charts`）。
+可用 `STRAGGLER_DINGTALK_CHART_DIR` 覆盖保存位置，或设置
+`STRAGGLER_DINGTALK_CHART_ENABLED=false` 关闭图表。目录最多保留 128 张本功能
+生成的 PNG，清理不会删除 `analyzer.log` 或其他文件。
+
+消息中的服务器路径是文件位置，钉钉不会将它直接展开成图片。若以后希望在群中直接
+看图，再配置 `STRAGGLER_DINGTALK_CHART_BASE_URL` 为图片目录对应的 HTTP(S)
+服务地址；只有 Webhook 无法上传本地 PNG。这个选项不启动图片服务器，也不上传到
+第三方。不设置它也可正常生成图片和发送完整路径。
+
+绘图由通知 worker 的 blocking 线程执行，使用 Rust 渲染器和内嵌的精简中文字体，
+无需在线上安装 Python、Matplotlib 或系统字体。只有接纳入队的告警才绘图，冷却期间
+不重复绘图；失败时记录原因并继续发送文字告警。图表缓存最多 4 个作业，每个作业
+保留 4 个待关联迭代及 4 个正常迭代，每轮最多 4096 个 rank、每 rank 最多 4 个不同
+调用样本，按作业 TTL 清理。图表只覆盖已收到的采样，不能代表没有到达 Analyzer 的
+rank；无前向采样时消息明确说明无法生成图表。
+
 未设置或设置为空时不启用钉钉通知。未配置理论迭代时间的旧任务保持原行为，满足
 rank 检测条件的 `NodeAlert` 直接通知。配置理论迭代时间后，rank 检测变为辅助定位：
 

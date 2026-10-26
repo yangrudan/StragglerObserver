@@ -14,6 +14,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, Semaphore};
 use tokio::time;
 
+mod charts;
 mod dingtalk;
 mod rotating_jsonl;
 
@@ -683,6 +684,8 @@ pub(crate) struct IterationSlowdownAlert {
     max_candidate_explanation_ratio: f64,
     pub(crate) candidates: Vec<IterationCandidate>,
     pub(crate) topology_residual_candidates: Vec<TopologyResidualCandidate>,
+    #[serde(skip)]
+    pub(crate) chart: Option<charts::ChartSnapshot>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -1311,6 +1314,7 @@ enum TimingObservation {
 #[derive(Default)]
 struct IterationGate {
     states: HashMap<IterationKey, IterationState>,
+    charts: charts::ChartStore,
     suppressed_log: RotatingJsonl,
     slow_streaks: HashMap<String, SlowIterationStreak>,
     stats: IterationGateStats,
@@ -1637,6 +1641,32 @@ impl IterationGate {
     }
 
     fn flush_due(&mut self, now: Instant, dingtalk: &DingTalkNotifier, args: &Args) {
+        // Freeze the last healthy baselines before building this alert. Timings and
+        // rank metrics may arrive in either order, so use the same correlation wait.
+        let mut chart_due: Vec<_> = if self.charts.is_empty() {
+            Vec::new()
+        } else {
+            self.states
+                .iter()
+                .filter_map(|(key, state)| {
+                    let timing = state.timing.as_ref()?;
+                    (now.saturating_duration_since(timing.received_at)
+                        >= Duration::from_millis(args.iteration_correlation_wait_ms))
+                    .then(|| (key.clone(), timing.slow))
+                })
+                .collect()
+        };
+        chart_due.sort_by(|(left, _), (right, _)| {
+            left.job_id
+                .cmp(&right.job_id)
+                .then_with(|| left.iteration_id.cmp(&right.iteration_id))
+        });
+        let mut chart_snapshots = HashMap::new();
+        for (key, slow) in chart_due {
+            if let Some(snapshot) = self.charts.finish(&key.job_id, key.iteration_id, slow) {
+                chart_snapshots.insert(key, snapshot);
+            }
+        }
         let wait = Duration::from_millis(args.iteration_correlation_wait_ms);
         let suppressed_ready: Vec<_> = self
             .states
@@ -1751,6 +1781,7 @@ impl IterationGate {
                 max_candidate_explanation_ratio,
                 candidates,
                 topology_residual_candidates,
+                chart: chart_snapshots.remove(&key),
             };
             if let Ok(line) = serde_json::to_string(&alert) {
                 println!("{line}");
@@ -1781,6 +1812,8 @@ impl IterationGate {
     }
 
     fn gc(&mut self, now: Instant, resources: &mut ResourceCounters, args: &Args) {
+        self.charts
+            .gc(now, Duration::from_millis(args.job_idle_ttl_ms));
         let before = self.states.len();
         self.states.retain(|_, state| {
             now.saturating_duration_since(state.last_seen)
@@ -1792,6 +1825,7 @@ impl IterationGate {
     }
 
     fn remove_jobs(&mut self, jobs: &HashSet<String>) {
+        self.charts.remove_jobs(jobs);
         self.states.retain(|key, _| !jobs.contains(&key.job_id));
         self.slow_streaks.retain(|job_id, _| !jobs.contains(job_id));
     }
@@ -3502,6 +3536,9 @@ async fn main() -> Result<()> {
                         }
                     }
                     let now = Instant::now();
+                    if dingtalk.charts_enabled() {
+                        iteration_gate.charts.observe(&record, now);
+                    }
                     if record.is_iteration_timing() {
                         let job_id = record.job_id.clone();
                         let iteration_id = record.iteration_id;
