@@ -158,6 +158,14 @@ call_index       = 0
 
 ## 6. 默认采样区域
 
+运行时 hook 的异常隔离由 `safety.py` 统一实现。观测代码在受保护的准备/收尾区执行，
+训练原函数在保护区之外调用一次。上下文退出异常不会替换训练原始异常，上下文返回
+`True` 也不能吞掉训练异常。观测内部错误停用该组件并限频记录组件名和错误类型，
+不重试训练。detector facade 和 launcher 启动诊断也遵守这个边界。
+optimizer H2D 的 Event 使用原有 copy stream，不增加等待依赖；注册失败撤销观测自身
+回调，不能撤销时保留停用的空回调，训练原有 copy 回调保持有效。checkpoint 的字节
+统计只遍历普通 list/tuple，generator 等输入留给原函数消费。
+
 | Hook | Region | work_units | 要求 execution context | 说明 |
 | --- | --- | ---: | --- | --- |
 | 完整 `train_step` 当前设备流 | `iteration_device_span` | 0 | 显式 iteration context | 每轮一个 Event 包络，发现 kernel 间排队/外部设备争用；不等同于具体算子 |

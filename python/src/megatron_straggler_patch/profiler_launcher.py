@@ -12,6 +12,7 @@ from pathlib import Path
 
 from .diagnostics import emit_capability_report
 from .patch import install
+from .safety import install_observer
 
 
 def _trace_dir() -> Path:
@@ -37,8 +38,7 @@ def main() -> None:
     sys.argv[0] = script
     sys.path.insert(0, str(Path(script).parent))
 
-    hook_results = install()
-    emit_capability_report(hook_results, adapter="generic-profiler")
+    install_observer(install, emit_capability_report, adapter="generic-profiler")
 
     import torch
     from torch.profiler import ProfilerActivity, profile

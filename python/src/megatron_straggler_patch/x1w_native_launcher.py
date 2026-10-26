@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 from .diagnostics import emit_capability_report
+from .safety import install_observer
 
 
 def _install_native_megatron_compatibility() -> None:
@@ -41,10 +42,7 @@ def _install_native_megatron_compatibility() -> None:
 
 def main() -> None:
     if len(sys.argv) < 2:
-        raise SystemExit(
-            "usage: python -m megatron_straggler_patch.x1w_native_launcher "
-            "SCRIPT [ARGS ...]"
-        )
+        raise SystemExit("usage: python -m megatron_straggler_patch.x1w_native_launcher " "SCRIPT [ARGS ...]")
 
     script = str(Path(sys.argv[1]).resolve())
     sys.argv = sys.argv[1:]
@@ -57,8 +55,7 @@ def main() -> None:
     # repaired to the observer detector rather than being overwritten again.
     from .platforms.x1w_musa import install
 
-    hook_results = install()
-    emit_capability_report(hook_results, adapter="x1w_musa_native")
+    install_observer(install, emit_capability_report, adapter="x1w_musa_native")
     runpy.run_path(script, run_name="__main__")
 
 

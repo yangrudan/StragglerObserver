@@ -18,6 +18,7 @@ from .execution import current_execution
 from .iteration import IterationTimingConfig
 from .protocol import ITERATION_WALL_TIME_REGION, MetricRecord, Topology
 from .sink import MetricSink
+from .safety import ObservationGuard
 
 logger = logging.getLogger(__name__)
 
@@ -352,11 +353,17 @@ class AsyncEventSampler:
             return {region: dict(sorted(counters.items())) for region, counters in sorted(self._region_stats.items())}
 
     def _run(self) -> None:
-        while True:
-            self._wake.get()
-            if self._stop.is_set():
-                return
-            self._query_previous_windows()
+        guard = ObservationGuard("event_exporter")
+        try:
+            while True:
+                self._wake.get()
+                if self._stop.is_set():
+                    return
+                self._query_previous_windows()
+        except Exception as error:
+            self.enabled = False
+            self.query_failures += 1
+            guard.fail(error)
 
     def close(self, timeout_s: float = 0.2) -> None:
         """Stop the exporter without synchronizing pending device work."""

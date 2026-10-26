@@ -15,6 +15,7 @@ from .iteration import IterationTimingConfig
 from .protocol import Topology
 from .sampler import ActiveSample, AsyncEventSampler, SamplingTicket
 from .sink import UnixDatagramSink
+from .safety import ObservationGuard, observation_context, observer_method
 
 logger = logging.getLogger(__name__)
 
@@ -56,7 +57,7 @@ class StragglerDetector:
     def __init__(self) -> None:
         if getattr(self, "_initialized", False):
             return
-        self._initialized = True
+        self._observation_guard = ObservationGuard("detector")
         self._configured = False
         self._enabled = False
         self.world = 0
@@ -71,7 +72,9 @@ class StragglerDetector:
         # Preserve attributes callers may invoke directly.
         self.start = self.start_method
         self.stop = self.stop_method
+        self._initialized = True
 
+    @observer_method()
     def configure(
         self,
         world: int,
@@ -117,7 +120,7 @@ class StragglerDetector:
 
     @property
     def enabled(self) -> bool:
-        return self._enabled
+        return self._enabled and not self._observation_guard.disabled
 
     @property
     def configured(self) -> bool:
@@ -162,28 +165,32 @@ class StragglerDetector:
         if self._sampler is not None:
             self._sampler.enabled = False
 
+    @observer_method()
     def claim_region(self, region: str, *, require_execution_context: bool = False) -> SamplingTicket | None:
         if not self._enabled or self._sampler is None:
             return None
         return self._sampler.claim(region, require_execution_context=require_execution_context)
 
     def measure_claimed(self, ticket: SamplingTicket, work_units: int = 0):
-        if not self._enabled or self._sampler is None:
+        if not self.enabled or self._sampler is None:
             return contextlib.nullcontext()
-        return self._sampler.measure(ticket, work_units)
+        return observation_context(self._observation_guard, lambda: self._sampler.measure(ticket, work_units))
 
+    @observer_method()
     def start_claimed(self, ticket: SamplingTicket) -> ActiveSample | None:
         """Record a claimed sample's start Event on the caller's current stream."""
         if not self._enabled or self._sampler is None:
             return None
         return self._sampler.start(ticket)
 
+    @observer_method(cleanup=True)
     def finish_claimed(self, active: ActiveSample, work_units: int = 0) -> None:
         """Record a split sample's stop Event on the caller's current stream."""
         if not self._enabled or self._sampler is None:
             return
         self._sampler.finish(active, work_units)
 
+    @observer_method()
     def start_iteration_device_span(self, iteration_id: int) -> ActiveSample | None:
         """Start a full-iteration device Event span with explicit iteration metadata."""
         if not self._enabled or self._sampler is None or iteration_id < 0:
@@ -197,6 +204,7 @@ class StragglerDetector:
             ticket = self.claim_region("iteration_device_span", require_execution_context=True)
         return self.start_claimed(ticket) if ticket is not None else None
 
+    @observer_method(cleanup=True)
     def finish_iteration_device_span(self, active: ActiveSample | None) -> None:
         """Finish a previously started full-iteration device Event span."""
         if active is not None:
@@ -220,6 +228,7 @@ class StragglerDetector:
                 regions=self._sampler.stats_snapshot(),
             )
 
+    @observer_method(default=False)
     def advance_iteration(self, iteration_id: int) -> bool:
         """Advance sampling exactly once after each successful train iteration."""
         if not self._enabled or self._sampler is None or iteration_id < 0:
@@ -232,6 +241,7 @@ class StragglerDetector:
         self._emit_periodic_stats()
         return True
 
+    @observer_method(default=False)
     def report(self, total_flops: float = 0.0, log_interval: int = 0) -> bool:
         del total_flops, log_interval
         if self._sampler is not None:
@@ -245,14 +255,12 @@ class StragglerDetector:
         # No collective and no rank-0 aggregation.
         return False
 
+    @observer_method(default=False)
     def report_iteration(self, iteration_id: int, elapsed_ms: float) -> bool:
         """Export one complete iteration duration from global rank zero."""
         if not self._enabled or self.rank != 0 or self._sampler is None:
             return False
-        try:
-            return self._sampler.report_iteration(int(iteration_id), float(elapsed_ms))
-        except Exception:
-            return False
+        return self._sampler.report_iteration(int(iteration_id), float(elapsed_ms))
 
     def reset(self) -> None:
         return None
@@ -263,6 +271,7 @@ class StragglerDetector:
     def null_method(self) -> None:
         return None
 
+    @observer_method()
     def start_method(self) -> None:
         # Existing context covers model(...), including communication, so it is
         # intentionally disabled unless explicitly opted in.
@@ -273,6 +282,7 @@ class StragglerDetector:
         self._local.compat_context = ctx
         ctx.__enter__()
 
+    @observer_method(cleanup=True)
     def stop_method(self) -> None:
         ctx = getattr(self._local, "compat_context", None)
         if ctx is not None:
@@ -280,17 +290,18 @@ class StragglerDetector:
             ctx.__exit__(None, None, None)
 
     def __call__(self, bdata: bool = False) -> StragglerDetector:
-        self.bdata = bool(bdata)
+        self.bdata = self._observation_guard.call(bool, bdata, default=False)
         return self
 
     def __enter__(self) -> StragglerDetector:
-        self.start()
+        self._observation_guard.call(self.start)
         return self
 
     def __exit__(self, ex_type, ex_val, ex_tb) -> bool:
-        self.stop()
+        self._observation_guard.call(self.stop, force=True)
         return False
 
+    @observer_method(cleanup=True)
     def close(self) -> None:
         if self._sampler is not None:
             self._sampler.close()

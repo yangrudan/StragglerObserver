@@ -648,6 +648,16 @@ Analyzer 重启不会恢复内存队列，队列满时尚未接纳的新通知�
 
 ## 性能与失效边界
 
+- Python hook 将观测准备、上下文进入/退出和观测收尾与原训练调用分开。
+  观测内部 `Exception` 会停用对应观测路径，并最多记录一次组件错误类型；日志输出本身
+  失败也不会抛回训练。原 forward、loss、optimizer 和 train_step 每次调用只执行一次，
+  不因观测失败重试，返回值正常返回；原训练异常及退出信号不被观测上下文吞掉或替换。
+  覆盖采样申请、Event 收尾、窗口推进、detector 初始化、启动诊断与 MUSA 原有同步点
+  后的计时。后台 exporter 意外失败时停止采样并计入 `query_failures`。
+- optimizer H2D 观测只向已有 copy stream 记录 Event，不新增 `wait_stream` 或设备同步。
+  观测回调部分注册失败时撤销自身已注册回调，保留训练原有 copy 回调；第三方 optimizer
+  无法移除回调时，该观测回调停用为空操作。checkpoint 字节统计不消费训练的 generator
+  输入。观测初始化失败会尽量恢复原有 detector/stimer 绑定。
 - 每个 region 每个 log window 最多采一次；提高
   `MCORE_STRAGGLER_SAMPLE_EVERY_WINDOWS` 可进一步降采样，轮转使用实际采样序号，
   不会因为降采样步长和 micro-batch 数有公约数而永久漏掉某些 micro-batch。

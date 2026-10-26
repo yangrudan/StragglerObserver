@@ -199,7 +199,6 @@ class TestX1WMusaAdapter(unittest.TestCase):
             [call[0] for call in calls],
             [
                 "claim",
-                "wait",
                 "enter",
                 "start",
                 "exit",
