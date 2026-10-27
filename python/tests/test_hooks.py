@@ -4,6 +4,7 @@ import unittest
 from contextlib import nullcontext
 from unittest.mock import MagicMock, patch
 
+from megatron_straggler_patch.execution import current_execution
 from megatron_straggler_patch.hooks import (
     ATTENTION_CORE_HOOKS,
     DEFAULT_HOOKS,
@@ -52,6 +53,54 @@ class TestHooks(unittest.TestCase):
         self.assertEqual(len(matches), 2)
         self.assertTrue(all(not spec.require_execution_context for spec in matches))
         self.assertTrue(all(spec.work_units == "zero" for spec in matches))
+        self.assertTrue(all(spec.wrap_iteration_context for spec in matches))
+
+    def test_wrap_iteration_context_publishes_iteration_id_for_optimizer_style_hooks(self):
+        # optimizer_update_compute/optimizer_d2h run outside forward_step's
+        # execution_scope, so without wrap_iteration_context sampler.claim()
+        # stamps their records with iteration_id=-1 and the analyzer's
+        # iteration-level candidate gate silently drops them regardless of
+        # how severe the slowdown is. Verify the synthetic scope now
+        # publishes the real current iteration.
+        module = types.ModuleType("_straggler_optimizer_fixture")
+
+        class Optimizer:
+            def step_with_ready_grads(self):
+                return "stepped"
+
+        module.Optimizer = Optimizer
+        sys.modules[module.__name__] = module
+
+        captured = {}
+
+        class FakeDetector:
+            def claim_region(self, region, *, require_execution_context):
+                context = current_execution()
+                captured["region"] = region
+                captured["require_execution_context"] = require_execution_context
+                captured["iteration_id"] = context.iteration_id if context is not None else None
+                return None
+
+        try:
+            spec = HookSpec(
+                f"{module.__name__}:Optimizer.step_with_ready_grads",
+                "optimizer_update_compute",
+                "zero",
+                require_execution_context=False,
+                wrap_iteration_context=True,
+            )
+            with patch("megatron_straggler_patch.hooks.get_detector", return_value=FakeDetector()), patch(
+                "megatron_straggler_patch.hooks._current_iteration", return_value=7
+            ):
+                self.assertTrue(install_hook(spec))
+                self.assertEqual(Optimizer().step_with_ready_grads(), "stepped")
+        finally:
+            sys.modules.pop(module.__name__, None)
+
+        self.assertEqual(captured["region"], "optimizer_update_compute")
+        self.assertFalse(captured["require_execution_context"])
+        self.assertEqual(captured["iteration_id"], 7)
+        self.assertIsNone(current_execution())
 
     def test_attention_hook_measures_nested_implementations_once(self):
         import megatron_straggler_patch.hooks as hooks

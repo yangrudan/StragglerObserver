@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -11,6 +11,7 @@ use straggler_protocol::NodeAlert;
 use tokio::sync::mpsc;
 use tokio::time;
 
+use crate::charts::ChartPublisher;
 use crate::{IterationCandidate, IterationSlowdownAlert};
 
 pub(crate) const WEBHOOK_ENV: &str = "STRAGGLER_DINGTALK_WEBHOOK";
@@ -59,6 +60,7 @@ pub(crate) struct DingTalkCountersSnapshot {
 
 pub(crate) struct DingTalkNotifier {
     sender: Option<mpsc::Sender<QueuedNotification>>,
+    charts_enabled: bool,
     counters: Arc<DingTalkCounters>,
     cooldown: Duration,
     cooldown_state: Arc<Mutex<CooldownState>>,
@@ -92,12 +94,15 @@ impl DingTalkNotifier {
         let counters = Arc::new(DingTalkCounters::default());
         let cooldown_state = Arc::new(Mutex::new(CooldownState::new()));
         let (sender, receiver) = mpsc::channel(QUEUE_CAPACITY);
+        let chart_publisher = ChartPublisher::from_env()?;
+        let charts_enabled = chart_publisher.is_some();
         tokio::spawn(run_worker(
             client,
             webhook,
             receiver,
             Arc::clone(&counters),
             Arc::clone(&cooldown_state),
+            chart_publisher,
         ));
         eprintln!(
             "straggler-analyzer dingtalk_enabled=true cooldown_seconds={} queue_capacity={} delivery_retry_initial_seconds={} delivery_retry_max_seconds={}",
@@ -108,6 +113,7 @@ impl DingTalkNotifier {
         );
         Ok(Self {
             sender: Some(sender),
+            charts_enabled,
             counters,
             cooldown,
             cooldown_state,
@@ -117,6 +123,7 @@ impl DingTalkNotifier {
     pub(crate) fn disabled() -> Self {
         Self {
             sender: None,
+            charts_enabled: false,
             counters: Arc::new(DingTalkCounters::default()),
             cooldown: Duration::ZERO,
             cooldown_state: Arc::new(Mutex::new(CooldownState::new())),
@@ -125,6 +132,10 @@ impl DingTalkNotifier {
 
     pub(crate) fn enabled(&self) -> bool {
         self.sender.is_some()
+    }
+
+    pub(crate) fn charts_enabled(&self) -> bool {
+        self.enabled() && self.charts_enabled
     }
 
     pub(crate) fn enqueue(&self, alert: &NodeAlert) {
@@ -367,6 +378,7 @@ async fn run_worker(
     receiver: mpsc::Receiver<QueuedNotification>,
     counters: Arc<DingTalkCounters>,
     cooldown_state: Arc<Mutex<CooldownState>>,
+    chart_publisher: Option<ChartPublisher>,
 ) {
     run_worker_with_policy(
         client,
@@ -379,6 +391,7 @@ async fn run_worker(
             initial_delay: DELIVERY_RETRY_INITIAL_DELAY,
             max_delay: DELIVERY_RETRY_MAX_DELAY,
         },
+        chart_publisher,
     )
     .await;
 }
@@ -390,9 +403,11 @@ async fn run_worker_with_policy(
     counters: Arc<DingTalkCounters>,
     cooldown_state: Arc<Mutex<CooldownState>>,
     retry_policy: DeliveryRetryPolicy<'_>,
+    chart_publisher: Option<ChartPublisher>,
 ) {
     while let Some(queued) = receiver.recv().await {
-        let payload = build_payload(&queued.notification);
+        let mut payload = build_payload(&queued.notification);
+        append_chart(&mut payload, &queued.notification, chart_publisher.as_ref()).await;
         let mut failed_rounds = 0_u64;
         let mut retry_delay = retry_policy.initial_delay;
         loop {
@@ -441,6 +456,45 @@ async fn run_worker_with_policy(
                         .min(retry_policy.max_delay.max(retry_policy.initial_delay));
                 }
             }
+        }
+    }
+}
+
+async fn append_chart(
+    payload: &mut DingTalkPayload,
+    notification: &DingTalkNotification,
+    publisher: Option<&ChartPublisher>,
+) {
+    let (Some(publisher), DingTalkNotification::Iteration(alert)) = (publisher, notification)
+    else {
+        return;
+    };
+    let Some(snapshot) = alert.chart.clone() else {
+        payload
+            .markdown
+            .text
+            .push_str("\n\n- 本轮缺少可用的前向采样，未生成 rank 对比图。");
+        return;
+    };
+    let publisher = publisher.clone();
+    let job_id = alert.job_id.clone();
+    let iteration_id = alert.iteration_id;
+    let result =
+        tokio::task::spawn_blocking(move || publisher.publish(&job_id, iteration_id, &snapshot))
+            .await;
+    match result {
+        Ok(Ok(markdown)) => {
+            payload.markdown.text.push_str("\n\n");
+            payload.markdown.text.push_str(&markdown);
+        }
+        error => {
+            eprintln!(
+                "straggler-analyzer dingtalk_chart_failed {} reason={error:?}",
+                notification.failure_context()
+            );
+            payload.markdown.text.push_str(
+                "\n\n- rank 对比图生成失败，文字告警正常发送，请检查 Analyzer 图表日志。",
+            );
         }
     }
 }
@@ -593,32 +647,35 @@ fn build_iteration_payload(
             alert.consecutive_slow_iterations, alert.required_slow_iterations
         ),
     ];
-    if alert.candidates.is_empty() {
+    if alert.candidates.is_empty() && alert.topology_residual_candidates.is_empty() {
         lines.push(
-            "- 影响定位: 未发现可关联的受影响 rank；请继续检查通信、数据加载、传输和 optimizer"
+            "- 影响定位: 未发现可关联的受影响 rank 或持续拓扑残差；请继续检查通信、数据加载、传输和 optimizer"
                 .to_string(),
         );
     } else if alert.impact_confidence_candidates == 0 {
         lines.push(format!(
-            "- 影响定位: 高解释度关联=`0`, 统计信号高置信度=`{}`, 最大解释度=`{:.2}%`；以下受影响 rank 与本次慢迭代关联较弱",
+            "- 影响定位: rank 证据=`{}` 条；高解释度关联=`0`, 统计信号高置信度=`{}`, 最大单项解释度=`{:.2}%`；下方按机器聚合，拓扑偏离及前向/直接计算优先于下游等待，只展示 Top 3",
+            alert.candidates.len(),
             alert.signal_confidence_candidates,
             alert.max_candidate_explanation_ratio * 100.0,
         ));
-        lines.push(format!(
-            "- 弱相关受影响 rank: Top `{}`",
-            alert.candidates.len()
-        ));
-        lines.push(iteration_candidates_text(&alert.candidates));
     } else {
         lines.push(format!(
-            "- 影响定位: Top `{}` 受影响 rank，高解释度关联=`{}`, 统计信号高置信度=`{}`, 最大解释度=`{:.2}%`",
+            "- 影响定位: rank 证据=`{}` 条；高解释度关联=`{}`, 统计信号高置信度=`{}`, 最大单项解释度=`{:.2}%`；下方按机器聚合，拓扑偏离及前向/直接计算优先于下游等待，只展示 Top 3",
             alert.candidates.len(),
             alert.impact_confidence_candidates,
             alert.signal_confidence_candidates,
             alert.max_candidate_explanation_ratio * 100.0,
         ));
-        lines.push(iteration_candidates_text(&alert.candidates));
     }
+    let machine_summaries = top_machine_summaries(alert);
+    if !machine_summaries.is_empty() {
+        lines.push("#### 前 3 名机器级排查候选".to_string());
+        lines.push(machine_summaries_text(&machine_summaries));
+    }
+    lines.push(
+        "- 解释度为采样外推估计，可能超过 100%；同步等待与迭代影响不证明故障源。".to_string(),
+    );
     append_output_dir(&mut lines, output_dir);
     DingTalkPayload {
         msgtype: "markdown",
@@ -629,64 +686,177 @@ fn build_iteration_payload(
     }
 }
 
-fn iteration_candidates_text(candidates: &[IterationCandidate]) -> String {
-    candidates
-        .iter()
-        .enumerate()
-        .map(|(index, candidate)| iteration_candidate_text(index, candidate))
-        .collect::<Vec<_>>()
-        .join("\n\n")
+struct MachineCandidateSummary<'a> {
+    hostname: String,
+    host_ip: String,
+    rank_candidates: Vec<&'a IterationCandidate>,
+    topology: Option<&'a crate::TopologyResidualCandidate>,
 }
 
-fn iteration_candidate_text(index: usize, candidate: &IterationCandidate) -> String {
-    let peer = candidate.pair_peer.as_ref().map_or_else(
-        || "- Pair peer: 无固定 pair（median/MAD cohort）".to_string(),
-        |peer| {
+fn is_primary_machine_evidence(candidate: &IterationCandidate) -> bool {
+    matches!(
+        candidate.attribution_scope,
+        "forward_path_ep_coupled" | "direct_compute_observation" | "direct_transfer_observation"
+    )
+}
+
+fn machine_evidence_tier(summary: &MachineCandidateSummary<'_>) -> u8 {
+    if summary.topology.is_some() {
+        return 5;
+    }
+    if summary
+        .rank_candidates
+        .iter()
+        .any(|candidate| candidate.high_confidence && is_primary_machine_evidence(candidate))
+    {
+        return 4;
+    }
+    if summary
+        .rank_candidates
+        .iter()
+        .any(|candidate| candidate.high_confidence)
+    {
+        return 3;
+    }
+    if summary
+        .rank_candidates
+        .iter()
+        .any(|candidate| is_primary_machine_evidence(candidate))
+    {
+        return 2;
+    }
+    u8::from(!summary.rank_candidates.is_empty())
+}
+
+fn top_machine_summaries(alert: &IterationSlowdownAlert) -> Vec<MachineCandidateSummary<'_>> {
+    let mut by_host: BTreeMap<String, MachineCandidateSummary<'_>> = BTreeMap::new();
+    for candidate in &alert.candidates {
+        let entry = by_host
+            .entry(candidate.hostname.clone())
+            .or_insert_with(|| MachineCandidateSummary {
+                hostname: candidate.hostname.clone(),
+                host_ip: candidate.host_ip.clone(),
+                rank_candidates: Vec::new(),
+                topology: None,
+            });
+        entry.rank_candidates.push(candidate);
+    }
+    for candidate in &alert.topology_residual_candidates {
+        let entry = by_host
+            .entry(candidate.hostname.clone())
+            .or_insert_with(|| MachineCandidateSummary {
+                hostname: candidate.hostname.clone(),
+                host_ip: candidate.host_ip.clone(),
+                rank_candidates: Vec::new(),
+                topology: None,
+            });
+        if entry
+            .topology
+            .is_none_or(|existing| candidate.deviation_score > existing.deviation_score)
+        {
+            entry.topology = Some(candidate);
+        }
+    }
+
+    let mut summaries: Vec<_> = by_host.into_values().collect();
+    summaries.sort_by(|left, right| {
+        let rank_impact = |summary: &MachineCandidateSummary<'_>| {
+            summary
+                .rank_candidates
+                .iter()
+                .any(|candidate| candidate.impact_confidence)
+        };
+        let high_confidence_count = |summary: &MachineCandidateSummary<'_>| {
+            summary
+                .rank_candidates
+                .iter()
+                .filter(|candidate| candidate.high_confidence)
+                .count()
+        };
+        let max_explanation = |summary: &MachineCandidateSummary<'_>| {
+            summary
+                .rank_candidates
+                .iter()
+                .map(|candidate| candidate.explanation_ratio)
+                .max_by(f64::total_cmp)
+                .unwrap_or(0.0)
+        };
+        machine_evidence_tier(right)
+            .cmp(&machine_evidence_tier(left))
+            .then_with(|| rank_impact(right).cmp(&rank_impact(left)))
+            .then_with(|| high_confidence_count(right).cmp(&high_confidence_count(left)))
+            .then_with(|| {
+                right
+                    .topology
+                    .map_or(0.0, |candidate| candidate.deviation_score)
+                    .total_cmp(
+                        &left
+                            .topology
+                            .map_or(0.0, |candidate| candidate.deviation_score),
+                    )
+            })
+            .then_with(|| max_explanation(right).total_cmp(&max_explanation(left)))
+            .then_with(|| left.hostname.cmp(&right.hostname))
+    });
+    summaries.truncate(3);
+    summaries
+}
+
+fn machine_summaries_text(summaries: &[MachineCandidateSummary<'_>]) -> String {
+    summaries
+        .iter()
+        .enumerate()
+        .map(|(index, summary)| {
+            let rank_evidence = summary
+                .rank_candidates
+                .iter()
+                .max_by(|left, right| {
+                    left.high_confidence
+                        .cmp(&right.high_confidence)
+                        .then_with(|| left.impact_confidence.cmp(&right.impact_confidence))
+                        .then_with(|| left.explanation_ratio.total_cmp(&right.explanation_ratio))
+                })
+                .map_or_else(
+                    || "本轮 rank Top-K 没有该主机候选".to_string(),
+                    |candidate| {
+                        format!(
+                            "rank 证据={}条，高置信度={}条；最强 rank=global{} / {}，signal={}，impact={}，解释度={:.2}%",
+                            summary.rank_candidates.len(),
+                            summary.rank_candidates.iter().filter(|item| item.high_confidence).count(),
+                            candidate.global_rank,
+                            markdown_inline(&candidate.region),
+                            candidate.high_confidence,
+                            candidate.impact_confidence,
+                            candidate.explanation_ratio * 100.0,
+                        )
+                    },
+                );
+            let topology = summary.topology.map_or_else(String::new, |candidate| {
+                let direction = if candidate.signed_residual_ms < 0.0 {
+                    "低于"
+                } else {
+                    "高于"
+                };
+                format!(
+                    "；PP{} callback 变化{}同 PP peer 主机中位数，残差={:+.1} ms（阈值倍数={:.2}x，连续{}轮）",
+                    candidate.pp_rank,
+                    direction,
+                    candidate.signed_residual_ms,
+                    candidate.deviation_score,
+                    candidate.consecutive_iterations,
+                )
+            });
             format!(
-                "- Pair peer: global=`{}`, local=`{}`, 节点=`{}`, IP=`{}`",
-                peer.global_rank,
-                peer.local_rank,
-                markdown_inline(&peer.hostname),
-                markdown_inline(display_ip(&peer.host_ip)),
+                "- 机器 #{}：`{}`, IP=`{}`；{}{}。rank 与拓扑证据均不单独证明故障源。",
+                index + 1,
+                markdown_inline(&summary.hostname),
+                markdown_inline(display_ip(&summary.host_ip)),
+                rank_evidence,
+                topology,
             )
-        },
-    );
-    [
-        format!("#### 候选 #{}", index + 1),
-        format!(
-            "- 受影响 rank: global=`{}`, local=`{}`",
-            candidate.global_rank, candidate.local_rank
-        ),
-        format!(
-            "- 节点: `{}`, IP=`{}`",
-            markdown_inline(&candidate.hostname),
-            markdown_inline(display_ip(&candidate.host_ip)),
-        ),
-        format!(
-            "- 拓扑: PP=`{}`, EP=`{}`, expert-DP=`{}`",
-            candidate.pp_rank, candidate.ep_rank, candidate.expert_dp_rank,
-        ),
-        peer,
-        format!(
-            "- 观测: region=`{}`, scope=`{}`",
-            markdown_inline(&candidate.region),
-            markdown_inline(attribution_scope_label(candidate.attribution_scope)),
-        ),
-        format!(
-            "- 判定: ratio=`{:.3}`, 单次额外=`{:.3} ms`",
-            candidate.ratio, candidate.estimated_excess_ms,
-        ),
-        format!(
-            "- 迭代影响: 投影额外=`{:.3} ms`, 解释度=`{:.2}%`",
-            candidate.projected_iteration_excess_ms,
-            candidate.explanation_ratio * 100.0,
-        ),
-        format!(
-            "- 置信度: 连续坏窗口=`{}`, signal=`{}`, impact=`{}`",
-            candidate.bad_windows, candidate.high_confidence, candidate.impact_confidence,
-        ),
-    ]
-    .join("\n")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 struct RankTextEntry<'a> {
@@ -755,6 +925,8 @@ fn rank_text_section(title: &str, entry: &RankTextEntry<'_>) -> String {
 
 fn attribution_scope_label(scope: &str) -> &str {
     match scope {
+        "forward_path_ep_coupled" => "前向路径/EP 耦合（需结合拓扑看传播）",
+        "downstream_sync_wait" => "下游同步等待（受影响位置）",
         "synchronization_coupled" => "同步耦合（可能是等待方）",
         "auxiliary_synchronization_possible" => "辅助观测（可能包含同步）",
         "direct_compute_observation" => "直接计算观测",
@@ -905,12 +1077,89 @@ mod tests {
         (
             DingTalkNotifier {
                 sender: Some(sender),
+                charts_enabled: false,
                 counters: Arc::new(DingTalkCounters::default()),
                 cooldown,
                 cooldown_state: Arc::new(Mutex::new(CooldownState::new())),
             },
             receiver,
         )
+    }
+
+    #[tokio::test]
+    async fn iteration_chart_is_appended_and_render_failure_preserves_text_alert() {
+        let notification = DingTalkNotification::Iteration(Box::new(IterationSlowdownAlert {
+            schema_version: 1,
+            event: "straggler_iteration_slowdown",
+            job_id: "chart-job".into(),
+            iteration_id: 208,
+            actual_iteration_ms: 184_216.0,
+            expected_iteration_ms: 32_510.0,
+            overrun_ratio: 4.66,
+            overrun_threshold: 0.2,
+            consecutive_slow_iterations: 5,
+            required_slow_iterations: 5,
+            signal_confidence_candidates: 0,
+            high_confidence_candidates: 0,
+            impact_confidence_candidates: 0,
+            causal_confidence_candidates: 0,
+            max_candidate_explanation_ratio: 0.0,
+            candidates: Vec::new(),
+            topology_residual_candidates: Vec::new(),
+            chart: Some(crate::charts::ChartSnapshot {
+                points: vec![crate::charts::ChartPoint {
+                    rank: 50,
+                    hostname: "host".into(),
+                    pp: 1,
+                    elapsed_ms: 932.3,
+                    baseline_ms: Some(85.0),
+                }],
+                baseline_iterations: vec![200, 201, 202, 203],
+                truncated: false,
+            }),
+        }));
+        let directory = std::env::temp_dir().join(format!(
+            "straggler-notifier-chart-test-{}",
+            std::process::id()
+        ));
+        let mut publisher = ChartPublisher {
+            directory: directory.clone(),
+            base_url: Some(Url::parse("https://images.example.test/charts/").unwrap()),
+        };
+        let mut payload = build_payload_with_output_dir(&notification, Some("/train/output"));
+        append_chart(&mut payload, &notification, Some(&publisher)).await;
+        assert!(payload
+            .markdown
+            .text
+            .contains("![各 rank 前向耗时对比 1](https://images.example.test/charts/"));
+        assert!(
+            payload.markdown.text.find("OUTPUT_DIR").unwrap()
+                < payload.markdown.text.find("![各 rank").unwrap()
+        );
+
+        // A Webhook-only deployment saves a real chart and states the missing mapping.
+        publisher.base_url = None;
+        let mut local_payload = build_payload_with_output_dir(&notification, None);
+        append_chart(&mut local_payload, &notification, Some(&publisher)).await;
+        assert!(local_payload
+            .markdown
+            .text
+            .contains("图表文件（Analyzer 所在服务器）"));
+        assert!(local_payload
+            .markdown
+            .text
+            .contains(&directory.display().to_string()));
+        assert!(!local_payload.markdown.text.contains("!["));
+
+        let blocked = directory.join("not-a-directory");
+        std::fs::write(&blocked, "test").unwrap();
+        publisher.directory = blocked;
+        let mut fallback = build_payload_with_output_dir(&notification, None);
+        let original = fallback.markdown.text.clone();
+        append_chart(&mut fallback, &notification, Some(&publisher)).await;
+        assert!(fallback.markdown.text.starts_with(&original));
+        assert!(fallback.markdown.text.contains("文字告警正常发送"));
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
@@ -1041,6 +1290,7 @@ mod tests {
                     initial_delay: Duration::from_millis(1),
                     max_delay: Duration::from_millis(1),
                 },
+                None,
             ),
         )
         .await
@@ -1118,9 +1368,9 @@ mod tests {
             ep_rank: node.ep_rank,
             expert_dp_rank: node.expert_dp_rank,
             attribution_role: "affected_rank",
-            attribution_scope: "direct_compute_observation",
+            attribution_scope: "forward_path_ep_coupled",
             pair_peer: node.pair_peer,
-            region: node.region,
+            region: "forward_callback_span".into(),
             window_id: node.window_id,
             elapsed_ms: node.elapsed_ms,
             work_units: node.work_units,
@@ -1139,13 +1389,23 @@ mod tests {
             episode_start: true,
             projected_iteration_excess_ms: 10_800.0,
             explanation_ratio: 0.49,
-            causal_confidence: true,
+            causal_confidence: false,
+            self_baseline_ratio: None,
+            source_evidence_regions: Vec::new(),
             impact_confidence: true,
             microbatch_id: node.microbatch_id,
             num_microbatches: node.num_microbatches,
             vp_stage: node.vp_stage,
             call_index: node.call_index,
         };
+        let mut loss_candidate = candidate.clone();
+        loss_candidate.hostname = "loss-host".into();
+        loss_candidate.host_ip = "10.0.0.27".into();
+        loss_candidate.global_rank = 26;
+        loss_candidate.region = "loss_callback_span".into();
+        loss_candidate.attribution_scope = "downstream_sync_wait";
+        loss_candidate.explanation_ratio = 1.0151;
+        loss_candidate.projected_iteration_excess_ms = 22_500.0;
         let alert = IterationSlowdownAlert {
             schema_version: 1,
             event: "straggler_iteration_slowdown",
@@ -1157,43 +1417,36 @@ mod tests {
             overrun_threshold: 0.8,
             consecutive_slow_iterations: 3,
             required_slow_iterations: 3,
-            signal_confidence_candidates: 1,
-            high_confidence_candidates: 1,
-            causal_confidence_candidates: 1,
-            impact_confidence_candidates: 1,
-            max_candidate_explanation_ratio: 0.49,
-            candidates: vec![candidate],
+            signal_confidence_candidates: 2,
+            high_confidence_candidates: 2,
+            causal_confidence_candidates: 0,
+            impact_confidence_candidates: 2,
+            max_candidate_explanation_ratio: 1.0151,
+            candidates: vec![candidate, loss_candidate],
+            topology_residual_candidates: Vec::new(),
+            chart: None,
         };
         let notification = DingTalkNotification::Iteration(Box::new(alert));
         let payload = build_payload_with_output_dir(&notification, None);
         assert!(payload.markdown.title.contains("发现"));
         assert!(payload.markdown.text.contains("实际=`48200.000 ms`"));
         assert!(payload.markdown.text.contains("连续慢迭代: `3/3`"));
-        assert!(payload.markdown.text.contains("#### 候选 #1"));
+        assert!(payload.markdown.text.contains("#### 前 3 名机器级排查候选"));
+        assert!(payload.markdown.text.contains("机器 #1：`train-02`"));
+        assert!(payload.markdown.text.contains("机器 #2：`loss-host`"));
         assert!(payload
             .markdown
             .text
-            .contains("- 受影响 rank: global=`10`, local=`2`"));
+            .contains("rank 证据=1条，高置信度=1条"));
         assert!(payload
             .markdown
             .text
-            .contains("- Pair peer: global=`2`, local=`2`, 节点=`train-01`, IP=`10.0.0.18`"));
+            .contains("global10 / forward_callback_span"));
         assert!(payload
             .markdown
             .text
-            .contains("- 观测: region=`local_expert_compute`, scope=`直接计算观测`"));
-        assert!(payload
-            .markdown
-            .text
-            .contains("- 判定: ratio=`1.250`, 单次额外=`2.700 ms`"));
-        assert!(payload
-            .markdown
-            .text
-            .contains("- 迭代影响: 投影额外=`10800.000 ms`, 解释度=`49.00%`"));
-        assert!(payload
-            .markdown
-            .text
-            .contains("- 置信度: 连续坏窗口=`3`, signal=`true`, impact=`true`"));
+            .contains("signal=true，impact=true，解释度=49.00%"));
+        assert!(!payload.markdown.text.contains("#### 候选 #2"));
         assert!(!payload.markdown.text.contains("| ---"));
         assert!(!payload.markdown.text.contains('\u{2194}'));
         assert!(!payload.markdown.text.contains("2194"));
@@ -1239,6 +1492,8 @@ mod tests {
             projected_iteration_excess_ms: 0.4,
             explanation_ratio: 0.000_004_878,
             causal_confidence: false,
+            self_baseline_ratio: None,
+            source_evidence_regions: Vec::new(),
             impact_confidence: false,
             microbatch_id: node.microbatch_id,
             num_microbatches: node.num_microbatches,
@@ -1262,12 +1517,29 @@ mod tests {
             impact_confidence_candidates: 0,
             max_candidate_explanation_ratio: 0.000_004_878,
             candidates: vec![candidate],
+            chart: None,
+            topology_residual_candidates: vec![crate::TopologyResidualCandidate {
+                hostname: "host-2".into(),
+                host_ip: "10.0.2.1".into(),
+                pp_rank: 1,
+                direction: "lower_change_than_peer_hosts",
+                host_median_change_ms: 145.0,
+                peer_median_change_ms: 260.0,
+                signed_residual_ms: -115.0,
+                deviation_score: 4.6,
+                rank_samples: 8,
+                ep_ranks: (0..8).collect(),
+                consecutive_iterations: 3,
+            }],
         };
         let payload = build_payload(&DingTalkNotification::Iteration(Box::new(alert)));
-        assert!(payload.markdown.text.contains("影响定位: 高解释度关联=`0`"));
+        assert!(payload.markdown.text.contains("高解释度关联=`0`"));
         assert!(payload.markdown.text.contains("统计信号高置信度=`0`"));
-        assert!(payload.markdown.text.contains("与本次慢迭代关联较弱"));
-        assert!(payload.markdown.text.contains("弱相关受影响 rank: Top `1`"));
+        assert!(payload.markdown.text.contains("rank 证据=`1` 条"));
+        assert!(payload.markdown.text.contains("前 3 名机器级排查候选"));
+        assert!(payload.markdown.text.contains("host-2"));
+        assert!(payload.markdown.text.contains("机器 #1"));
+        assert!(payload.markdown.text.contains("连续3轮"));
         assert!(!payload.markdown.text.contains("根因"));
     }
 }

@@ -117,7 +117,10 @@ Logs default to `$OUTPUT_DIR/straggler-logs/$JOB_ID`, or to
 - `STRAGGLER_MAX_PENDING_COHORTS` (default 0 = topology-derived)
 - `STRAGGLER_MAX_FINALIZED_TOMBSTONES` (default 0 = cohort-rate/TTL-derived)
 - `STRAGGLER_MAX_RANK_HISTORIES` (default 0 = world-size-derived, clamped to 200000..500000)
-- `STRAGGLER_ITERATION_TOP_K` (default 3)
+- `STRAGGLER_ITERATION_TOP_K` (default 3 distinct ranks)
+- `STRAGGLER_ITERATION_FORWARD_TOP_K` (default 12 forward-path ranks, kept separate from downstream waits)
+- `STRAGGLER_ITERATION_AUXILIARY_TOP_K` (default 3 optimizer/device-synchronization ranks)
+- `STRAGGLER_ITERATION_CANDIDATE_CAPACITY` (default 256 internal rank/region observations; separate from displayed Top-K)
 - `STRAGGLER_EXPECTED_PER_COHORT`
 - `STRAGGLER_MIN_SAMPLES`
 - `STRAGGLER_RATIO_THRESHOLD` (default 1.30; non-transfer regions)
@@ -133,10 +136,24 @@ Logs default to `$OUTPUT_DIR/straggler-logs/$JOB_ID`, or to
 - `STRAGGLER_REQUIRED_SLOW_ITERATIONS` (default 5; Analyzer alert gate)
 - `STRAGGLER_DINGTALK_WEBHOOK` (optional; inject the robot URL through a Secret)
 - `STRAGGLER_DINGTALK_COOLDOWN_SECONDS` (default 300; 0 disables cooldown)
+- `STRAGGLER_DINGTALK_CHART_ENABLED` (default true; renders per-rank forward timing charts for iteration alerts)
+- `STRAGGLER_DINGTALK_CHART_DIR` (default: the same directory as `analyzer.log` with the release launcher)
+- `STRAGGLER_DINGTALK_CHART_BASE_URL` (optional HTTP(S) directory URL serving the same PNG filenames;
+  required for inline images with a Webhook-only robot)
 - `STRAGGLER_DEBUG_RECORDS` (`0`, `1`, or `auto`; default 0)
 - `STRAGGLER_AUTO_DEBUG_BUFFER_BYTES` (default 67108864)
 - `STRAGGLER_AUTO_DEBUG_RECOVERY_ITERATIONS` (default 3)
-- `STRAGGLER_AUTO_DEBUG_POST_ALERT_ITERATIONS` (default 3)
+- `STRAGGLER_AUTO_DEBUG_POST_ALERT_ITERATIONS` (deprecated compatibility option; capture continues until recovery)
+
+Charts compare all sampled ranks in affected PP stages with the same rank's median of up to four
+previous healthy iterations. They include peers outside the machine Top 3, paginate automatically,
+and run inside the Rust notification worker with an embedded font; no Python plotting dependency
+is needed. By default, PNGs are saved beside `analyzer.log` and the alert lists the absolute path
+to each image; no image server configuration is needed for this mode. A server filesystem path
+is displayed as text in DingTalk. To additionally display inline images, an optional existing
+image server can serve `STRAGGLER_DINGTALK_CHART_DIR` at `STRAGGLER_DINGTALK_CHART_BASE_URL`.
+A Webhook alone cannot upload local PNGs. Text alerts still send if chart rendering fails.
+The chart directory retains at most 128 generated PNGs, without touching log files.
 
 With `STRAGGLER_DEBUG_RECORDS=1`, Analyzer adds one `straggler_raw_metric` JSON line for every
 valid incoming `MetricRecord`, including all normal peer ranks rather than only anomaly output.

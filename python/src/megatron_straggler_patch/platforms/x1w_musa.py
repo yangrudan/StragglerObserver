@@ -7,11 +7,13 @@ import importlib
 import sys
 import threading
 import time
+from contextlib import nullcontext
 from typing import Any, Iterable
 
 from ..compat import StragglerDetector, get_detector
 from ..iteration import IterationTimingConfig
 from ..patch import install as install_generic
+from ..safety import ObservationGuard, observation_context
 from ..transfer_hooks import HYBRID_OPTIMIZER_CLASS as X1W_HYBRID_OPTIMIZER_CLASS
 from ..transfer_hooks import optimizer_bytes as _optimizer_bytes
 from ..transfer_hooks import wrap_optimizer_h2d_registration as _wrap_optimizer_h2d_registration
@@ -32,12 +34,20 @@ _iteration_timing_local = threading.local()
 def _checkpoint_bytes(write_buckets: Iterable[Any]) -> int:
     """Best-effort total tensor bytes staged by X1W async checkpointing."""
     total = 0
+    if type(write_buckets) not in (list, tuple):
+        return 0
     for bucket in write_buckets:
-        try:
-            _file_name, _storage_key, (_bytes_data, tensor_data) = bucket
-        except (TypeError, ValueError):
+        if type(bucket) not in (list, tuple) or len(bucket) != 3:
+            continue
+        payload = bucket[2]
+        if type(payload) not in (list, tuple) or len(payload) != 2:
+            continue
+        tensor_data = payload[1]
+        if type(tensor_data) not in (list, tuple):
             continue
         for item in tensor_data:
+            if type(item) not in (list, tuple) or len(item) != 2:
+                continue
             try:
                 _write_item, tensor = item
                 total += int(tensor.numel()) * int(tensor.element_size())
@@ -55,14 +65,19 @@ def _wrap_checkpoint_preload(owner: type[Any]) -> bool:
     if getattr(original, "__low_overhead_straggler_hook__", False):
         return False
 
-    @functools.wraps(original)
-    def wrapped(write_buckets: Iterable[Any], *args: Any, **kwargs: Any):
+    guard = ObservationGuard("checkpoint_d2h")
+
+    def measurement(write_buckets):
         detector = get_detector()
         ticket = detector.claim_region("checkpoint_d2h", require_execution_context=False)
         if ticket is None:
-            return original(write_buckets, *args, **kwargs)
+            return nullcontext()
         work_units = _checkpoint_bytes(write_buckets)
-        with detector.measure_claimed(ticket, work_units):
+        return detector.measure_claimed(ticket, work_units)
+
+    @functools.wraps(original)
+    def wrapped(write_buckets: Iterable[Any], *args: Any, **kwargs: Any):
+        with observation_context(guard, lambda: measurement(write_buckets)):
             return original(write_buckets, *args, **kwargs)
 
     wrapped.__low_overhead_straggler_hook__ = True
@@ -109,54 +124,75 @@ def _wrap_musa_iteration_timing(owner: Any, synchronize_owner: Any, config: Iter
     original_synchronize = getattr(synchronize_owner, "synchronize")
     if getattr(original_synchronize, "__low_overhead_straggler_musa_iteration_sync__", False):
         raise RuntimeError("MUSA iteration synchronize hook exists without train_step hook")
+    guard = ObservationGuard("musa_iteration_timing")
 
-    @functools.wraps(original_synchronize)
-    def synchronize_wrapped(*args: Any, **kwargs: Any):
-        try:
-            result = original_synchronize(*args, **kwargs)
-        except Exception:
-            _iteration_timing_local.pending = None
-            raise
+    def clear_pending():
+        _iteration_timing_local.pending = None
+
+    def finish_pending():
         pending = getattr(_iteration_timing_local, "pending", None)
+        clear_pending()
         if pending is not None:
-            _iteration_timing_local.pending = None
             detector, iteration_id, started_ns = pending
             if started_ns is not None:
                 elapsed_ms = (time.perf_counter_ns() - started_ns) / 1_000_000.0
                 detector.report_iteration(iteration_id, elapsed_ms)
             detector.advance_iteration(iteration_id)
+
+    @functools.wraps(original_synchronize)
+    def synchronize_wrapped(*args: Any, **kwargs: Any):
+        try:
+            result = original_synchronize(*args, **kwargs)
+        except BaseException:
+            guard.call(clear_pending, force=True)
+            raise
+        guard.call(finish_pending)
         return result
 
-    @functools.wraps(original)
-    def train_step_wrapped(*args: Any, **kwargs: Any):
+    def prepare():
+        clear_pending()
         detector = get_detector()
         iteration_id = _current_iteration()
         should_measure = detector.enabled and detector.my_rank == 0 and config.should_measure(iteration_id)
         should_advance = detector.enabled and iteration_id >= 0
         if not should_measure and not should_advance:
-            return original(*args, **kwargs)
-        _iteration_timing_local.pending = None
+            return None
         started_ns = time.perf_counter_ns() if should_measure else None
         device_span = detector.start_iteration_device_span(iteration_id) if should_advance else None
+        return detector, iteration_id, started_ns, device_span
+
+    def finish_step(state):
+        detector, iteration_id, started_ns, device_span = state
+        detector.finish_iteration_device_span(device_span)
+        _iteration_timing_local.pending = (detector, iteration_id, started_ns)
+
+    @functools.wraps(original)
+    def train_step_wrapped(*args: Any, **kwargs: Any):
+        state = guard.call(prepare)
         try:
             result = original(*args, **kwargs)
-        except Exception:
-            _iteration_timing_local.pending = None
+        except BaseException:
+            guard.call(clear_pending, force=True)
             raise
-        detector.finish_iteration_device_span(device_span)
         # musa_patch.training.train() immediately calls torch.musa.synchronize()
         # after train_step. Defer the finish timestamp to that existing sync so
         # device work is included without adding another synchronization.
-        _iteration_timing_local.pending = (detector, iteration_id, started_ns)
+        if state is not None:
+            guard.call(finish_step, state)
         return result
 
     synchronize_wrapped.__low_overhead_straggler_musa_iteration_sync__ = True
     synchronize_wrapped.__low_overhead_straggler_original__ = original_synchronize
     train_step_wrapped.__low_overhead_straggler_musa_iteration_hook__ = True
     train_step_wrapped.__low_overhead_straggler_original__ = original
-    setattr(synchronize_owner, "synchronize", synchronize_wrapped)
-    setattr(owner, "train_step", train_step_wrapped)
-    get_detector().set_iteration_hook_active(True)
+    try:
+        setattr(synchronize_owner, "synchronize", synchronize_wrapped)
+        setattr(owner, "train_step", train_step_wrapped)
+        get_detector().set_iteration_hook_active(True)
+    except Exception:
+        guard.call(lambda: setattr(synchronize_owner, "synchronize", original_synchronize), force=True)
+        guard.call(lambda: setattr(owner, "train_step", original), force=True)
+        raise
     return True
 
 

@@ -14,6 +14,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, Semaphore};
 use tokio::time;
 
+mod charts;
 mod dingtalk;
 mod rotating_jsonl;
 
@@ -115,7 +116,7 @@ struct Args {
     #[arg(long, default_value_t = 3)]
     auto_debug_recovery_iterations: usize,
 
-    /// Iterations retained after the configured slow-streak confirmation point.
+    /// Deprecated compatibility option; active captures now continue until recovery.
     #[arg(long, default_value_t = 3)]
     auto_debug_post_alert_iterations: usize,
 
@@ -162,6 +163,18 @@ struct Args {
     #[arg(long, default_value_t = 3)]
     iteration_top_k: usize,
 
+    /// Number of forward-path ranks retained in slowdown diagnostics.
+    #[arg(long, default_value_t = 12)]
+    iteration_forward_top_k: usize,
+
+    /// Number of optimizer and synchronization ranks retained in slowdown diagnostics.
+    #[arg(long, default_value_t = 3)]
+    iteration_auxiliary_top_k: usize,
+
+    /// Internal evidence capacity, independent of displayed distinct ranks.
+    #[arg(long, default_value_t = 256)]
+    iteration_candidate_capacity: usize,
+
     /// JSONL file for confirmed hook anomalies suppressed by a normal iteration.
     #[arg(long)]
     suppressed_anomaly_log: Option<PathBuf>,
@@ -205,6 +218,12 @@ impl Args {
             ("max-iteration-states", self.max_iteration_states),
             ("required-slow-iterations", self.required_slow_iterations),
             ("iteration-top-k", self.iteration_top_k),
+            ("iteration-forward-top-k", self.iteration_forward_top_k),
+            ("iteration-auxiliary-top-k", self.iteration_auxiliary_top_k),
+            (
+                "iteration-candidate-capacity",
+                self.iteration_candidate_capacity,
+            ),
             ("auto-debug-buffer-bytes", self.auto_debug_buffer_bytes),
             (
                 "auto-debug-recovery-iterations",
@@ -459,12 +478,190 @@ pub(crate) struct IterationCandidate {
     projected_iteration_excess_ms: f64,
     explanation_ratio: f64,
     impact_confidence: bool,
-    /// Deprecated compatibility alias for impact_confidence.
+    /// Ratio to the same call-site healthy historical baseline, in analysis units.
+    self_baseline_ratio: Option<f64>,
+    source_evidence_regions: Vec<String>,
+    /// Compatibility field: impact alone never proves causality.
     causal_confidence: bool,
     microbatch_id: i32,
     num_microbatches: i32,
     vp_stage: i32,
     call_index: i32,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct TopologyResidualCandidate {
+    hostname: String,
+    host_ip: String,
+    pp_rank: i32,
+    direction: &'static str,
+    host_median_change_ms: f64,
+    peer_median_change_ms: f64,
+    signed_residual_ms: f64,
+    deviation_score: f64,
+    rank_samples: usize,
+    ep_ranks: Vec<i32>,
+    consecutive_iterations: usize,
+}
+
+#[derive(Clone, Debug)]
+struct TopologySpanObservation {
+    hostname: String,
+    host_ip: String,
+    global_rank: i64,
+    pp_rank: i32,
+    ep_rank: i32,
+    elapsed_ms: f64,
+    self_baseline_ms: f64,
+}
+
+struct TopologyHostDelta {
+    hostname: String,
+    host_ip: String,
+    change_ms: f64,
+    rank_samples: usize,
+    ep_ranks: Vec<i32>,
+}
+
+fn candidate_evidence_order(
+    left: &IterationCandidate,
+    right: &IterationCandidate,
+) -> std::cmp::Ordering {
+    right
+        .high_confidence
+        .cmp(&left.high_confidence)
+        .then_with(|| {
+            (right.estimated_excess_ms * right.num_microbatches.max(1) as f64)
+                .total_cmp(&(left.estimated_excess_ms * left.num_microbatches.max(1) as f64))
+        })
+        .then_with(|| right.ratio.total_cmp(&left.ratio))
+        .then_with(|| left.global_rank.cmp(&right.global_rank))
+        .then_with(|| left.region.cmp(&right.region))
+}
+
+fn is_forward_path_region(region: &str) -> bool {
+    is_source_evidence_region(region)
+        || region == "forward_callback_span"
+        || is_transfer_region(region)
+}
+
+fn iteration_candidate_group(region: &str) -> usize {
+    match region {
+        "loss_callback_span" => 1,
+        "optimizer_update_compute" | "forward_device_span" | "iteration_device_span" => 2,
+        _ if is_forward_path_region(region) => 0,
+        _ => 2,
+    }
+}
+
+fn annotate_source_evidence(candidates: &mut [IterationCandidate], args: &Args) {
+    let mut witnesses: HashMap<(String, i64, u64), (Vec<String>, bool)> = HashMap::new();
+    for candidate in candidates.iter() {
+        if !is_source_evidence_region(&candidate.region)
+            || candidate.temporal_samples < args.temporal_min_samples
+            || !candidate
+                .temporal_self_z
+                .is_some_and(|z| z >= args.temporal_z_threshold)
+            || !candidate
+                .self_baseline_ratio
+                .is_some_and(|r| r >= args.device_corroborating_ratio_threshold)
+            || candidate.ratio < args.device_corroborating_ratio_threshold
+        {
+            continue;
+        }
+        let entry = witnesses
+            .entry((
+                candidate.hostname.clone(),
+                candidate.global_rank,
+                candidate.window_id,
+            ))
+            .or_default();
+        if !entry.0.contains(&candidate.region) {
+            entry.0.push(candidate.region.clone());
+        }
+        entry.1 |= candidate.high_confidence && candidate.ratio >= args.ratio_threshold;
+    }
+    for candidate in candidates.iter_mut() {
+        candidate.source_evidence_regions.clear();
+        candidate.attribution_role = if candidate.region == "forward_callback_span" {
+            "forward_path_affected"
+        } else {
+            "affected_rank"
+        };
+        if is_source_evidence_region(&candidate.region) {
+            if let Some((regions, strong)) = witnesses.get(&(
+                candidate.hostname.clone(),
+                candidate.global_rank,
+                candidate.window_id,
+            )) {
+                if *strong && regions.len() >= 2 {
+                    candidate.source_evidence_regions = regions.clone();
+                    candidate.source_evidence_regions.sort();
+                    candidate.attribution_role = "suspected_source";
+                }
+            }
+        }
+    }
+}
+
+fn finalize_iteration_candidates(
+    candidates: &mut Vec<IterationCandidate>,
+    iteration_excess_ms: f64,
+    args: &Args,
+) {
+    annotate_source_evidence(candidates, args);
+    for candidate in candidates.iter_mut() {
+        let projected_repetitions = candidate.num_microbatches.max(1) as f64;
+        candidate.projected_iteration_excess_ms =
+            candidate.estimated_excess_ms * projected_repetitions;
+        candidate.explanation_ratio = candidate.projected_iteration_excess_ms / iteration_excess_ms;
+        candidate.impact_confidence =
+            candidate.high_confidence && candidate.explanation_ratio >= args.min_explanation_ratio;
+        // Peer imbalance and extrapolated waiting time do not establish a source.
+        candidate.causal_confidence = false;
+    }
+    candidates.sort_by(|left, right| {
+        (!right.source_evidence_regions.is_empty())
+            .cmp(&(!left.source_evidence_regions.is_empty()))
+            .then_with(|| {
+                iteration_candidate_group(&left.region)
+                    .cmp(&iteration_candidate_group(&right.region))
+            })
+            .then_with(|| {
+                (!right.source_evidence_regions.is_empty()
+                    && is_source_evidence_region(&right.region))
+                .cmp(
+                    &(!left.source_evidence_regions.is_empty()
+                        && is_source_evidence_region(&left.region)),
+                )
+            })
+            .then_with(|| right.impact_confidence.cmp(&left.impact_confidence))
+            .then_with(|| right.explanation_ratio.total_cmp(&left.explanation_ratio))
+            .then_with(|| right.ratio.total_cmp(&left.ratio))
+    });
+    // Keep forward-path evidence, downstream loss waits, and auxiliary/device
+    // synchronization observations in separate budgets.
+    let mut selected = Vec::with_capacity(
+        args.iteration_top_k
+            .saturating_add(args.iteration_forward_top_k)
+            .saturating_add(args.iteration_auxiliary_top_k),
+    );
+    let mut counts = [0_usize; 3];
+    let mut seen = std::collections::HashSet::new();
+    for candidate in candidates.drain(..) {
+        let group = iteration_candidate_group(&candidate.region);
+        let key = (candidate.hostname.clone(), candidate.global_rank, group);
+        let group_limit = match group {
+            0 => args.iteration_forward_top_k,
+            1 => args.iteration_top_k,
+            _ => args.iteration_auxiliary_top_k,
+        };
+        if counts[group] < group_limit && seen.insert(key) {
+            counts[group] += 1;
+            selected.push(candidate);
+        }
+    }
+    *candidates = selected;
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -482,10 +679,13 @@ pub(crate) struct IterationSlowdownAlert {
     signal_confidence_candidates: usize,
     high_confidence_candidates: usize,
     impact_confidence_candidates: usize,
-    /// Deprecated compatibility alias for impact_confidence_candidates.
+    /// Number of candidates with proven causal evidence (currently zero).
     causal_confidence_candidates: usize,
     max_candidate_explanation_ratio: f64,
     pub(crate) candidates: Vec<IterationCandidate>,
+    pub(crate) topology_residual_candidates: Vec<TopologyResidualCandidate>,
+    #[serde(skip)]
+    pub(crate) chart: Option<charts::ChartSnapshot>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -505,6 +705,7 @@ struct IterationGateStats {
     candidate_alerts_gated: u64,
     candidate_alerts_legacy_notified: u64,
     candidate_observations_late: u64,
+    diagnostics_emitted: u64,
     notifications_emitted: u64,
     notifications_with_high_confidence: u64,
     notifications_without_high_confidence: u64,
@@ -557,9 +758,168 @@ struct IterationState {
     last_seen: Instant,
     timing: Option<IterationTiming>,
     candidates: Vec<IterationCandidate>,
+    topology_observations: Vec<TopologySpanObservation>,
     suppressed_candidates: Vec<IterationCandidate>,
     suppressed_written: HashSet<SuppressedCandidateKey>,
+    diagnosed: bool,
     notified: bool,
+}
+
+const TOPOLOGY_RESIDUAL_MIN_MS: f64 = 25.0;
+const TOPOLOGY_RESIDUAL_MAD_MULTIPLIER: f64 = 4.5;
+const TOPOLOGY_RESIDUAL_REQUIRED_ITERATIONS: usize = 3;
+const TOPOLOGY_MIN_EP_SAMPLES_PER_HOST: usize = 4;
+const TOPOLOGY_MACHINE_TOP_K: usize = 3;
+
+fn topology_residuals(observations: &[TopologySpanObservation]) -> Vec<TopologyResidualCandidate> {
+    let mut by_host: BTreeMap<(i32, String), Vec<&TopologySpanObservation>> = BTreeMap::new();
+    for observation in observations {
+        by_host
+            .entry((observation.pp_rank, observation.hostname.clone()))
+            .or_default()
+            .push(observation);
+    }
+
+    let mut hosts_by_pp: BTreeMap<i32, Vec<TopologyHostDelta>> = BTreeMap::new();
+    for ((pp_rank, hostname), samples) in by_host {
+        let ep_ranks: HashSet<_> = samples.iter().map(|sample| sample.ep_rank).collect();
+        if ep_ranks.len() < TOPOLOGY_MIN_EP_SAMPLES_PER_HOST {
+            continue;
+        }
+        let mut changes: Vec<_> = samples
+            .iter()
+            .map(|sample| sample.elapsed_ms - sample.self_baseline_ms)
+            .collect();
+        let host_change = median(&mut changes);
+        let host_ip = samples
+            .iter()
+            .find(|sample| !sample.host_ip.is_empty())
+            .map(|sample| sample.host_ip.clone())
+            .unwrap_or_default();
+        let mut ep_ranks: Vec<_> = ep_ranks.into_iter().collect();
+        ep_ranks.sort_unstable();
+        hosts_by_pp
+            .entry(pp_rank)
+            .or_default()
+            .push(TopologyHostDelta {
+                hostname,
+                host_ip,
+                change_ms: host_change,
+                rank_samples: samples.len(),
+                ep_ranks,
+            });
+    }
+
+    let mut candidates = Vec::new();
+    for (pp_rank, hosts) in hosts_by_pp {
+        if hosts.len() < 4 {
+            continue;
+        }
+        for (index, host) in hosts.iter().enumerate() {
+            // Compare against the other hosts, excluding this host from its peer baseline.
+            let mut peer_changes: Vec<_> = hosts
+                .iter()
+                .enumerate()
+                .filter(|(peer_index, _)| peer_index != &index)
+                .map(|(_, peer)| peer.change_ms)
+                .collect();
+            let peer_median = median(&mut peer_changes);
+            let mut deviations: Vec<_> = peer_changes
+                .iter()
+                .map(|change| (change - peer_median).abs())
+                .collect();
+            let peer_mad = median(&mut deviations);
+            let threshold =
+                TOPOLOGY_RESIDUAL_MIN_MS.max(TOPOLOGY_RESIDUAL_MAD_MULTIPLIER * 1.4826 * peer_mad);
+            let residual = host.change_ms - peer_median;
+            if residual.abs() < threshold {
+                continue;
+            }
+            candidates.push(TopologyResidualCandidate {
+                hostname: host.hostname.clone(),
+                host_ip: host.host_ip.clone(),
+                pp_rank,
+                direction: if residual < 0.0 {
+                    "lower_change_than_peer_hosts"
+                } else {
+                    "higher_change_than_peer_hosts"
+                },
+                host_median_change_ms: host.change_ms,
+                peer_median_change_ms: peer_median,
+                signed_residual_ms: residual,
+                deviation_score: residual.abs() / threshold,
+                rank_samples: host.rank_samples,
+                ep_ranks: host.ep_ranks.clone(),
+                consecutive_iterations: 1,
+            });
+        }
+    }
+    candidates
+}
+
+fn topology_machine_top_k(
+    mut candidates: Vec<TopologyResidualCandidate>,
+) -> Vec<TopologyResidualCandidate> {
+    candidates.sort_by(|left, right| {
+        right
+            .deviation_score
+            .total_cmp(&left.deviation_score)
+            .then_with(|| {
+                right
+                    .consecutive_iterations
+                    .cmp(&left.consecutive_iterations)
+            })
+            .then_with(|| {
+                right
+                    .signed_residual_ms
+                    .abs()
+                    .total_cmp(&left.signed_residual_ms.abs())
+            })
+    });
+    let mut seen_hosts = HashSet::new();
+    candidates
+        .into_iter()
+        .filter(|candidate| seen_hosts.insert(candidate.hostname.clone()))
+        .take(TOPOLOGY_MACHINE_TOP_K)
+        .collect()
+}
+
+fn persistent_topology_residuals(
+    states: &HashMap<IterationKey, IterationState>,
+    key: &IterationKey,
+    current: &[TopologySpanObservation],
+) -> Vec<TopologyResidualCandidate> {
+    let mut candidates = topology_residuals(current);
+    for candidate in &mut candidates {
+        let sign = candidate.signed_residual_ms.signum();
+        for offset in 1..TOPOLOGY_RESIDUAL_REQUIRED_ITERATIONS {
+            let Some(previous_id) = key.iteration_id.checked_sub(offset as i64) else {
+                break;
+            };
+            let previous_key = IterationKey {
+                job_id: key.job_id.clone(),
+                iteration_id: previous_id,
+            };
+            let Some(previous) = states.get(&previous_key) else {
+                break;
+            };
+            let matched = topology_residuals(&previous.topology_observations)
+                .into_iter()
+                .any(|previous_candidate| {
+                    previous_candidate.hostname == candidate.hostname
+                        && previous_candidate.pp_rank == candidate.pp_rank
+                        && previous_candidate.signed_residual_ms.signum() == sign
+                });
+            if !matched {
+                break;
+            }
+            candidate.consecutive_iterations += 1;
+        }
+    }
+    candidates.retain(|candidate| {
+        candidate.consecutive_iterations >= TOPOLOGY_RESIDUAL_REQUIRED_ITERATIONS
+    });
+    topology_machine_top_k(candidates)
 }
 
 #[derive(Serialize)]
@@ -643,7 +1003,6 @@ struct AutoDebugController {
     buffer_bytes: usize,
     buffer: VecDeque<BufferedRawMetric>,
     active: HashMap<String, AutoDebugSession>,
-    cooldowns: HashMap<String, usize>,
     buffer_records_dropped: u64,
     buffer_bytes_dropped: u64,
     next_drop_report: u64,
@@ -656,7 +1015,6 @@ impl AutoDebugController {
             buffer_bytes: 0,
             buffer: VecDeque::new(),
             active: HashMap::new(),
-            cooldowns: HashMap::new(),
             buffer_records_dropped: 0,
             buffer_bytes_dropped: 0,
             next_drop_report: 1,
@@ -675,9 +1033,6 @@ impl AutoDebugController {
         batch_sent_at_ns: u64,
         record: &MetricRecord,
     ) -> Option<String> {
-        if self.cooldowns.contains_key(&record.job_id) {
-            return None;
-        }
         let line = raw_metric_debug_line(agent_hostname, batch_sent_at_ns, record).ok()?;
         if self.active.contains_key(&record.job_id) {
             return Some(line);
@@ -739,22 +1094,10 @@ impl AutoDebugController {
         job_id: &str,
         iteration_id: i64,
         slow: bool,
-        required_slow_iterations: usize,
+        _required_slow_iterations: usize,
         recovery_iterations: usize,
-        post_alert_iterations: usize,
+        _post_alert_iterations: usize,
     ) -> Vec<String> {
-        if let Some(clean_iterations) = self.cooldowns.get_mut(job_id) {
-            if slow {
-                *clean_iterations = 0;
-            } else {
-                *clean_iterations = clean_iterations.saturating_add(1);
-                if *clean_iterations >= recovery_iterations {
-                    self.cooldowns.remove(job_id);
-                }
-            }
-            return Vec::new();
-        }
-
         if self.active.contains_key(job_id) {
             let (trigger_iteration_id, stop_reason) = {
                 let session = self.active.get_mut(job_id).expect("active session exists");
@@ -767,26 +1110,14 @@ impl AutoDebugController {
                 } else {
                     session.consecutive_clean_iterations.saturating_add(1)
                 };
-                let captured_iterations = iteration_id
-                    .saturating_sub(session.trigger_iteration_id)
-                    .saturating_add(1) as usize;
-                let capture_limit = required_slow_iterations.saturating_add(post_alert_iterations);
-                let reason = if session.consecutive_clean_iterations >= recovery_iterations {
-                    Some("recovered")
-                } else if captured_iterations >= capture_limit {
-                    Some("capture_limit")
-                } else {
-                    None
-                };
+                let reason = (session.consecutive_clean_iterations >= recovery_iterations)
+                    .then_some("recovered");
                 (session.trigger_iteration_id, reason)
             };
             let Some(reason) = stop_reason else {
                 return Vec::new();
             };
             self.active.remove(job_id);
-            if reason == "capture_limit" {
-                self.cooldowns.insert(job_id.to_string(), 0);
-            }
             return vec![self.lifecycle_line(
                 "straggler_auto_debug_stopped",
                 job_id,
@@ -867,7 +1198,6 @@ impl AutoDebugController {
 
     fn remove_jobs(&mut self, jobs: &HashSet<String>) {
         self.active.retain(|job_id, _| !jobs.contains(job_id));
-        self.cooldowns.retain(|job_id, _| !jobs.contains(job_id));
         self.buffer.retain(|entry| !jobs.contains(&entry.job_id));
         self.buffer_bytes = self.buffer.iter().map(|entry| entry.retained_bytes).sum();
     }
@@ -984,6 +1314,7 @@ enum TimingObservation {
 #[derive(Default)]
 struct IterationGate {
     states: HashMap<IterationKey, IterationState>,
+    charts: charts::ChartStore,
     suppressed_log: RotatingJsonl,
     slow_streaks: HashMap<String, SlowIterationStreak>,
     stats: IterationGateStats,
@@ -1079,8 +1410,10 @@ impl IterationGate {
                     last_seen: now,
                     timing: None,
                     candidates: Vec::new(),
+                    topology_observations: Vec::new(),
                     suppressed_candidates: Vec::new(),
                     suppressed_written: HashSet::new(),
+                    diagnosed: false,
                     notified: false,
                 },
             );
@@ -1088,6 +1421,30 @@ impl IterationGate {
         let state = self.states.get_mut(&key).expect("iteration state exists");
         state.last_seen = now;
         state
+    }
+
+    fn observe_topology_sample(
+        &mut self,
+        key: IterationKey,
+        observation: TopologySpanObservation,
+        warmup: u64,
+        now: Instant,
+        resources: &mut ResourceCounters,
+        args: &Args,
+    ) {
+        if key.iteration_id < 0 || key.iteration_id < warmup as i64 {
+            return;
+        }
+        let state = self.state_mut(key, now, resources, args);
+        if state.diagnosed
+            || state
+                .topology_observations
+                .iter()
+                .any(|existing| existing.global_rank == observation.global_rank)
+        {
+            return;
+        }
+        state.topology_observations.push(observation);
     }
 
     fn observe_timing(
@@ -1226,7 +1583,7 @@ impl IterationGate {
         self.stats.candidate_observations += 1;
         let retain_suppressed = self.suppressed_log.enabled() && candidate.episode_start;
         let state = self.state_mut(key, now, resources, args);
-        if state.notified {
+        if state.diagnosed {
             self.stats.candidate_observations_late += 1;
             return;
         }
@@ -1270,19 +1627,46 @@ impl IterationGate {
         } else {
             state.candidates.push(candidate);
         }
-        state.candidates.sort_by(|left, right| {
-            right
-                .estimated_excess_ms
-                .total_cmp(&left.estimated_excess_ms)
-                .then_with(|| right.ratio.total_cmp(&left.ratio))
-        });
-        state.candidates.truncate(args.iteration_top_k);
+        // Do not let a long, statistically normal span evict confirmed evidence.
+        state.candidates.sort_by(candidate_evidence_order);
+        state.candidates.truncate(
+            args.iteration_candidate_capacity
+                .max(args.iteration_top_k)
+                .max(args.iteration_forward_top_k)
+                .max(args.iteration_auxiliary_top_k),
+        );
         if dropped_capacity {
             self.stats.hook_anomalies_dropped_capacity += 1;
         }
     }
 
     fn flush_due(&mut self, now: Instant, dingtalk: &DingTalkNotifier, args: &Args) {
+        // Freeze the last healthy baselines before building this alert. Timings and
+        // rank metrics may arrive in either order, so use the same correlation wait.
+        let mut chart_due: Vec<_> = if self.charts.is_empty() {
+            Vec::new()
+        } else {
+            self.states
+                .iter()
+                .filter_map(|(key, state)| {
+                    let timing = state.timing.as_ref()?;
+                    (now.saturating_duration_since(timing.received_at)
+                        >= Duration::from_millis(args.iteration_correlation_wait_ms))
+                    .then(|| (key.clone(), timing.slow))
+                })
+                .collect()
+        };
+        chart_due.sort_by(|(left, _), (right, _)| {
+            left.job_id
+                .cmp(&right.job_id)
+                .then_with(|| left.iteration_id.cmp(&right.iteration_id))
+        });
+        let mut chart_snapshots = HashMap::new();
+        for (key, slow) in chart_due {
+            if let Some(snapshot) = self.charts.finish(&key.job_id, key.iteration_id, slow) {
+                chart_snapshots.insert(key, snapshot);
+            }
+        }
         let wait = Duration::from_millis(args.iteration_correlation_wait_ms);
         let suppressed_ready: Vec<_> = self
             .states
@@ -1333,41 +1717,31 @@ impl IterationGate {
             .states
             .iter()
             .filter(|(_, state)| {
-                !state.notified
+                !state.diagnosed
                     && state.timing.as_ref().is_some_and(|timing| {
-                        timing.slow
-                            && timing.consecutive_slow_iterations >= args.required_slow_iterations
-                            && now.saturating_duration_since(timing.received_at) >= wait
+                        timing.slow && now.saturating_duration_since(timing.received_at) >= wait
                     })
             })
             .map(|(key, _)| key.clone())
             .collect();
         for key in ready {
-            let Some(state) = self.states.get_mut(&key) else {
-                continue;
-            };
-            let Some(timing) = state.timing.as_ref() else {
+            let Some((timing, mut candidates, topology_observations)) =
+                self.states.get(&key).and_then(|state| {
+                    state.timing.as_ref().map(|timing| {
+                        (
+                            timing.clone(),
+                            state.candidates.clone(),
+                            state.topology_observations.clone(),
+                        )
+                    })
+                })
+            else {
                 continue;
             };
             let iteration_excess_ms = (timing.actual_ms - timing.expected_ms).max(f64::EPSILON);
-            let mut candidates = state.candidates.clone();
-            for candidate in &mut candidates {
-                let projected_repetitions = candidate.num_microbatches.max(1) as f64;
-                candidate.projected_iteration_excess_ms =
-                    candidate.estimated_excess_ms * projected_repetitions;
-                candidate.explanation_ratio =
-                    candidate.projected_iteration_excess_ms / iteration_excess_ms;
-                candidate.impact_confidence = candidate.high_confidence
-                    && candidate.explanation_ratio >= args.min_explanation_ratio;
-                candidate.causal_confidence = candidate.impact_confidence;
-            }
-            candidates.sort_by(|left, right| {
-                right
-                    .impact_confidence
-                    .cmp(&left.impact_confidence)
-                    .then_with(|| right.explanation_ratio.total_cmp(&left.explanation_ratio))
-                    .then_with(|| right.ratio.total_cmp(&left.ratio))
-            });
+            finalize_iteration_candidates(&mut candidates, iteration_excess_ms, args);
+            let topology_residual_candidates =
+                persistent_topology_residuals(&self.states, &key, &topology_observations);
             let signal_confidence_candidates = candidates
                 .iter()
                 .filter(|candidate| candidate.high_confidence)
@@ -1376,15 +1750,22 @@ impl IterationGate {
                 .iter()
                 .filter(|candidate| candidate.impact_confidence)
                 .count();
-            let causal_confidence_candidates = impact_confidence_candidates;
+            let causal_confidence_candidates =
+                candidates.iter().filter(|c| c.causal_confidence).count();
             let max_candidate_explanation_ratio = candidates
                 .iter()
                 .map(|candidate| candidate.explanation_ratio)
                 .max_by(f64::total_cmp)
                 .unwrap_or(0.0);
+            let notification_eligible =
+                timing.consecutive_slow_iterations >= args.required_slow_iterations;
             let alert = IterationSlowdownAlert {
                 schema_version: 1,
-                event: "straggler_iteration_slowdown",
+                event: if notification_eligible {
+                    "straggler_iteration_slowdown"
+                } else {
+                    "straggler_iteration_diagnostic"
+                },
                 job_id: key.job_id.clone(),
                 iteration_id: key.iteration_id,
                 actual_iteration_ms: timing.actual_ms,
@@ -1399,12 +1780,23 @@ impl IterationGate {
                 causal_confidence_candidates,
                 max_candidate_explanation_ratio,
                 candidates,
+                topology_residual_candidates,
+                chart: chart_snapshots.remove(&key),
             };
             if let Ok(line) = serde_json::to_string(&alert) {
                 println!("{line}");
             }
+            if let Some(state) = self.states.get_mut(&key) {
+                state.diagnosed = true;
+            }
+            if !notification_eligible {
+                self.stats.diagnostics_emitted += 1;
+                continue;
+            }
             dingtalk.enqueue_iteration(&alert);
-            state.notified = true;
+            if let Some(state) = self.states.get_mut(&key) {
+                state.notified = true;
+            }
             self.stats.notifications_emitted += 1;
             if signal_confidence_candidates > 0 {
                 self.stats.notifications_with_high_confidence += 1;
@@ -1420,6 +1812,8 @@ impl IterationGate {
     }
 
     fn gc(&mut self, now: Instant, resources: &mut ResourceCounters, args: &Args) {
+        self.charts
+            .gc(now, Duration::from_millis(args.job_idle_ttl_ms));
         let before = self.states.len();
         self.states.retain(|_, state| {
             now.saturating_duration_since(state.last_seen)
@@ -1431,6 +1825,7 @@ impl IterationGate {
     }
 
     fn remove_jobs(&mut self, jobs: &HashSet<String>) {
+        self.charts.remove_jobs(jobs);
         self.states.retain(|key, _| !jobs.contains(&key.job_id));
         self.slow_streaks.retain(|job_id, _| !jobs.contains(job_id));
     }
@@ -1482,6 +1877,17 @@ fn is_primary_compute_region(region: &str) -> bool {
         region,
         "mlp_compute" | "local_expert_compute" | "attention_core_compute"
     )
+}
+
+/// Direct compute regions that can corroborate a source candidate. The broader
+/// forward callback helps identify an affected forward/EP path, but includes
+/// communication and peer waits and cannot alone identify the source rank.
+fn is_source_evidence_region(region: &str) -> bool {
+    is_primary_compute_region(region)
+}
+
+fn is_temporal_baseline_region(region: &str) -> bool {
+    is_source_evidence_region(region) || region == "forward_callback_span"
 }
 
 fn iteration_gate_configured(
@@ -1997,7 +2403,7 @@ struct HistoryContext {
 
 impl HistoryContext {
     fn from_record(record: &MetricRecord) -> Self {
-        if !is_transfer_region(&record.region) {
+        if !is_transfer_region(&record.region) && !is_temporal_baseline_region(&record.region) {
             return Self {
                 provider: String::new(),
                 model_layout_signature: String::new(),
@@ -2429,6 +2835,8 @@ fn alert_type(region: &str) -> String {
 
 fn attribution_scope(region: &str) -> &'static str {
     match region.to_ascii_lowercase().as_str() {
+        "forward_callback_span" => "forward_path_ep_coupled",
+        "loss_callback_span" => "downstream_sync_wait",
         "forward_device_span" | "iteration_device_span" => "synchronization_coupled",
         "optimizer_update_compute" => "auxiliary_synchronization_possible",
         "mlp_compute" | "local_expert_compute" | "attention_core_compute" => {
@@ -2570,7 +2978,16 @@ fn analyze_window(
         history.prepare_window(key.window_id, now);
         let log_value = value.ln();
         let log_peer_ratio = ratio.ln();
-        let temporal = if transfer {
+        let temporal_baseline_region = is_temporal_baseline_region(&record.region);
+        let self_baseline_ms =
+            if temporal_baseline_region && history.log_values.len() >= args.temporal_min_samples {
+                let mut baseline: Vec<_> = history.log_values.iter().copied().collect();
+                Some(median(&mut baseline).exp())
+            } else {
+                None
+            };
+        let self_baseline_ratio = self_baseline_ms.map(|baseline| value / baseline);
+        let temporal = if transfer || temporal_baseline_region {
             history.temporal_assessment(log_value, log_peer_ratio, args)
         } else {
             TemporalAssessment {
@@ -2581,6 +2998,35 @@ fn analyze_window(
                 dynamic_excess_threshold_ms: 0.0,
             }
         };
+        if record.region == "forward_callback_span"
+            && iteration_gate_configured(
+                record.expected_iteration_ms,
+                record.iteration_overrun_ratio,
+                record.iteration_warmup,
+            )
+        {
+            if let Some(self_baseline_ms) = self_baseline_ms {
+                iteration_gate.observe_topology_sample(
+                    IterationKey {
+                        job_id: record.job_id.clone(),
+                        iteration_id: record.iteration_id,
+                    },
+                    TopologySpanObservation {
+                        hostname: record.hostname.clone(),
+                        host_ip: record.host_ip.clone(),
+                        global_rank: record.global_rank,
+                        pp_rank: record.pp_rank,
+                        ep_rank: record.ep_rank,
+                        elapsed_ms: record.elapsed_ms,
+                        self_baseline_ms,
+                    },
+                    record.iteration_warmup.unwrap_or_default(),
+                    now,
+                    resources,
+                    args,
+                );
+            }
+        }
         let absolute_excess_bad =
             !transfer || estimated_excess_ms >= temporal.dynamic_excess_threshold_ms;
         let temporal_bad = !transfer
@@ -2602,7 +3048,12 @@ fn analyze_window(
             }
         }
         let decision = history.observe_decision(signal_bad, args);
-        if transfer && (!temporal.ready || !signal_bad) {
+        if (transfer && (!temporal.ready || !signal_bad))
+            || (temporal_baseline_region
+                && !signal_bad
+                && self_baseline_ratio
+                    .is_none_or(|ratio| ratio < args.device_corroborating_ratio_threshold))
+        {
             history.record_temporal_baseline(
                 log_value,
                 log_peer_ratio,
@@ -2661,6 +3112,8 @@ fn analyze_window(
                     explanation_ratio: 0.0,
                     impact_confidence: false,
                     causal_confidence: false,
+                    self_baseline_ratio,
+                    source_evidence_regions: Vec::new(),
                     microbatch_id: record.microbatch_id,
                     num_microbatches: record.num_microbatches,
                     vp_stage: record.vp_stage,
@@ -2941,12 +3394,14 @@ async fn main() -> Result<()> {
         "off"
     };
     eprintln!(
-        "straggler-analyzer bind={} pending_limit={} finalized_limit={} history_limit={} job_limit={} iteration_state_limit={} window_timeout_ms={} finalized_ttl_ms={} history_ttl_ms={} job_idle_ttl_ms={} iteration_state_ttl_ms={} iteration_correlation_wait_ms={} required_slow_iterations={} iteration_top_k={} ratio_threshold={} device_corroborating_ratio_threshold={} transfer_ratio_threshold={} robust_z_threshold={} history_windows={} required_bad_windows={} transfer_min_bytes={} transfer_min_excess_ms={} temporal_baseline_windows={} temporal_min_samples={} temporal_z_threshold={} episode_recovery_windows={} min_explanation_ratio={} debug_records_mode={} auto_debug_buffer_bytes={} auto_debug_recovery_iterations={} auto_debug_post_alert_iterations={} dingtalk_enabled={} suppressed_anomaly_log={} suppressed_anomaly_max_bytes={} suppressed_anomaly_retained_files={} suppressed_anomaly_max_candidates_per_iteration={}",
+        "straggler-analyzer bind={} pending_limit={} finalized_limit={} history_limit={} job_limit={} iteration_state_limit={} window_timeout_ms={} finalized_ttl_ms={} history_ttl_ms={} job_idle_ttl_ms={} iteration_state_ttl_ms={} iteration_correlation_wait_ms={} required_slow_iterations={} iteration_top_k={} iteration_forward_top_k={} iteration_auxiliary_top_k={} ratio_threshold={} device_corroborating_ratio_threshold={} transfer_ratio_threshold={} robust_z_threshold={} history_windows={} required_bad_windows={} transfer_min_bytes={} transfer_min_excess_ms={} temporal_baseline_windows={} temporal_min_samples={} temporal_z_threshold={} episode_recovery_windows={} min_explanation_ratio={} debug_records_mode={} auto_debug_buffer_bytes={} auto_debug_recovery_iterations={} auto_debug_post_alert_iterations={} dingtalk_enabled={} suppressed_anomaly_log={} suppressed_anomaly_max_bytes={} suppressed_anomaly_retained_files={} suppressed_anomaly_max_candidates_per_iteration={}",
         args.bind, args.resolved_max_pending_cohorts(), args.resolved_max_finalized_tombstones(),
         args.resolved_max_rank_histories(), args.max_active_jobs, args.max_iteration_states, args.window_timeout_ms,
         args.finalized_ttl().as_millis(), args.rank_history_ttl_ms, args.job_idle_ttl_ms,
         args.iteration_state_ttl_ms, args.iteration_correlation_wait_ms,
-        args.required_slow_iterations, args.iteration_top_k, args.ratio_threshold,
+        args.required_slow_iterations, args.iteration_top_k, args.iteration_forward_top_k,
+        args.iteration_auxiliary_top_k,
+        args.ratio_threshold,
         args.device_corroborating_ratio_threshold,
         args.transfer_ratio_threshold, args.robust_z_threshold,
         args.history_windows, args.required_bad_windows, args.transfer_min_bytes,
@@ -3081,6 +3536,9 @@ async fn main() -> Result<()> {
                         }
                     }
                     let now = Instant::now();
+                    if dingtalk.charts_enabled() {
+                        iteration_gate.charts.observe(&record, now);
+                    }
                     if record.is_iteration_timing() {
                         let job_id = record.job_id.clone();
                         let iteration_id = record.iteration_id;
@@ -3302,6 +3760,9 @@ mod tests {
             iteration_correlation_wait_ms: 5_000,
             required_slow_iterations: 1,
             iteration_top_k: 3,
+            iteration_forward_top_k: 12,
+            iteration_auxiliary_top_k: 3,
+            iteration_candidate_capacity: 256,
             suppressed_anomaly_log: None,
             suppressed_anomaly_max_bytes: 64 * 1024 * 1024,
             suppressed_anomaly_retained_files: 5,
@@ -3989,35 +4450,33 @@ mod tests {
         assert_eq!(stopped["event"], "straggler_auto_debug_stopped");
         assert_eq!(stopped["reason"], "recovered");
         assert!(!controller.active.contains_key("job"));
-        assert!(!controller.cooldowns.contains_key("job"));
     }
 
     #[test]
-    fn auto_debug_capture_limit_requires_recovery_before_retrigger() {
+    fn auto_debug_keeps_entire_long_fault_and_stops_after_recovery() {
         let mut controller = AutoDebugController::new(1024 * 1024);
-        controller.observe_timing("job", 10, true, 2, 3, 1);
-        assert!(controller
-            .observe_timing("job", 11, true, 2, 3, 1)
-            .is_empty());
-        let stopped = controller.observe_timing("job", 12, true, 2, 3, 1);
-        let stopped: serde_json::Value = serde_json::from_str(&stopped[0]).unwrap();
-        assert_eq!(stopped["reason"], "capture_limit");
-        assert!(controller.cooldowns.contains_key("job"));
-
-        assert!(controller
-            .observe_timing("job", 13, true, 2, 3, 1)
-            .is_empty());
-        for iteration_id in 14..=16 {
+        controller.observe_timing("job", 10, true, 5, 3, 3);
+        for iteration_id in 11..=50 {
             assert!(controller
-                .observe_timing("job", iteration_id, false, 2, 3, 1)
+                .observe_timing("job", iteration_id, true, 5, 3, 3)
+                .is_empty());
+            let mut record = metric(10.0);
+            record.iteration_id = iteration_id;
+            assert!(controller.observe_record("agent", 1, &record).is_some());
+            assert!(controller.buffer.is_empty());
+        }
+        for iteration_id in 51..=52 {
+            assert!(controller
+                .observe_timing("job", iteration_id, false, 5, 3, 3)
                 .is_empty());
         }
-        assert!(!controller.cooldowns.contains_key("job"));
-
-        let restarted = controller.observe_timing("job", 17, true, 2, 3, 1);
-        assert_eq!(restarted.len(), 1);
-        let restarted: serde_json::Value = serde_json::from_str(&restarted[0]).unwrap();
-        assert_eq!(restarted["event"], "straggler_auto_debug_started");
+        let stopped = controller.observe_timing("job", 53, false, 5, 3, 3);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&stopped[0]).unwrap()["reason"],
+            "recovered"
+        );
+        assert!(!controller.active.contains_key("job"));
+        assert_eq!(controller.observe_timing("job", 54, true, 5, 3, 3).len(), 1);
     }
 
     #[test]
@@ -4058,6 +4517,18 @@ mod tests {
 
     #[test]
     fn regions_expose_attribution_limits() {
+        assert_eq!(
+            attribution_scope("forward_callback_span"),
+            "forward_path_ep_coupled"
+        );
+        assert_eq!(
+            attribution_scope("loss_callback_span"),
+            "downstream_sync_wait"
+        );
+        for region in ["forward_callback_span", "loss_callback_span"] {
+            assert!(!is_primary_compute_region(region));
+            assert!(!is_device_compute_region(region));
+        }
         assert_eq!(
             attribution_scope("mlp_compute"),
             "direct_compute_observation"
@@ -4127,6 +4598,8 @@ mod tests {
             explanation_ratio: 0.0,
             impact_confidence: false,
             causal_confidence: false,
+            self_baseline_ratio: None,
+            source_evidence_regions: Vec::new(),
             microbatch_id: 1,
             num_microbatches: 4,
             vp_stage: 0,
@@ -4344,6 +4817,274 @@ mod tests {
     }
 
     #[test]
+    fn compute_samples_learn_healthy_baseline_and_freeze_during_degradation() {
+        let mut args = args();
+        args.expected_per_cohort = 2;
+        args.min_samples = 2;
+        let mut histories = HashMap::new();
+        let mut observability = BTreeMap::new();
+        let mut resources = ResourceCounters::default();
+        let mut gate = IterationGate::default();
+        let mut device = DeviceDegradationGate::default();
+        let now = Instant::now();
+        for window in 0..=10 {
+            for region in ["mlp_compute", "attention_core_compute"] {
+                let records: HashMap<_, _> = (0..2)
+                    .map(|rank| {
+                        let mut record = metric(if window >= 8 && rank == 0 { 20.0 } else { 10.0 });
+                        record.global_rank = rank;
+                        record.region = region.into();
+                        record.iteration_id = window;
+                        record.window_id = window as u64;
+                        record.iteration_warmup = Some(0);
+                        record.iteration_overrun_ratio = Some(0.2);
+                        (rank, record)
+                    })
+                    .collect();
+                let key = CohortKey::from(records.values().next().unwrap());
+                analyze_window(
+                    &key,
+                    WindowState {
+                        first_seen: now,
+                        records,
+                    },
+                    &args,
+                    &mut histories,
+                    &mut observability,
+                    &mut resources,
+                    &mut gate,
+                    &mut device,
+                    None,
+                    now,
+                );
+            }
+        }
+        let key = IterationKey {
+            job_id: "job".into(),
+            iteration_id: 10,
+        };
+        let mut candidates = gate.states[&key].candidates.clone();
+        finalize_iteration_candidates(&mut candidates, 100.0, &args);
+        assert_eq!(candidates[0].attribution_role, "suspected_source");
+        assert!((candidates[0].self_baseline_ratio.unwrap() - 2.0).abs() < 1e-6);
+        assert_eq!(candidates[0].temporal_samples, 8);
+        assert_eq!(candidates[0].source_evidence_regions.len(), 2);
+    }
+
+    #[test]
+    fn suspected_source_requires_two_direct_self_degradations() {
+        let args = args();
+        let mut source = iteration_candidate(10, 20.0, true);
+        source.self_baseline_ratio = Some(2.0);
+        let mut second = source.clone();
+        second.region = "attention_core_compute".into();
+        let mut waiter = iteration_candidate(2, 400.0, true);
+        waiter.region = "loss_callback_span".into();
+        waiter.attribution_scope = "synchronization_coupled";
+        let mut candidates = vec![source.clone(), waiter.clone()];
+        finalize_iteration_candidates(&mut candidates, 1000.0, &args);
+        assert!(candidates
+            .iter()
+            .all(|c| c.source_evidence_regions.is_empty()));
+        let mut candidates = vec![source.clone(), second.clone(), waiter.clone()];
+        finalize_iteration_candidates(&mut candidates, 1000.0, &args);
+        assert_eq!(candidates[0].global_rank, 10);
+        assert_eq!(candidates[0].attribution_role, "suspected_source");
+        assert_eq!(candidates[0].source_evidence_regions.len(), 2);
+        assert!(!candidates[0].causal_confidence);
+        second.self_baseline_ratio = Some(1.0);
+        let mut candidates = vec![source, second, waiter];
+        finalize_iteration_candidates(&mut candidates, 1000.0, &args);
+        assert!(candidates
+            .iter()
+            .all(|c| c.source_evidence_regions.is_empty()));
+    }
+
+    #[test]
+    fn forward_path_evidence_is_kept_separate_from_downstream_loss_waits() {
+        let args = args();
+        let mut source_expert = iteration_candidate(18, 3.0, true);
+        source_expert.region = "local_expert_compute".into();
+        source_expert.self_baseline_ratio = Some(1.35);
+        let mut source_forward = source_expert.clone();
+        source_forward.region = "forward_callback_span".into();
+        source_forward.self_baseline_ratio = Some(1.84);
+        source_forward.estimated_excess_ms = 90.0;
+
+        let mut waiter_forward = iteration_candidate(26, 0.0, true);
+        waiter_forward.region = "forward_callback_span".into();
+        waiter_forward.self_baseline_ratio = Some(0.99);
+        waiter_forward.ratio = 0.99;
+        let mut waiter_loss = iteration_candidate(26, 375.0, true);
+        waiter_loss.region = "loss_callback_span".into();
+        waiter_loss.attribution_scope = "downstream_sync_wait";
+        waiter_loss.ratio = 62.0;
+
+        let mut candidates = vec![source_expert, source_forward, waiter_forward, waiter_loss];
+        finalize_iteration_candidates(&mut candidates, 500.0, &args);
+
+        let source_callback = candidates
+            .iter()
+            .find(|c| c.global_rank == 18 && c.region == "forward_callback_span")
+            .unwrap();
+        assert_eq!(source_callback.attribution_role, "forward_path_affected");
+        assert!(source_callback.source_evidence_regions.is_empty());
+        assert!(candidates.iter().any(|c| {
+            c.global_rank == 26
+                && c.region == "loss_callback_span"
+                && c.attribution_scope == "downstream_sync_wait"
+        }));
+        assert!(candidates
+            .iter()
+            .all(|c| c.attribution_role != "suspected_source"));
+    }
+
+    #[test]
+    fn forward_path_limit_keeps_rank_evidence_beyond_downstream_top_k() {
+        let args = args();
+        let mut candidates = (0..8)
+            .map(|rank| {
+                let mut candidate = iteration_candidate(rank, 100.0 - rank as f64, true);
+                candidate.region = "forward_callback_span".into();
+                candidate
+            })
+            .collect::<Vec<_>>();
+        let mut rank18 = iteration_candidate(18, 50.0, true);
+        rank18.region = "forward_callback_span".into();
+        candidates.push(rank18);
+        for rank in 20..25 {
+            let mut waiter = iteration_candidate(rank, 200.0 - rank as f64, true);
+            waiter.region = "loss_callback_span".into();
+            candidates.push(waiter);
+        }
+
+        finalize_iteration_candidates(&mut candidates, 1_000.0, &args);
+
+        assert!(candidates.iter().any(|candidate| {
+            candidate.global_rank == 18 && candidate.region == "forward_callback_span"
+        }));
+        assert_eq!(
+            candidates
+                .iter()
+                .filter(|candidate| candidate.region == "loss_callback_span")
+                .count(),
+            args.iteration_top_k
+        );
+    }
+
+    #[test]
+    fn auxiliary_and_device_sync_candidates_do_not_consume_path_or_loss_slots() {
+        let args = args();
+        let mut candidates = Vec::new();
+        for rank in 0..5 {
+            let mut optimizer = iteration_candidate(rank, 500.0 - rank as f64, true);
+            optimizer.region = "optimizer_update_compute".into();
+            candidates.push(optimizer);
+        }
+        for rank in 50..55 {
+            let mut forward = iteration_candidate(rank, 50.0 - (rank - 50) as f64, true);
+            forward.region = "forward_callback_span".into();
+            candidates.push(forward);
+        }
+        for rank in 60..65 {
+            let mut loss = iteration_candidate(rank, 400.0 - rank as f64, true);
+            loss.region = "loss_callback_span".into();
+            candidates.push(loss);
+            let mut device = iteration_candidate(rank + 10, 300.0 - rank as f64, true);
+            device.region = "forward_device_span".into();
+            candidates.push(device);
+        }
+
+        finalize_iteration_candidates(&mut candidates, 1_000.0, &args);
+
+        assert_eq!(
+            candidates
+                .iter()
+                .filter(|candidate| candidate.region == "forward_callback_span")
+                .count(),
+            5
+        );
+        assert_eq!(
+            candidates
+                .iter()
+                .filter(|candidate| candidate.region == "loss_callback_span")
+                .count(),
+            args.iteration_top_k
+        );
+        assert_eq!(
+            candidates
+                .iter()
+                .filter(|candidate| {
+                    matches!(
+                        candidate.region.as_str(),
+                        "optimizer_update_compute" | "forward_device_span"
+                    )
+                })
+                .count(),
+            args.iteration_auxiliary_top_k
+        );
+        assert_eq!(iteration_candidate_group("optimizer_update_compute"), 2);
+        assert_eq!(iteration_candidate_group("forward_device_span"), 2);
+        assert_eq!(iteration_candidate_group("loss_callback_span"), 1);
+    }
+
+    #[test]
+    fn primary_compute_history_is_local_to_call_site_and_layout() {
+        let mut a = metric(10.0);
+        a.region = "mlp_compute".into();
+        let mut b = a.clone();
+        b.call_index += 1;
+        assert_ne!(
+            HistoryContext::from_record(&a),
+            HistoryContext::from_record(&b)
+        );
+        b = a.clone();
+        b.model_layout_signature.push_str("-different");
+        assert_ne!(
+            HistoryContext::from_record(&a),
+            HistoryContext::from_record(&b)
+        );
+    }
+
+    #[test]
+    fn synchronization_impact_and_direct_signal_do_not_prove_causality() {
+        let mut candidates = vec![
+            iteration_candidate(26, 441.0, true),
+            iteration_candidate(18, 100.0, true),
+        ];
+        candidates[0].region = "loss_callback_span".into();
+        candidates[0].attribution_scope = "synchronization_coupled";
+        finalize_iteration_candidates(&mut candidates, 1000.0, &args());
+        assert!(candidates.iter().all(|c| c.impact_confidence));
+        assert!(candidates.iter().all(|c| !c.causal_confidence));
+        // Extrapolation is intentionally not disguised as a bounded probability.
+        assert!(candidates
+            .iter()
+            .find(|candidate| candidate.global_rank == 26)
+            .is_some_and(|candidate| candidate.explanation_ratio > 1.0));
+    }
+
+    #[test]
+    fn confirmed_rank_survives_long_normal_span_and_nested_duplicates() {
+        let args = args();
+        let mut candidates = vec![
+            iteration_candidate(2, 194.0, false),
+            iteration_candidate(15, 137.29, true),
+            iteration_candidate(15, 137.28, true),
+            iteration_candidate(10, 38.64, true),
+        ];
+        candidates[0].num_microbatches = 1;
+        candidates[1].region = "forward_device_span".into();
+        candidates[2].region = "forward_callback_span".into();
+        finalize_iteration_candidates(&mut candidates, 1800.0, &args);
+        assert_eq!(
+            candidates.iter().map(|c| c.global_rank).collect::<Vec<_>>(),
+            vec![15, 10, 2, 15]
+        );
+        assert!(!candidates[2].high_confidence);
+    }
+
+    #[test]
     fn slow_iteration_notifies_with_top_rank_evidence() {
         let mut args = args();
         args.iteration_correlation_wait_ms = 0;
@@ -4367,7 +5108,7 @@ mod tests {
                 &args,
             );
         }
-        assert_eq!(gate.states[&key].candidates.len(), 2);
+        assert_eq!(gate.states[&key].candidates.len(), 3);
         assert_eq!(gate.states[&key].candidates[0].global_rank, 2);
         assert_eq!(gate.states[&key].candidates[1].global_rank, 3);
 
@@ -4376,7 +5117,7 @@ mod tests {
         assert_eq!(gate.stats.slow_iterations, 1);
         assert_eq!(gate.stats.notifications_emitted, 1);
         assert_eq!(gate.stats.notifications_with_high_confidence, 1);
-        assert_eq!(gate.stats.notifications_with_causal_confidence, 1);
+        assert_eq!(gate.stats.notifications_with_causal_confidence, 0);
         assert!(gate.states[&key].notified);
     }
 
@@ -4421,6 +5162,54 @@ mod tests {
         assert_eq!(gate.stats.notifications_emitted, 1);
         assert_eq!(gate.stats.notifications_without_high_confidence, 1);
         assert_eq!(gate.stats.notifications_without_causal_confidence, 1);
+    }
+
+    #[test]
+    fn short_fault_keeps_diagnostics_without_notifying_or_repeating() {
+        let mut args = args();
+        args.required_slow_iterations = 5;
+        args.iteration_correlation_wait_ms = 100;
+        let mut gate = IterationGate::default();
+        let mut resources = ResourceCounters::default();
+        let now = Instant::now();
+        for iteration in 85..=86 {
+            gate.observe_timing(
+                iteration_record(iteration, 48_000.0),
+                now,
+                &mut resources,
+                &args,
+            );
+            gate.observe_candidate(
+                IterationKey {
+                    job_id: "job".into(),
+                    iteration_id: iteration,
+                },
+                iteration_candidate(26, 20.0, false),
+                5,
+                now,
+                &mut resources,
+                &args,
+            );
+        }
+        gate.flush_due(now, &DingTalkNotifier::disabled(), &args);
+        assert_eq!(gate.stats.diagnostics_emitted, 0);
+        gate.flush_due(
+            now + Duration::from_millis(100),
+            &DingTalkNotifier::disabled(),
+            &args,
+        );
+        assert_eq!(gate.stats.diagnostics_emitted, 2);
+        assert_eq!(gate.stats.notifications_emitted, 0);
+        assert!(gate
+            .states
+            .values()
+            .all(|state| state.diagnosed && !state.notified && !state.candidates.is_empty()));
+        gate.flush_due(
+            now + Duration::from_secs(1),
+            &DingTalkNotifier::disabled(),
+            &args,
+        );
+        assert_eq!(gate.stats.diagnostics_emitted, 2);
     }
 
     #[test]
@@ -4557,7 +5346,7 @@ mod tests {
     }
 
     #[test]
-    fn compute_history_does_not_split_by_transfer_context_fields() {
+    fn compute_history_isolates_different_shapes_and_sites() {
         let mut left = metric(10.0);
         left.call_index = 1;
         left.work_units = 1_024;
@@ -4565,7 +5354,7 @@ mod tests {
         right.call_index = 9;
         right.work_units = 1_048_576;
 
-        assert_eq!(
+        assert_ne!(
             HistoryContext::from_record(&left),
             HistoryContext::from_record(&right)
         );
@@ -4699,6 +5488,93 @@ mod tests {
         assert_eq!(stats.alerts_emitted, 0);
         assert!(stats.decisions_temporal_baseline_warming >= 4);
         assert!(stats.decisions_temporal_z_below_threshold >= 1);
+    }
+
+    #[test]
+    fn persistent_topology_residual_finds_host_with_lower_callback_change() {
+        fn observations(changes: [f64; 4]) -> Vec<TopologySpanObservation> {
+            let mut result = Vec::new();
+            for (dp, change) in changes.into_iter().enumerate() {
+                for ep in 0..8 {
+                    result.push(TopologySpanObservation {
+                        hostname: format!("host-{dp}"),
+                        host_ip: format!("10.0.{dp}.1"),
+                        global_rank: (32 + dp * 8 + ep) as i64,
+                        pp_rank: 1,
+                        ep_rank: ep as i32,
+                        elapsed_ms: 100.0 + change,
+                        self_baseline_ms: 100.0,
+                    });
+                }
+            }
+            result
+        }
+
+        let now = Instant::now();
+        let mut states = HashMap::new();
+        for iteration_id in [10, 11] {
+            states.insert(
+                IterationKey {
+                    job_id: "job".into(),
+                    iteration_id,
+                },
+                IterationState {
+                    last_seen: now,
+                    timing: None,
+                    candidates: Vec::new(),
+                    topology_observations: observations([260.0, 270.0, 145.0, 260.0]),
+                    suppressed_candidates: Vec::new(),
+                    suppressed_written: HashSet::new(),
+                    diagnosed: true,
+                    notified: false,
+                },
+            );
+        }
+        let key = IterationKey {
+            job_id: "job".into(),
+            iteration_id: 12,
+        };
+        let candidates = persistent_topology_residuals(
+            &states,
+            &key,
+            &observations([260.0, 270.0, 145.0, 260.0]),
+        );
+
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].hostname, "host-2");
+        assert_eq!(candidates[0].direction, "lower_change_than_peer_hosts");
+        assert_eq!(candidates[0].consecutive_iterations, 3);
+        assert!((candidates[0].signed_residual_ms + 115.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn topology_machine_top_k_returns_three_distinct_hosts_by_threshold_score() {
+        let candidate = |hostname: &str, pp_rank: i32, score: f64| TopologyResidualCandidate {
+            hostname: hostname.into(),
+            host_ip: String::new(),
+            pp_rank,
+            direction: "lower_change_than_peer_hosts",
+            host_median_change_ms: 0.0,
+            peer_median_change_ms: 0.0,
+            signed_residual_ms: -score * 25.0,
+            deviation_score: score,
+            rank_samples: 8,
+            ep_ranks: (0..8).collect(),
+            consecutive_iterations: 3,
+        };
+        let candidates = topology_machine_top_k(vec![
+            candidate("host-a", 0, 5.0),
+            candidate("host-a", 1, 6.0),
+            candidate("host-b", 0, 4.0),
+            candidate("host-c", 0, 3.0),
+            candidate("host-d", 0, 2.0),
+        ]);
+
+        assert_eq!(candidates.len(), 3);
+        assert_eq!(candidates[0].hostname, "host-a");
+        assert_eq!(candidates[0].pp_rank, 1);
+        assert_eq!(candidates[1].hostname, "host-b");
+        assert_eq!(candidates[2].hostname, "host-c");
     }
 
     #[test]

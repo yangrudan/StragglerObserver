@@ -8,6 +8,7 @@ license.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 reqwest.workspace = true
+resvg = { version = "0.45.1", default-features = false, features = ["text"] }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

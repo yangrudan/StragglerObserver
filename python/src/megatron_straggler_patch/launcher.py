@@ -8,6 +8,7 @@ from pathlib import Path
 
 from .diagnostics import emit_capability_report
 from .patch import install
+from .safety import install_observer
 
 
 def main() -> None:
@@ -17,8 +18,7 @@ def main() -> None:
     sys.argv = sys.argv[1:]
     sys.argv[0] = script
     sys.path.insert(0, str(Path(script).parent))
-    hook_results = install()
-    emit_capability_report(hook_results, adapter="generic")
+    install_observer(install, emit_capability_report, adapter="generic")
     runpy.run_path(script, run_name="__main__")
 
 

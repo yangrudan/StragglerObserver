@@ -8,6 +8,7 @@ from pathlib import Path
 
 from .diagnostics import emit_capability_report
 from .patch import install
+from .safety import install_observer
 
 
 def _install_metax_megatron_compatibility() -> dict[str, str]:
@@ -31,9 +32,7 @@ def main() -> None:
     sys.path.insert(0, str(Path(script).parent))
 
     compatibility_results = _install_metax_megatron_compatibility()
-    hook_results = install()
-    hook_results.update(compatibility_results)
-    emit_capability_report(hook_results, adapter="metax")
+    install_observer(install, emit_capability_report, adapter="metax", extra_results=compatibility_results)
     runpy.run_path(script, run_name="__main__")
 
 

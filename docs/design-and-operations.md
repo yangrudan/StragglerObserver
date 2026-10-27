@@ -158,10 +158,20 @@ call_index       = 0
 
 ## 6. 默认采样区域
 
+运行时 hook 的异常隔离由 `safety.py` 统一实现。观测代码在受保护的准备/收尾区执行，
+训练原函数在保护区之外调用一次。上下文退出异常不会替换训练原始异常，上下文返回
+`True` 也不能吞掉训练异常。观测内部错误停用该组件并限频记录组件名和错误类型，
+不重试训练。detector facade 和 launcher 启动诊断也遵守这个边界。
+optimizer H2D 的 Event 使用原有 copy stream，不增加等待依赖；注册失败撤销观测自身
+回调，不能撤销时保留停用的空回调，训练原有 copy 回调保持有效。checkpoint 的字节
+统计只遍历普通 list/tuple，generator 等输入留给原函数消费。
+
 | Hook | Region | work_units | 要求 execution context | 说明 |
 | --- | --- | ---: | --- | --- |
 | 完整 `train_step` 当前设备流 | `iteration_device_span` | 0 | 显式 iteration context | 每轮一个 Event 包络，发现 kernel 间排队/外部设备争用；不等同于具体算子 |
 | `schedules.forward_step` 当前设备流 | `forward_device_span` | 0 | 是 | 每轮轮转一个 micro-batch；可能包含 PP/collective 等待，只定位受影响路径 |
+| 实际 `forward_step_func` 回调 | `forward_callback_span` | 0 | 是 | 包含 batch 准备和模型内部通信，排除 scheduler 随后调用的 loss |
+| 前向回调返回的实际 `loss_func` | `loss_callback_span` | 0 | 是 | 包含 loss 本地处理和可能的 collective 等待，不含 scheduler 在回调后的缩放等处理 |
 | `MLP.forward` | `mlp_compute` | 输入 tensor numel | 是 | 普通 MLP 计算 |
 | `TEGroupedMLP.forward` | `local_expert_compute` | 输入 token tensor numel | 是 | 本地 Expert 计算 |
 | attention `_run_core_attention` / 低层 fallback | `attention_core_compute` | 输入 tensor numel | 是 | 嵌套去重；仅 TP1/CP1 |
@@ -181,7 +191,9 @@ call_index       = 0
 
 | attribution_scope | Region | 归因边界 |
 | --- | --- | --- |
-| `synchronization_coupled` | `forward_device_span`、`iteration_device_span` | 会传播通信/peer 等待，最容易出现故障源与受影响 rank 不同 |
+| `forward_path_ep_coupled` | `forward_callback_span` | 前向回调和机内/机间 EP 路径的综合耗时；用于识别前向异常及拓扑传播，不单独证明 rank 是故障源 |
+| `downstream_sync_wait` | `loss_callback_span` | 前向之后的 loss/同步等待，作为下游影响证据，不参与故障源排序 |
+| `synchronization_coupled` | `forward_device_span`、`iteration_device_span` | 可能包含通信/peer 等待，不能独立作为本地计算退化证据 |
 | `auxiliary_synchronization_possible` | `optimizer_update_compute` | 仅辅助证据，可能包含分布式同步 |
 | `direct_compute_observation` | 三个主 compute region | 更接近本 rank 的直接计算退化，但不能替代硬件遥测 |
 | `direct_transfer_observation` | H2D/D2H region | 直接测量本调用；外部竞争注入进程本身不可见 |
@@ -189,6 +201,27 @@ call_index       = 0
 `work_units` 不进入 CohortKey。不同 Expert-DP rank 的路由 token 数可以不同；
 Analyzer 在 `local_expert_compute` 分析阶段使用单位 token/元素耗时进行归一化，
 避免精确 token 数将同一执行位置拆成大量不足样本的 cohort。
+
+前向回调在每次 scheduler 调用时动态包装，支持位置/关键字参数、partial 和可调用对象；
+不修改训练脚本模块中的原函数。平台包装后仅保留 `(*args, **kwargs)` 签名，或签名无法读取时，按标准 scheduler
+约定用第 0 个位置参数作为回调；存在已知固定位置参数时优先按名称定位，不猜测未知
+固定参数。启动能力记录的 scheduler 条目通过 `callback_binding` 输出参数名、位置及
+`named_parameter` / `positional_fallback` / `keyword_only_fallback` 绑定策略。
+回调返回普通二元 tuple/list 时，仅替换其中可调用的
+loss，保留 output 对象和容器类型；不支持的返回结构原样传递并最多警告一次。
+loss 返回值和业务异常均原样传播，异常不会触发重试。包装器不主动执行 loss。
+`loss_func=None`、非最后 PP/VP stage 未调用 loss，以及 `collect_non_loss_data=True`
+或 loss 关键字 `non_loss_data=True` 均不产生 loss 采样。
+
+三个区段独立申请 ticket，每个 region 每窗口仍最多一对 Event。当前流 Event 仅覆盖
+已有流依赖可见的工作；不新增 synchronize 或 Work.wait，也不测量精确通信/等待时间。
+VP/site 独立轮转可导致区段对应不同调用，应先匹配执行上下文再并列查看，不做跨调用
+相减。三个区段不保证相加等于完整 forward。新增区段均不进入设备退化融合的主计算
+证据集合；Top-K 仍为受影响区段排序，并不因这次采样扩展而成为根因排序。
+
+真实 MUSA 验收需分别在模型前向和 loss 路径注入干扰，确认耗时增长落在预期区段；
+再复现上游 rank 10 和末级 rank 18 场景，核对本地计算指标与 loss 等待增长。
+Python 假设备测试仅验证采样边界、异步导出及 Event 数量，不替代设备流语义验证。
 
 ## 7. AsyncEventSampler 状态机
 
@@ -394,14 +427,14 @@ Analyzer 将告警输出为一行 JSON，包含原始 rank 信息、原始耗时
 发布环境使用 `STRAGGLER_DEBUG_RECORDS=0|1|auto`。0 完全关闭；1 对每条有效记录始终
 输出；auto 在内存中维护默认 64 MiB 的全局环形缓冲，首次收到已通过 iteration
 状态机顺序检查的慢 iteration 后，只回放并继续输出对应 JOB。它连续看到默认 3 个正常
-iteration 后关闭；持续慢时最多采集 `required_slow_iterations + auto_debug_post_alert_iterations` 个 iteration，然后进入冷却，直至连续正常恢复。
+iteration 后关闭；持续慢时继续流式采集直到恢复，内存缓冲仍有界。stdout 日志应由部署环境轮转。
 
 auto 启停分别输出 `straggler_auto_debug_started` 和
 `straggler_auto_debug_stopped`。事件包含触发/当前 iteration、停止原因、回放记录数与
 字节数，以及因容量被淘汰的累计记录数和字节数。前置缓冲按估算的字符串及条目保留字节
 严格淘汰最旧记录；不会无界增长。累计淘汰数跨越 1、2、4、8…阈值时输出
 `straggler_auto_debug_records_dropped` 聚合事件。JOB 过期 GC 同时清理其缓冲、
-活动会话和冷却状态。
+活动会话状态。
 
 Analyzer 的 `--debug-records` 默认关闭。打开后，每条通过 `MetricRecord::is_valid()`
 校验的输入都会在进入 iteration/cohort/history 处理前，以
@@ -555,7 +588,10 @@ signal/impact 置信度。单项 NodeAlert 分为受影响 rank 与 pair peer �
 median/MAD cohort 没有唯一 pair，因此 `pair_peer` 为空或省略，并在钉钉中显示“无固定 pair”。
 `host_ip` 由 Analyzer 以 TCP 对端地址覆盖填充；它是
 Analyzer 实际观察到的源 IP，在 NAT 或代理环境下不保证等于物理机管理 IP。
-正文不使用表格、图片或 emoji 箭头，保证不同钉钉客户端都能直接阅读、搜索和复制。
+正文保留可直接阅读、搜索和复制的纵向文字；慢迭代消息末尾可附动态 rank 前向耗时
+柱状图。图表使用全部已收到的原始前向采样，不受文字机器 Top 3 或 rank 候选 Top-K
+截断。正常对照仅来自此前最近 4 个正常迭代；按 PP 动态选取变化明显的阶段，并保留
+阶段内较正常的 rank 作为对照，不将图表差异解释为因果证明。
 
 ### 设备计算退化融合
 
@@ -699,14 +735,14 @@ rank 相对检测与作业影响采用以下组合：
 | 迭代影响 | rank 证据 | 动作 |
 | --- | --- | --- |
 | 正常 | 有或无 | 输出 timing/NodeAlert JSON，不发送迭代钉钉通知 |
-| 超阈值但 streak 未满 | 有或无 | 输出 timing，不输出 slowdown/钉钉 |
-| 连续严重变慢且 streak 已满 | 有 | 输出 slowdown，附按投影解释度排序的 Top-K |
+| 超阈值但 streak 未满 | 有或无 | 输出 timing 和 diagnostic（含候选），不输出 slowdown/钉钉 |
+| 连续严重变慢且 streak 已满 | 有 | 输出 slowdown，分别附前向/直接路径与下游同步等待候选，各自按不同 rank 取 Top-K |
 | 连续严重变慢且 streak 已满 | 无 | 输出 slowdown，标记未定位并提示排查通信、数据和 optimizer |
 
 Analyzer 会为同一 `JOB_ID + iteration_id` 暂存 timing 和受影响 rank 条目，允许来自不同 Agent 的两类 TCP batch
 记录乱序到达。连续慢轮数达到门槛后，当前 iteration 默认等待 5 秒再通知，使对应 cohort
 有时间 finalize。timing/slowdown JSON 与钉钉正文都会携带当前连续数和要求值。
-条目不要求已经形成 NodeAlert；所有 ratio 大于 1 的样本都可进入 Top-K。每项携带
+条目不要求已经形成 NodeAlert；所有 ratio 大于 1 的样本都可进入分组 Top-K。前向/直接路径使用独立的 `iteration_forward_top_k`（默认 12），下游 loss 等待使用 `iteration_top_k`（默认 3），optimizer、device/iteration 同步等辅助证据使用 `iteration_auxiliary_top_k`（默认 3）。三组各自排序，避免辅助观测或 loss 等待挤掉前向/EP 线索。同一 rank 可在不同组分别出现，以保留阶段差异。每项携带
 `attribution_role`、`attribution_scope`，pairwise 模式额外携带 `pair_peer`。
 `high_confidence=true` 表示统计信号通过 peer/temporal/absolute/streak 门槛；
 它和解释度都不直接证明故障源。Analyzer 将采样点的单次额外耗时乘以
@@ -721,10 +757,23 @@ impact_confidence  = high_confidence &&
 
 slowdown JSON 输出 `signal_confidence_candidates`、`impact_confidence_candidates` 和最大
 解释度。`high_confidence_candidates` 继续等于统计信号高置信度数量；为兼容既有消费者，
-`causal_confidence` 与 `causal_confidence_candidates` 保留为 impact 字段的同值别名。
+`causal_confidence` 与 `causal_confidence_candidates` 保留字段，当前分别为 `false` 和 `0`；
+同步等待、统计异常和解释度都不构成故障源的因果证明。解释度是可能超过 100% 的外推估计。
 钉钉只使用“受影响 rank”“高解释度关联”和 `impact_confidence`，不再称为根因候选。
 单位工作量条目的估算额外耗时为 `elapsed_ms - comparison_baseline * work_units`，
 原始耗时模式为 `elapsed_ms - comparison_baseline`。
+
+慢迭代诊断还独立输出 `topology_residual_candidates`。对 `forward_callback_span`，Analyzer
+使用每 rank 的历史中位数计算有符号耗时变化，在每个 PP 内按主机聚合同一主机上不同 EP rank
+的变化中位数，再与其他主机的中位数比较。主机偏离达到
+`max(25 ms, 4.5 × 1.4826 × peer-host MAD)` 并同方向连续至少 3 轮，才显示为拓扑残差候选。
+检测包含高于和低于同 PP 主机变化的两侧偏离；低侧偏离可能表示该机进入同步点的时间与同伴
+不同，不能据此认定它是源或等待方。该候选不增加 `high_confidence`、`impact_confidence` 或
+`causal_confidence` 计数，仅作为机器级排查线索。钉钉最多输出 3 台不同主机，按残差绝对值与
+自适应阈值的比值排序；同一主机若出现在多个 PP，只保留得分最高的 PP 项。再与 rank 候选按
+主机合并，拓扑偏离机器优先展示，每台机器只摘要最强 rank 证据；原始 JSON 保留完整 rank 列表。
+没有拓扑偏离时，高置信的前向路径或直接计算证据优先于 loss callback 和同步等待候选；解释度只在
+证据类别相同时参与排序。
 
 未设置理论迭代时间、但设置了 overrun ratio 或 warmup 时，会安装计时 hook 并自动学习
 基线；三个 iteration 变量全空或配置非法时，hook 停用，NodeAlert 保持原来的直接通知
@@ -911,8 +960,8 @@ python -m megatron_straggler_patch.launcher \
 | `--debug-records` | false | 输出每条有效原始 rank 记录；仅用于短时诊断 |
 | `--auto-debug-records` | false | 首次慢 iteration 自动回放并采集对应 JOB；与 `--debug-records` 互斥 |
 | `--auto-debug-buffer-bytes` | 67108864 | auto 模式全局前置环形缓冲字节上限 |
-| `--auto-debug-recovery-iterations` | 3 | auto 会话关闭及冷却解除所需连续正常 iteration |
-| `--auto-debug-post-alert-iterations` | 3 | 告警确认阈值之后继续采集的 iteration 数 |
+| `--auto-debug-recovery-iterations` | 3 | auto 会话关闭所需连续正常 iteration |
+| `--auto-debug-post-alert-iterations` | 3 | 已弃用；兼容旧命令，不再截断故障窗口 |
 | `--max-pending-cohorts` | 0（自动） | `PP × EP × region_slots × concurrent_windows × 2`，最小 1024；正值显式覆盖 |
 | `--max-finalized-tombstones` | 0（自动） | `PP × EP × region_slots × ceil(finalized_TTL/window_ms) × 2`，最小 10000 |
 | `--max-rank-histories` | 0（自动） | `world_size × region_slots`，默认限制在 200000～500000；正值显式覆盖 |
@@ -931,6 +980,8 @@ python -m megatron_straggler_patch.launcher \
 | `--iteration-correlation-wait-ms` | 5000 | 慢 iteration 等待候选乱序到达的时间 |
 | `--required-slow-iterations` | 5 | 同一 JOB 严格连续慢 iteration 的告警门槛 |
 | `--iteration-top-k` | 3 | slowdown 告警最多携带的候选数 |
+| `--iteration-forward-top-k` | 12 | slowdown 告警最多携带的前向/直接路径 rank 数 |
+| `--iteration-auxiliary-top-k` | 3 | slowdown 告警最多携带的 optimizer/device 同步辅助 rank 数 |
 | `--suppressed-anomaly-log` | 未启用 | 被正常 iteration 门控抑制的 hook episode 独立 JSONL 路径 |
 | `--suppressed-anomaly-max-bytes` | 67108864 | 活跃 JSONL 的轮转上限（字节） |
 | `--suppressed-anomaly-retained-files` | 5 | 最多保留的轮转备份数 |
@@ -1034,6 +1085,17 @@ Analyzer 每次输出 straggler_analyzer_stats 时会 best-effort 读取 Linux /
 - 告警关联的 MUSA/GPU 频率、温度、功耗、ECC、PCIe 与 NUMA 数据。
 
 ### 17.1 钉钉通知
+
+慢迭代通知默认在后台生成 PNG 柱状图，使用 Rust 渲染和内嵌中文字体。
+发布启动器默认将图片写在 `analyzer.log` 同一目录；直接重定向输出时也自动检测日志
+目录。`STRAGGLER_DINGTALK_CHART_DIR` 可覆盖保存位置；无法检测日志目录时回退到
+`$OUTPUT_DIR/straggler-charts`，否则 `./straggler-charts`。消息末尾列出每张图的服务器
+绝对路径。可选的 `STRAGGLER_DINGTALK_CHART_BASE_URL` 指定目录的 HTTP(S) 图片
+服务地址。Webhook 本身不能上传本地 PNG；未提供图片地址时正常保存图片并发送路径，
+配置地址后额外附 Markdown 图片。服务器文件路径在钉钉里仅显示为文字。
+设置 `STRAGGLER_DINGTALK_CHART_ENABLED=false` 可关闭图表和对应缓存。
+图表只在通过冷却和入队后绘制；绘图失败继续发送文字，图片文件最多保留 128 张。
+数据缓存有独立的作业、待关联迭代、rank 和调用样本上限，并跟随作业 TTL 清理。
 
 在 Analyzer 进程环境中设置 `STRAGGLER_DINGTALK_WEBHOOK` 即可启用钉钉自定义机器人
 通知；未设置或为空时保持关闭。Webhook 是密钥，应通过 Kubernetes Secret、Slurm
@@ -1185,3 +1247,29 @@ python python/tools/x1w_musa_probe.py
 12. 为 `ENABLE_ASYNC_CKPT=1` 的 DLrover flash-checkpoint 增加独立 D2H staging 适配。
 
 任何优化都必须优先保持“训练路径无 collective、无 synchronize、无阻塞回压”这一核心边界。
+
+### 21.1 压力注入回归验证中发现的两个具体盲区（2026-10 日志复核）
+
+通过真实训练日志（jb-aitrain-163560564344248960）结合 `replay-pressure`
+注入工具复核三类压力（`kernel_stress.py --mode compute/hbm`、
+`transfer_stress.py --direction h2d/d2h`）对定位能力的影响，确认了两个与条目 7
+相关、但此前未被量化记录的具体风险：
+
+- **`batch_h2d` 在标准训练配置下对 `transfer_min_bytes` 默认值 100% 不可见**。
+  `forward_step`/`get_batch_on_this_tp_rank` 中单次 H2D 拷贝的真实负载通常只有
+  数十 KiB 量级（示例日志中稳定为 32768 bytes），远低于默认 16 MiB 边界，因此
+  `records_filtered_below_min_bytes` 会吞掉该 region 的全部记录——cohort 从不
+  建立，任何打在输入 batch H2D 路径上的传输类压力（含真实 PCIe 争抢）都不会
+  被分析，也不会体现在 `decisions_*`/`alerts_*` 任一计数器中。在为条目 7 设计
+  分桶/回归归一化模型时，应同时允许按 region 配置独立的最小字节边界（而非仅
+  一个全局 `transfer_min_bytes`），否则修复小工作量归一化后这类 region 仍会在
+  过滤阶段被提前丢弃。
+- **流水线/EP 同步传播会让同机其他 rank 的前向回调耗时高于注入 rank**。因此
+  `forward_callback_span` 用来呈现前向/EP 路径异常并按独立 Top-K 保留；它不能单独
+  将其中耗时最大的 rank 标为故障源。`loss_callback_span` 独立归入下游等待候选，
+  不与前向候选争夺展示名额。根因标记仍要求同一 rank 至少两个主计算 region 出现
+  自身历史退化和 peer 异常；若无这类直接佐证，报告路径影响并保持根因未定位。
+
+短故障诊断使用 `straggler_iteration_diagnostic`，结构与 slowdown 相同，但不触发通知；
+`diagnostics_emitted` 与正式 `notifications_emitted` 分开统计。每轮关联等待后只输出一次。
+内部候选容量默认 256，通过 `--iteration-candidate-capacity` 调整；展示分为前向/直接路径、下游 loss 等待、辅助/同步三组，各组按不同 rank 取 Top-K。`optimizer_update_compute` 不算前向证据，`forward_device_span` 不算 loss 等待证据。`forward_callback_span` 可参与自身历史分析和前向路径候选排序，但只有多个主计算 region 的自身退化证据才能把 rank 标为 `suspected_source`；`loss_callback_span` 只作为下游影响展示。

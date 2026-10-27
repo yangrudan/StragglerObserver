@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import importlib
 from contextvars import ContextVar
@@ -9,6 +10,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .compat import get_detector
+from .safety import ObservationGuard, observation_context
 
 HYBRID_OPTIMIZER_CLASS = "megatron.core.optimizer.cpu_offloading.hybrid_optimizer:HybridDeviceOptimizer"
 HYBRID_OPTIMIZER_H2D_HOOK = HYBRID_OPTIMIZER_CLASS + "._register_param_copy_back_gpu_hook"
@@ -74,8 +76,16 @@ _ACTIVE_TRANSFER_SCOPE: ContextVar[ScopedTransferHook | None] = ContextVar(
 def optimizer_bytes(optimizer: Any) -> int:
     """Best-effort byte count for parameters copied from CPU to accelerator."""
     total = 0
-    for group in getattr(optimizer, "param_groups", ()):
-        for param in group.get("params", ()):
+    groups = getattr(optimizer, "param_groups", ())
+    if type(groups) not in (list, tuple):
+        return 0
+    for group in groups:
+        if type(group) is not dict:
+            continue
+        parameters = group.get("params", ())
+        if type(parameters) not in (list, tuple):
+            continue
+        for param in parameters:
             try:
                 total += int(param.numel()) * int(param.element_size())
             except (AttributeError, TypeError, ValueError):
@@ -140,13 +150,22 @@ def wrap_scoped_transfer_target(spec: ScopedTransferHook) -> bool:
     if getattr(original, "__low_overhead_straggler_transfer_scope__", False):
         return False
 
-    @functools.wraps(original)
-    def wrapped(*args: Any, **kwargs: Any):
+    guard = ObservationGuard(spec.capability_key)
+
+    @contextlib.contextmanager
+    def scope():
         token = _ACTIVE_TRANSFER_SCOPE.set(spec)
         try:
-            return original(*args, **kwargs)
+            yield
         finally:
             _ACTIVE_TRANSFER_SCOPE.reset(token)
+
+    @functools.wraps(original)
+    def wrapped(*args: Any, **kwargs: Any):
+        if guard.disabled:
+            return original(*args, **kwargs)
+        with observation_context(guard, scope):
+            return original(*args, **kwargs)
 
     wrapped.__low_overhead_straggler_transfer_scope__ = True
     wrapped.__low_overhead_straggler_original__ = original
@@ -162,23 +181,34 @@ def wrap_tensor_transfer_primitive(tensor_type: type[Any], operation: str) -> bo
     if getattr(original, "__low_overhead_straggler_transfer_primitive__", False):
         return False
 
-    @functools.wraps(original)
-    def wrapped(tensor: Any, *args: Any, **kwargs: Any):
+    guard = ObservationGuard(f"Tensor.{operation}")
+
+    def measurement(tensor):
         scope = _ACTIVE_TRANSFER_SCOPE.get()
         if scope is None or operation not in scope.operations or not _should_measure_primitive(operation, tensor):
-            return original(tensor, *args, **kwargs)
-
-        try:
-            detector = get_detector()
-            ticket = detector.claim_region(
-                scope.region,
-                require_execution_context=scope.require_execution_context,
-            )
-        except Exception:
-            ticket = None
+            return None
+        detector = get_detector()
+        ticket = detector.claim_region(scope.region, require_execution_context=scope.require_execution_context)
         if ticket is None:
+            return None
+        return detector.measure_claimed(ticket, _tensor_bytes(tensor))
+
+    @functools.wraps(original)
+    def wrapped(tensor: Any, *args: Any, **kwargs: Any):
+        # Keep the inactive Tensor primitive path as a single ContextVar check.
+        if guard.disabled:
             return original(tensor, *args, **kwargs)
-        with detector.measure_claimed(ticket, _tensor_bytes(tensor)):
+        try:
+            inactive = _ACTIVE_TRANSFER_SCOPE.get() is None
+        except Exception as error:
+            guard.fail(error)
+            inactive = True
+        if inactive:
+            return original(tensor, *args, **kwargs)
+        context = guard.call(measurement, tensor)
+        if context is None:
+            return original(tensor, *args, **kwargs)
+        with observation_context(guard, lambda: context):
             return original(tensor, *args, **kwargs)
 
     wrapped.__low_overhead_straggler_transfer_primitive__ = True
@@ -229,9 +259,14 @@ def wrap_optimizer_h2d_registration(owner: type[Any]) -> bool:
 
     @functools.wraps(original)
     def wrapped(instance: Any, *args: Any, **kwargs: Any):
+        guard = ObservationGuard("optimizer_h2d")
         active_samples: dict[int, Any] = {}
+        handles: list[Any] = []
 
         def start_h2d_sample(optimizer: Any, _args: Any, _kwargs: Any) -> None:
+            guard.call(start, optimizer)
+
+        def start(optimizer: Any) -> None:
             detector = get_detector()
             accelerator = detector.accelerator
             if accelerator is None:
@@ -239,35 +274,59 @@ def wrap_optimizer_h2d_registration(owner: type[Any]) -> bool:
             ticket = detector.claim_region("optimizer_h2d", require_execution_context=False)
             if ticket is None:
                 return
-            try:
-                stream = instance._h2d_stream
-                stream.wait_stream(accelerator.current_stream())
-                with accelerator.stream(stream):
-                    active = detector.start_claimed(ticket)
-                if active is not None:
-                    active_samples[id(optimizer)] = active
-            except Exception:
-                return
+            # Observe the existing copy stream; never add a stream dependency.
+            with accelerator.stream(instance._h2d_stream):
+                active = detector.start_claimed(ticket)
+            if active is not None:
+                active_samples[id(optimizer)] = active
 
         def stop_h2d_sample(optimizer: Any, _args: Any, _kwargs: Any) -> None:
+            guard.call(stop, optimizer)
+
+        def stop(optimizer: Any) -> None:
             active = active_samples.pop(id(optimizer), None)
             if active is None:
                 return
-            try:
-                accelerator = get_detector().accelerator
-                if accelerator is None:
-                    return
-                with accelerator.stream(instance._h2d_stream):
-                    get_detector().finish_claimed(active, optimizer_bytes(optimizer))
-            except Exception:
+            detector = get_detector()
+            accelerator = detector.accelerator
+            if accelerator is None:
                 return
+            with accelerator.stream(instance._h2d_stream):
+                detector.finish_claimed(active, optimizer_bytes(optimizer))
 
-        cpu_optimizers = tuple(instance.cpu_optimizers)
-        for optimizer in cpu_optimizers:
-            optimizer.register_step_post_hook(start_h2d_sample)
-        result = original(instance, *args, **kwargs)
-        for optimizer in cpu_optimizers:
-            optimizer.register_step_post_hook(stop_h2d_sample)
+        def cpu_optimizers():
+            optimizers = instance.cpu_optimizers
+            # Observing a generator would consume inputs needed by the original.
+            return tuple(optimizers) if type(optimizers) in (list, tuple) else ()
+
+        def register(optimizer, callback):
+            handle = optimizer.register_step_post_hook(callback)
+            if handle is not None:
+                handles.append(handle)
+
+        def rollback():
+            # Handles may be unavailable in third-party optimizers; disabled
+            # callbacks remain inert even when removal is unsupported/fails.
+            guard.disabled = True
+            active_samples.clear()
+            for handle in handles:
+                guard.call(lambda handle=handle: handle.remove(), force=True)
+            handles.clear()
+
+        optimizers = guard.call(cpu_optimizers, default=())
+        for optimizer in optimizers:
+            guard.call(register, optimizer, start_h2d_sample)
+        if guard.disabled:
+            rollback()
+        try:
+            result = original(instance, *args, **kwargs)
+        except BaseException:
+            rollback()
+            raise
+        for optimizer in optimizers:
+            guard.call(register, optimizer, stop_h2d_sample)
+        if guard.disabled:
+            rollback()
         return result
 
     wrapped.__low_overhead_straggler_hook__ = True
