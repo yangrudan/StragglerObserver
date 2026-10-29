@@ -79,7 +79,7 @@ class FakeDetector:
 
 
 class TestX1WMusaAdapter(unittest.TestCase):
-    def test_musa_iteration_finishes_at_existing_post_step_sync(self):
+    def test_musa_iteration_finishes_without_post_step_sync(self):
         owner = types.SimpleNamespace(train_step=lambda value: value + 1)
 
         class SyncOwner:
@@ -106,7 +106,8 @@ class TestX1WMusaAdapter(unittest.TestCase):
                 )
             )
             self.assertEqual(owner.train_step(3), 4)
-            detector.report_iteration.assert_not_called()
+            detector.advance_iteration.assert_called_once()
+            detector.report_iteration.assert_called_once()
             synchronize_owner.synchronize()
 
         self.assertEqual(synchronize_owner.calls, 1)
@@ -142,12 +143,25 @@ class TestX1WMusaAdapter(unittest.TestCase):
                 )
             )
             self.assertEqual(owner.train_step(), "ok")
-            detector.report_iteration.assert_not_called()
-            synchronize_owner.synchronize()
+            detector.report_iteration.assert_called_once()
 
         detector.set_iteration_hook_active.assert_called_once_with(True)
         detector.report_iteration.assert_called_once_with(0, 100.0)
         detector.advance_iteration.assert_called_once_with(0)
+
+    def test_nonzero_rank_advances_multiple_steps_without_sync(self):
+        owner = types.SimpleNamespace(train_step=lambda: "ok")
+        sync_owner = types.SimpleNamespace(synchronize=MagicMock())
+        detector = MagicMock(enabled=True, my_rank=1)
+        with patch("megatron_straggler_patch.platforms.x1w_musa.get_detector", return_value=detector), patch(
+            "megatron_straggler_patch.platforms.x1w_musa._current_iteration", side_effect=[8, 9, 10]
+        ):
+            _wrap_musa_iteration_timing(owner, sync_owner, IterationTimingConfig())
+            for _ in range(3):
+                self.assertEqual(owner.train_step(), "ok")
+        self.assertEqual([c.args[0] for c in detector.advance_iteration.call_args_list], [8, 9, 10])
+        detector.report_iteration.assert_not_called()
+        sync_owner.synchronize.assert_not_called()
 
     def test_checkpoint_targets_cover_current_megatron_and_legacy_x1w(self):
         self.assertEqual(

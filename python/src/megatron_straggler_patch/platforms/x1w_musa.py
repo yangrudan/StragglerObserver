@@ -28,7 +28,6 @@ X1W_CHECKPOINT_CLASSES = (MEGATRON_CHECKPOINT_CLASS, LEGACY_X1W_CHECKPOINT_CLASS
 X1W_CHECKPOINT_CLASS = LEGACY_X1W_CHECKPOINT_CLASS
 MUSA_ITERATION_HOOK_PATH = "musa_patch.training:train_step"
 
-_iteration_timing_local = threading.local()
 
 
 def _checkpoint_bytes(write_buckets: Iterable[Any]) -> int:
@@ -115,42 +114,15 @@ def _current_iteration() -> int:
 
 
 def _wrap_musa_iteration_timing(owner: Any, synchronize_owner: Any, config: IterationTimingConfig) -> bool:
-    """Finish rank-zero iteration timing at X1W's existing post-step synchronization."""
+    """Measure host train_step duration and advance without requiring a later sync."""
     original = getattr(owner, "train_step")
     if getattr(original, "__low_overhead_straggler_musa_iteration_hook__", False):
         get_detector().set_iteration_hook_active(True)
         return False
 
-    original_synchronize = getattr(synchronize_owner, "synchronize")
-    if getattr(original_synchronize, "__low_overhead_straggler_musa_iteration_sync__", False):
-        raise RuntimeError("MUSA iteration synchronize hook exists without train_step hook")
     guard = ObservationGuard("musa_iteration_timing")
 
-    def clear_pending():
-        _iteration_timing_local.pending = None
-
-    def finish_pending():
-        pending = getattr(_iteration_timing_local, "pending", None)
-        clear_pending()
-        if pending is not None:
-            detector, iteration_id, started_ns = pending
-            if started_ns is not None:
-                elapsed_ms = (time.perf_counter_ns() - started_ns) / 1_000_000.0
-                detector.report_iteration(iteration_id, elapsed_ms)
-            detector.advance_iteration(iteration_id)
-
-    @functools.wraps(original_synchronize)
-    def synchronize_wrapped(*args: Any, **kwargs: Any):
-        try:
-            result = original_synchronize(*args, **kwargs)
-        except BaseException:
-            guard.call(clear_pending, force=True)
-            raise
-        guard.call(finish_pending)
-        return result
-
     def prepare():
-        clear_pending()
         detector = get_detector()
         iteration_id = _current_iteration()
         should_measure = detector.enabled and detector.my_rank == 0 and config.should_measure(iteration_id)
@@ -164,33 +136,25 @@ def _wrap_musa_iteration_timing(owner: Any, synchronize_owner: Any, config: Iter
     def finish_step(state):
         detector, iteration_id, started_ns, device_span = state
         detector.finish_iteration_device_span(device_span)
-        _iteration_timing_local.pending = (detector, iteration_id, started_ns)
+        if started_ns is not None:
+            elapsed_ms = (time.perf_counter_ns() - started_ns) / 1_000_000.0
+            detector.report_iteration(iteration_id, elapsed_ms)
+        detector.advance_iteration(iteration_id)
 
     @functools.wraps(original)
     def train_step_wrapped(*args: Any, **kwargs: Any):
         state = guard.call(prepare)
-        try:
-            result = original(*args, **kwargs)
-        except BaseException:
-            guard.call(clear_pending, force=True)
-            raise
-        # musa_patch.training.train() immediately calls torch.musa.synchronize()
-        # after train_step. Defer the finish timestamp to that existing sync so
-        # device work is included without adding another synchronization.
+        result = original(*args, **kwargs)
         if state is not None:
             guard.call(finish_step, state)
         return result
 
-    synchronize_wrapped.__low_overhead_straggler_musa_iteration_sync__ = True
-    synchronize_wrapped.__low_overhead_straggler_original__ = original_synchronize
     train_step_wrapped.__low_overhead_straggler_musa_iteration_hook__ = True
     train_step_wrapped.__low_overhead_straggler_original__ = original
     try:
-        setattr(synchronize_owner, "synchronize", synchronize_wrapped)
         setattr(owner, "train_step", train_step_wrapped)
         get_detector().set_iteration_hook_active(True)
     except Exception:
-        guard.call(lambda: setattr(synchronize_owner, "synchronize", original_synchronize), force=True)
         guard.call(lambda: setattr(owner, "train_step", original), force=True)
         raise
     return True

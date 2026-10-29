@@ -273,7 +273,7 @@ claim 成功后：
 
 ### 7.3 advance_window
 
-iteration timing 可使用显式预期时间，或只配置阈值/warmup 来启用自动基线。启用时，每个 rank 在一次成功的 `train_step` 及平台已有的 post-step synchronize 完成后推进窗口。三个 iteration 变量全空或配置非法导致其停用时，由 Megatron 调用 `stimer.report()` 推进窗口。迭代 hook 和 `stimer.report()` 不会重复推进：
+iteration timing 可使用显式预期时间，或只配置阈值/warmup 来启用自动基线。启用时，每个 rank 在一次成功的 `train_step` 返回后推进窗口。三个 iteration 变量全空或配置非法导致其停用时，由 Megatron 调用 `stimer.report()` 推进窗口。迭代 hook 和 `stimer.report()` 不会重复推进：
 
 1. `window_id += 1`；
 2. 清空本窗口 captured region；
@@ -709,10 +709,10 @@ X1W Kimi 的 `train()` 使用模块局部 `musa_patch.training.train_step()`，�
 包装这个实际调用入口。只有 global rank 0 使用 `time.perf_counter_ns()` 记录主机墙钟
 耗时；不插入 accelerator Event、collective、barrier 或新的 `synchronize()`。
 
-当前 X1W 循环在 `train_step()` 前后已经调用 `torch.musa.synchronize()`。适配器在
-module-local `train_step` 入口开始，在现有 post-step synchronize 返回后结束并立即通过
-非阻塞 UDS 发送 `region=iteration_wall_time`，因此包含设备完成时间但不改变原训练同步
-语义。其他平台在 `train_step()` 成功返回时结束计时。异常退出的未完成 step 不上报。
+X1W 各版本的训练循环不保证存在 post-step 同步。适配器在模块局部 `train_step`
+入口开始计时，成功返回时结束并推进采样窗口，通过非阻塞 UDS 发送
+`region=iteration_wall_time`。该值是主机侧调用耗时，不保证覆盖尚未完成的异步设备工作；
+设备耗时由独立 Event 采样记录。适配器不包装或新增同步调用，异常退出的 step 不上报。
 
 Analyzer 使用任务随记录携带的理论值和允许超出比例计算：
 

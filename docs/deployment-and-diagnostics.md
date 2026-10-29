@@ -463,8 +463,8 @@ slow = overrun_ratio >= configured_overrun_ratio
 
 通用 Megatron 包装 `megatron.training.training.train_step()`。X1W Kimi 的训练循环实际
 调用模块局部的 `musa_patch.training.train_step()`，因此平台适配器额外包装该入口，并
-在训练循环本来就会执行的 post-step `torch.musa.synchronize()` 返回后结束计时。这个
-实现包含已提交的设备工作，但不会新增一次同步。
+在 `train_step` 返回后结束计时并推进采样窗口，不依赖后续同步调用。
+该值为主机侧调用耗时，不保证覆盖尚未完成的异步设备工作；设备时间仍由 Event 采样。
 
 Analyzer 默认要求同一 JOB 的 iteration ID 严格连续慢 5 轮，才在第 5 轮打开告警门控。
 单个 checkpoint 等偶发长迭代仍输出 `straggler_iteration_timing`，但前四轮不会输出
@@ -592,8 +592,7 @@ Analyzer 重启不会恢复内存队列，队列满时尚未接纳的新通知�
   观测内部 `Exception` 会停用对应观测路径，并最多记录一次组件错误类型；日志输出本身
   失败也不会抛回训练。原 forward、loss、optimizer 和 train_step 每次调用只执行一次，
   不因观测失败重试，返回值正常返回；原训练异常及退出信号不被观测上下文吞掉或替换。
-  覆盖采样申请、Event 收尾、窗口推进、detector 初始化、启动诊断与 MUSA 原有同步点
-  后的计时。后台 exporter 意外失败时停止采样并计入 `query_failures`。
+  覆盖采样申请、Event 收尾、窗口推进、detector 初始化、启动诊断与 MUSA train_step 返回后的计时。后台 exporter 意外失败时停止采样并计入 `query_failures`。
 - optimizer H2D 观测只向已有 copy stream 记录 Event，不新增 `wait_stream` 或设备同步。
   观测回调部分注册失败时撤销自身已注册回调，保留训练原有 copy 回调；第三方 optimizer
   无法移除回调时，该观测回调停用为空操作。checkpoint 字节统计不消费训练的 generator
