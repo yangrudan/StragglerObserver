@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import subprocess
 import sys
@@ -108,7 +109,12 @@ def static_probe(case: dict[str, Any], megatron_root: Path, require_provider: bo
     else:
         from megatron_straggler_patch.patch import install
     from megatron_straggler_patch.device import TorchEventProvider
-    from megatron_straggler_patch.hooks import ATTENTION_CORE_HOOKS, DEFAULT_HOOKS
+    from megatron_straggler_patch.hooks import (
+        ATTENTION_CORE_HOOKS,
+        DEFAULT_HOOKS,
+        EXECUTION_HOOK_PATH,
+        ITERATION_HOOK_PATH,
+    )
     from megatron_straggler_patch.platforms.x1w_musa import X1W_CHECKPOINT_CLASSES
     from megatron_straggler_patch.transfer_hooks import HYBRID_OPTIMIZER_H2D_HOOK, SCOPED_TRANSFER_HOOKS
 
@@ -121,6 +127,17 @@ def static_probe(case: dict[str, Any], megatron_root: Path, require_provider: bo
         region_paths.setdefault(spec.region, []).append(spec.capability_key)
     region_paths["optimizer_h2d"] = [HYBRID_OPTIMIZER_H2D_HOOK]
     region_paths["checkpoint_d2h"] = [path + ".preload_tensors" for path in X1W_CHECKPOINT_CLASSES]
+    # This explicit compatibility probe intentionally loads candidate modules.
+    # Normal training leaves them pending until the entrypoint imports them.
+    probe_paths = {path for paths in region_paths.values() for path in paths}
+    probe_paths.update((EXECUTION_HOOK_PATH, ITERATION_HOOK_PATH))
+    for path in sorted(probe_paths):
+        if not results.get(path, "").startswith("pending:"):
+            continue
+        try:
+            importlib.import_module(path.split(":", 1)[0])
+        except Exception as error:
+            results[path] = f"skipped:{type(error).__name__}"
     provider = TorchEventProvider.detect()
     failures = []
     statuses = {}

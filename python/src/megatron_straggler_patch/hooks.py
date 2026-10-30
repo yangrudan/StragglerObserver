@@ -16,6 +16,7 @@ from typing import Any
 
 from .compat import get_detector
 from .execution import current_execution, execution_scope
+from .import_hook import ImportHooks
 from .iteration import IterationTimingConfig
 from .safety import ObservationGuard, observation_context
 
@@ -56,6 +57,11 @@ DEFAULT_HOOKS = (
     HookSpec("megatron.core.transformer.mlp:MLP.forward", "mlp_compute", "numel"),
     HookSpec(
         "megatron.core.transformer.moe.experts:TEGroupedMLP.forward",
+        "local_expert_compute",
+        "numel",
+    ),
+    HookSpec(
+        "megatron.core.transformer.moe.experts:SequentialMLP.forward",
         "local_expert_compute",
         "numel",
     ),
@@ -449,6 +455,9 @@ def _extra_hooks() -> list[HookSpec]:
         wrap_iteration_context = item.get("wrap_iteration_context", False)
         if not isinstance(path, str) or not path:
             raise ValueError("extra hook path must be a non-empty string")
+        module_name, separator, qualname = path.partition(":")
+        if not separator or not module_name or not qualname:
+            raise ValueError("extra hook path must be module:qualified.name")
         if not isinstance(region, str) or not region:
             raise ValueError("extra hook region must be a non-empty string")
         if work_units not in {"numel", "nbytes", "zero"}:
@@ -469,22 +478,21 @@ def _extra_hooks() -> list[HookSpec]:
     return hooks
 
 
-def install_default_hooks() -> dict[str, str]:
-    """Install execution metadata and default timing hooks fail-open."""
-    results: dict[str, str] = {}
-    try:
-        results[EXECUTION_HOOK_PATH] = "installed" if install_execution_context_hook() else "already-installed"
-    except Exception as exc:
-        results[EXECUTION_HOOK_PATH] = f"skipped:{type(exc).__name__}"
+def install_default_hooks(import_hooks: ImportHooks) -> dict[str, str]:
+    """Register built-in hooks; apply each only after its module has loaded."""
+    results = import_hooks.results
+
+    def register(path, installer):
+        import_hooks.register(path.split(":", 1)[0], path, lambda _module: installer())
+
+    register(EXECUTION_HOOK_PATH, install_execution_context_hook)
 
     try:
         iteration_timing = IterationTimingConfig.from_environment()
         if iteration_timing is None:
             results[ITERATION_HOOK_PATH] = "disabled:expected-iteration-ms-unset"
         else:
-            results[ITERATION_HOOK_PATH] = (
-                "installed" if install_iteration_timing_hook(iteration_timing) else "already-installed"
-            )
+            register(ITERATION_HOOK_PATH, lambda: install_iteration_timing_hook(iteration_timing))
     except Exception as exc:
         results[ITERATION_HOOK_PATH] = f"skipped:{type(exc).__name__}"
 
@@ -495,25 +503,13 @@ def install_default_hooks() -> dict[str, str]:
         extra_hooks = []
 
     for spec in (*DEFAULT_HOOKS, *extra_hooks):
-        try:
-            results[spec.path] = "installed" if install_hook(spec) else "already-installed"
-        except Exception as exc:
-            # Optional implementations differ by Megatron version. One missing
-            # hook must not disable training or other hooks.
-            results[spec.path] = f"skipped:{type(exc).__name__}"
+        register(spec.path, lambda spec=spec: install_hook(spec))
 
     for path in ATTENTION_CORE_HOOKS:
-        try:
-            results[path] = "installed" if install_attention_core_hook(path) else "already-installed"
-        except Exception as exc:
-            results[path] = f"skipped:{type(exc).__name__}"
+        register(path, lambda path=path: install_attention_core_hook(path))
 
     from .transfer_hooks import HYBRID_OPTIMIZER_H2D_HOOK, install_optimizer_h2d_hook, install_scoped_transfer_hooks
 
-    results.update(install_scoped_transfer_hooks())
-
-    try:
-        results[HYBRID_OPTIMIZER_H2D_HOOK] = "installed" if install_optimizer_h2d_hook() else "already-installed"
-    except Exception as exc:
-        results[HYBRID_OPTIMIZER_H2D_HOOK] = f"skipped:{type(exc).__name__}"
+    install_scoped_transfer_hooks(import_hooks)
+    register(HYBRID_OPTIMIZER_H2D_HOOK, install_optimizer_h2d_hook)
     return results

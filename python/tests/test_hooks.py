@@ -16,6 +16,7 @@ from megatron_straggler_patch.hooks import (
     install_iteration_timing_hook,
 )
 from megatron_straggler_patch.iteration import IterationTimingConfig
+from megatron_straggler_patch.import_hook import ImportHooks
 
 
 class TestHooks(unittest.TestCase):
@@ -37,8 +38,10 @@ class TestHooks(unittest.TestCase):
             sys.modules.pop(module.__name__, None)
 
     def test_invalid_extra_hooks_fail_open(self):
+        import_hooks = ImportHooks()
+        self.addCleanup(import_hooks.uninstall)
         with patch.dict("os.environ", {"MCORE_STRAGGLER_EXTRA_HOOKS": "not-json"}):
-            results = install_default_hooks()
+            results = install_default_hooks(import_hooks)
 
         self.assertEqual(results["MCORE_STRAGGLER_EXTRA_HOOKS"], "skipped:JSONDecodeError")
 
@@ -47,6 +50,14 @@ class TestHooks(unittest.TestCase):
         self.assertEqual(len(matches), 1)
         self.assertTrue(matches[0].path.endswith("ChunkOffloadHandler.reload"))
         self.assertEqual(matches[0].work_units, "state_nbytes")
+
+    def test_invalid_extra_hook_path_does_not_disable_default_import_hooks(self):
+        import_hooks = ImportHooks()
+        self.addCleanup(import_hooks.uninstall)
+        with patch.dict("os.environ", {"MCORE_STRAGGLER_EXTRA_HOOKS": '[{"path":"bad-path","region":"compute"}]'}):
+            results = install_default_hooks(import_hooks)
+        self.assertEqual(results["MCORE_STRAGGLER_EXTRA_HOOKS"], "skipped:ValueError")
+        self.assertIn(DEFAULT_HOOKS[0].path, results)
 
     def test_default_hooks_cover_optimizer_update_compute(self):
         matches = [spec for spec in DEFAULT_HOOKS if spec.region == "optimizer_update_compute"]

@@ -100,7 +100,10 @@ mkdir -p -- "$release_root/python" "$release_root/rust" "$release_root/scripts/b
 cp -r --no-preserve=mode,ownership,timestamps -- "$ROOT/python/src" "$release_root/python/"
 find "$release_root/python" -type d \( -name __pycache__ -o -name '*.egg-info' \) \
   -prune -exec rm -rf -- {} +
-install -m 0644 -- "$ROOT/python/pyproject.toml" "$release_root/python/"
+install -m 0644 -- \
+  "$ROOT/python/pyproject.toml" "$ROOT/python/setup.py" "$ROOT/python/MANIFEST.in" \
+  "$ROOT/python/megatron_straggler_patch.pth" "$ROOT/python/megatron_straggler_patch.start" \
+  "$release_root/python/"
 install -m 0755 -- "$ROOT/rust/target/release/straggler-analyzer" "$release_root/rust/"
 install -m 0755 -- "$ROOT/rust/target/release/straggler-node-agent" "$release_root/rust/"
 install -m 0644 -- "$ROOT/rust/analyzer/assets/FONT-LICENSE.txt" "$release_root/rust/CHART-FONT-LICENSE.txt"
@@ -129,6 +132,9 @@ for required_path in \
   straggler-observer/README-K8S.md \
   straggler-observer/RELEASE-METADATA \
   straggler-observer/python/pyproject.toml \
+  straggler-observer/python/setup.py \
+  straggler-observer/python/megatron_straggler_patch.pth \
+  straggler-observer/python/megatron_straggler_patch.start \
   straggler-observer/rust/straggler-analyzer \
   straggler-observer/rust/straggler-node-agent \
   straggler-observer/rust/CHART-FONT-LICENSE.txt \

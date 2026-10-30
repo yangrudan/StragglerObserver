@@ -602,7 +602,7 @@ class TestOptimizerH2DSafety(unittest.TestCase):
                 detector = FaultDetector(phase)
                 detector.accelerator = Mock()
                 detector.accelerator.stream.side_effect = lambda stream: (
-                    FaultContext(phase.removeprefix("stream_"))
+                    FaultContext(phase[len("stream_"):])
                     if phase.startswith("stream_")
                     else contextlib.nullcontext()
                 )

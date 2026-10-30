@@ -14,7 +14,10 @@ default:
 
 python-test:
   stage: test
-  image: python:3.13-slim-bookworm
+  image: python:${PYTHON_VERSION}-slim
+  parallel:
+    matrix:
+      - PYTHON_VERSION: ["3.8", "3.9", "3.10", "3.11", "3.12", "3.13", "3.14", "3.15"]
   cache:
     key:
       files:
@@ -24,13 +27,20 @@ python-test:
   variables:
     PIP_CACHE_DIR: "$CI_PROJECT_DIR/.cache/pip"
     PYTHONDONTWRITEBYTECODE: "1"
+    MCORE_STRAGGLER_AUTO_INSTALL: "0"
   before_script:
-    - python -m pip install --disable-pip-version-check 'pytest>=8,<10'
+    - python -m pip install --disable-pip-version-check 'pytest>=8,<10' 'setuptools>=68' wheel
   script:
     - bash -n scripts/release/kimi_k2/package_release.sh scripts/release/kimi_k2/install-straggler-observer.sh scripts/release/kimi_k2/source_kimi_k2_straggler.sh scripts/release/kimi_k2/run_kimi_k2_with_straggler.sh scripts/release/kimi_k2/bin/torchrun
     - python -m compileall -q python/src python/tests
     - python -m pip install --no-deps ./python
     - python -m pytest -q python/tests
+    - python -m pip wheel --no-deps --no-build-isolation ./python --wheel-dir "dist/python-$PYTHON_VERSION"
+  artifacts:
+    name: "straggler-observer-python-$PYTHON_VERSION-$CI_COMMIT_TAG"
+    expire_in: 30 days
+    paths:
+      - dist/python-*/*.whl
 
 rust-test:
   stage: test

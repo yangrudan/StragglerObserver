@@ -17,10 +17,7 @@ if (( MOE_ROUTER_TOPK < 1 || MOE_ROUTER_TOPK > NUM_EXPERTS )); then
     exit 2
 fi
 
-# The MUSA launcher uses transformer-impl=local, whose MoE expert container is
-# SequentialMLP rather than TEGroupedMLP. Install the equivalent outer expert
-# compute boundary without including router or token-dispatch communication.
-export MCORE_STRAGGLER_EXTRA_HOOKS=${MCORE_STRAGGLER_EXTRA_HOOKS:-'[{"path":"megatron.core.transformer.moe.experts:SequentialMLP.forward","region":"local_expert_compute","work_units":"numel","require_execution_context":true}]'}
+# SequentialMLP is observed automatically when its module loads.
 export MCORE_STRAGGLER_MODEL_LAYOUT_SIGNATURE=${MCORE_STRAGGLER_MODEL_LAYOUT_SIGNATURE:-"tp1-pp1-ep1-cp1-dp4-moe${NUM_EXPERTS}-topk${MOE_ROUTER_TOPK}-musa-v1"}
 
 echo "[straggler] enabling MUSA MoE: EP1 DP4 experts=$NUM_EXPERTS topk=$MOE_ROUTER_TOPK"

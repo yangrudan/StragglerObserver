@@ -1,17 +1,34 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = [
+    "setuptools>=68,<75.4; python_version < '3.9'",
+    "setuptools>=68; python_version >= '3.9'",
+    "wheel>=0.38",
+]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "megatron-straggler-patch"
 version = "0.1.0"
 description = "Low-overhead, fail-open compute and D2H straggler instrumentation for Megatron-LM"
-requires-python = ">=3.10"
+requires-python = ">=3.8"
+classifiers = [
+    "Programming Language :: Python :: 3.8",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+]
 
 [project.scripts]
 megatron-straggler-launch = "megatron_straggler_patch.launcher:main"
 megatron-straggler-metax-launch = "megatron_straggler_patch.metax_launcher:main"
 megatron-straggler-x1w-launch = "megatron_straggler_patch.x1w_launcher:main"
+
+[tool.setuptools]
+py-modules = ["_megatron_straggler_bootstrap"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

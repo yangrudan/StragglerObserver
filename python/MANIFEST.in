@@ -1,0 +1,2 @@
+include megatron_straggler_patch.pth
+include megatron_straggler_patch.start

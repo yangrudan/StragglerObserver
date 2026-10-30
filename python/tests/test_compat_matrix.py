@@ -1,8 +1,10 @@
 import importlib.util
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 TOOL_PATH = Path(__file__).parents[1] / "tools" / "compat_matrix.py"
 SPEC = importlib.util.spec_from_file_location("compat_matrix_tool", TOOL_PATH)
@@ -12,6 +14,26 @@ SPEC.loader.exec_module(compat_matrix)
 
 
 class TestCompatibilityMatrix(unittest.TestCase):
+    def test_static_probe_resolves_pending_hooks_without_importing_entrypoints(self):
+        key = "megatron.core.transformer.moe.experts:SequentialMLP.forward"
+        results = {key: "pending:module-not-imported", "pretrain_gpt:stimer": "pending:module-not-imported"}
+        case = dict(compat_matrix.load_cases()["cuda-dense-tp1-pp1-dp4"])
+        case["required_regions"] = ["local_expert_compute"]
+
+        def load(module_name):
+            self.assertEqual(module_name, key.split(":")[0])
+            results[key] = "installed"
+
+        with patch("megatron_straggler_patch.patch.install", return_value=results), patch(
+            "megatron_straggler_patch.device.TorchEventProvider.detect", return_value=None
+        ), patch.object(compat_matrix.importlib, "import_module", side_effect=load) as importer, patch.object(
+            compat_matrix, "revision", return_value="test-revision"
+        ), patch.object(sys, "path", list(sys.path)):
+            report = compat_matrix.static_probe(case, Path("/fixture"), require_provider=False)
+        importer.assert_called_once()
+        self.assertTrue(report["passed"], report["failures"])
+        self.assertEqual(report["region_status"]["local_expert_compute"], "installed")
+
     def test_matrix_covers_accelerators_models_and_parallel_axes(self):
         cases = compat_matrix.load_cases().values()
         self.assertEqual({case["accelerator"] for case in cases}, {"cuda", "musa"})

@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .compat import get_detector
+from .import_hook import ImportHooks
 from .safety import ObservationGuard, observation_context
 
 HYBRID_OPTIMIZER_CLASS = "megatron.core.optimizer.cpu_offloading.hybrid_optimizer:HybridDeviceOptimizer"
@@ -217,36 +218,22 @@ def wrap_tensor_transfer_primitive(tensor_type: type[Any], operation: str) -> bo
     return True
 
 
-def install_scoped_transfer_hooks() -> dict[str, str]:
-    """Install production-path H2D/D2H scopes and their Tensor primitives."""
-    results: dict[str, str] = {}
-    required_operations: set[str] = set()
-
+def install_scoped_transfer_hooks(import_hooks: ImportHooks) -> dict[str, str]:
+    """Watch transfer scopes and Tensor primitives without importing torch."""
     for spec in SCOPED_TRANSFER_HOOKS:
-        try:
-            installed = wrap_scoped_transfer_target(spec)
-            results[spec.capability_key] = "installed" if installed else "already-installed"
-            required_operations.update(spec.operations)
-        except Exception as exc:
-            results[spec.capability_key] = f"skipped:{type(exc).__name__}"
+        import_hooks.register(
+            spec.path.split(":", 1)[0],
+            spec.capability_key,
+            lambda _module, spec=spec: wrap_scoped_transfer_target(spec),
+        )
 
-    if not required_operations:
-        return results
-
-    try:
-        import torch
-    except Exception as exc:
-        results["torch.Tensor[scoped-transfer]"] = f"skipped:{type(exc).__name__}"
-        return results
-
+    required_operations = {operation for spec in SCOPED_TRANSFER_HOOKS for operation in spec.operations}
     for operation in sorted(required_operations):
         key = f"torch.Tensor.{operation}[scoped-transfer]"
-        try:
-            installed = wrap_tensor_transfer_primitive(torch.Tensor, operation)
-            results[key] = "installed" if installed else "already-installed"
-        except Exception as exc:
-            results[key] = f"skipped:{type(exc).__name__}"
-    return results
+        import_hooks.register(
+            "torch", key, lambda module, operation=operation: wrap_tensor_transfer_primitive(module.Tensor, operation)
+        )
+    return import_hooks.results
 
 
 def wrap_optimizer_h2d_registration(owner: type[Any]) -> bool:

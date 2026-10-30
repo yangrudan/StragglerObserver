@@ -81,6 +81,17 @@ Megatron training rank
 
 ## 4. Python 注入与启动过程
 
+安装 wheel 后，解释器通过 `site-packages/megatron_straggler_patch.pth` 注册轻量
+监听（支持 Python 3.8–3.15，其中 3.15 使用同名 `.start`）。此时只加载独立 bootstrap 模块，不加载
+观察器主体、Torch 或 Megatron，也不输出 capability 日志。首次导入 Megatron 前
+安装通用 import hooks；如果原程序先导入 `musa_patch`，则等待该模块完成平台替换，
+再安装 X1W 观察器。普通脚本、`python -m` 和 spawn worker 都采用同一机制。
+
+`MCORE_STRAGGLER_AUTO_INSTALL=0` 关闭自动接入；`python -S` 不处理启动文件。
+已有 launcher/显式安装仍可使用，bootstrap 会让它们负责初始化，避免重复安装或
+重入 X1W 的安装锁。wheel 启动入口不添加 `--log-straggler`，也不启动 Agent/Analyzer。
+下述 launcher 路径用于源码/editable 安装或需要平台兼容初始化的部署。
+
 ### 4.1 通用 launcher
 
 通用入口为：
@@ -97,7 +108,7 @@ python -m megatron_straggler_patch.launcher /path/to/Megatron-LM/pretrain_gpt.py
 4. 调用 `patch.install()`；
 5. 使用 `runpy.run_path(..., run_name="__main__")` 执行原脚本。
 
-脚本目录必须在安装 patch 之前进入 `sys.path`，因为 `install()` 本身需要导入 `megatron.core`。这保证从任意工作目录启动未安装的 Megatron 源码时，行为接近直接执行 `python pretrain_gpt.py`。
+脚本目录在安装 patch 之前进入 `sys.path`，使未安装的 Megatron 源码也能从任意工作目录启动。`install()` 只注册 import 回调，不主动导入 Torch、Megatron 或可选实现；原训练入口决定模块的加载顺序。
 
 ### 4.2 X1W launcher
 
@@ -120,7 +131,7 @@ python -m megatron_straggler_patch.x1w_launcher /path/to/pretrain_deepseekv3.py 
 
 ### 4.3 Monkey patch 范围
 
-`patch.install()` 完成：
+`patch.install()` 注册以下动作，在目标模块导入完成后执行；已加载的模块立即处理：
 
 - 将 `megatron.core.utils.StragglerDetector` 替换为兼容实现；
 - 将 `megatron.core.utils.__straggler__` 替换为同一单例；
@@ -129,7 +140,16 @@ python -m megatron_straggler_patch.x1w_launcher /path/to/pretrain_deepseekv3.py 
 - 安装默认区域 hook；
 - 解析并安装可选的额外 hook。
 
-安装过程是幂等的。可选模块缺失、版本差异或非法额外 hook 配置只会记录 `skipped:<ExceptionType>`，不能中止训练启动。
+安装过程是幂等的，同一模块可注册多个 hook，reload 后会对重新定义的函数再挂载。
+内置规则同时覆盖 `TEGroupedMLP.forward` 与 `SequentialMLP.forward`，无需为本地 MoE
+额外配置 `MCORE_STRAGGLER_EXTRA_HOOKS`。该变量仅用于自定义区域。
+
+尚未导入的模块显示 `pending:module-not-imported`；模块加载后更新为 `installed`、
+`already-installed` 或 `skipped:<ExceptionType>`。launcher 在启动及后续目标模块完成
+加载时输出 `straggler_capabilities`，诊断本身不会触发目标模块导入。未使用的可选模块
+可一直保持 pending。hook 安装失败不影响正常导入；训练模块自身的导入异常原样抛出。
+已导入模块可以补挂，但补挂前其他代码保存的函数别名无法追回，因此仍应由 launcher
+或训练入口前的 `import megatron_straggler_patch.auto` 启用观察器。
 
 ## 5. Execution Context
 
@@ -173,7 +193,7 @@ optimizer H2D 的 Event 使用原有 copy stream，不增加等待依赖；注�
 | 实际 `forward_step_func` 回调 | `forward_callback_span` | 0 | 是 | 包含 batch 准备和模型内部通信，排除 scheduler 随后调用的 loss |
 | 前向回调返回的实际 `loss_func` | `loss_callback_span` | 0 | 是 | 包含 loss 本地处理和可能的 collective 等待，不含 scheduler 在回调后的缩放等处理 |
 | `MLP.forward` | `mlp_compute` | 输入 tensor numel | 是 | 普通 MLP 计算 |
-| `TEGroupedMLP.forward` | `local_expert_compute` | 输入 token tensor numel | 是 | 本地 Expert 计算 |
+| `TEGroupedMLP/SequentialMLP.forward` | `local_expert_compute` | 输入 token tensor numel | 是 | 本地 Expert 计算 |
 | attention `_run_core_attention` / 低层 fallback | `attention_core_compute` | 输入 tensor numel | 是 | 嵌套去重；仅 TP1/CP1 |
 | `MixedPrecisionOptimizer/FP32Optimizer.step_with_ready_grads` | `optimizer_update_compute` | 0 | 否 | optimizer 更新计算；仅作辅助证据 |
 | `schedules.forward_step` 用户回调，或新版 `megatron.core.utils`/旧版 `megatron.training.utils` 的 `get_batch_on_this_tp_rank` 内 CPU `Tensor.cuda/musa` | `batch_h2d` | 单次源 tensor bytes | 是；旧 helper scope 可无 context | 输入 batch H2D |

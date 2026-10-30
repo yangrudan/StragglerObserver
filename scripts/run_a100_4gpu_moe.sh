@@ -48,7 +48,6 @@ select_local_experts() {
     TRANSFORMER_IMPL=local
     EXPERT_IMPL_TAG=sequential
     MOE_IMPL_ARGS=(--no-bias-gelu-fusion --no-bias-swiglu-fusion --no-bias-dropout-fusion) 
-    export MCORE_STRAGGLER_EXTRA_HOOKS=${MCORE_STRAGGLER_EXTRA_HOOKS:-'[{"path":"megatron.core.transformer.moe.experts:SequentialMLP.forward","region":"local_expert_compute","work_units":"numel","require_execution_context":true}]'}
 }
 
 select_te_experts() {

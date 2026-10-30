@@ -9,10 +9,22 @@ cd /home/yang/135-data/data/a100-megatron/straggler-observer/rust
 cargo build --release --workspace
 
 cd ../python
-python -m pip install --no-deps -e .
+python -m pip wheel --no-deps . --wheel-dir ../dist
+python -m pip install --force-reinstall --no-deps ../dist/megatron_straggler_patch-0.1.0-py3-none-any.whl
 ```
 
-也可以不安装 Python 包，直接把 `python/src` 加入 `PYTHONPATH`。
+wheel 将启动文件安装到当前解释器的 `site-packages` 根目录，普通 Python 和
+torchrun worker 启动时都会自动注册监听；首次导入 Megatron 时才加载观察器。
+同一个纯 Python wheel 支持 Python 3.8–3.15：3.8–3.14 使用 `.pth`，3.15 使用
+同名 `.start` 启动入口。这是启动方式的版本分工，并非要求 Python 3.15 才能运行。
+构建依赖会按解释器版本选择兼容的 setuptools；安装已构建 wheel 不需要构建工具。
+启动文件均登记在 wheel 的 `RECORD` 中，`pip uninstall megatron-straggler-patch`
+会一起移除。`MCORE_STRAGGLER_AUTO_INSTALL=0` 可临时关闭自动接入。
+
+开发时也可以 `pip install --no-deps -e .`，或把 `python/src` 加入 `PYTHONPATH`；
+这两种方式不安装自动启动文件，继续使用 launcher 或显式导入 `auto`。
+单独解压 wheel 后仅添加 `PYTHONPATH` 不会执行 `.pth`，应使用 pip 安装到 worker
+实际使用的 Python 环境。`python -S` 禁用了 `site`，同样不会自动启用观察器。
 
 制作 Kimi-K2/X1W 可分发包时运行：
 
@@ -33,6 +45,7 @@ GitLab CI 只在推送 Tag 时创建流水线。流水线会执行 Python/Shell 
 最终的 `.tar.gz` 与 `.sha256` 会上传到 Generic Package Registry，并自动创建与
 Tag 同名的 GitLab Release；可以从 `Deploy → Releases` 直接下载。流水线也会在
 `package-release` Job Artifacts 中保留一份制品作为构建记录。
+`python-test` Job Artifacts 另外提供包含自动启动入口的 `.whl`。
 
 推荐使用语义化版本 Tag：
 
@@ -93,10 +106,9 @@ export MCORE_STRAGGLER_SOCKET=/tmp/straggler-${SLURM_JOB_ID}.sock
 ## 启动未修改的 Megatron 入口
 
 Patch 必须早于 `pretrain_gpt.py` 导入，因为原入口在模块加载时保存了
-`StragglerDetector` 实例。推荐使用 launcher：
+`StragglerDetector` 实例。安装 wheel 后已自动满足这个顺序，可直接运行原训练命令：
 
 ```bash
-export PYTHONPATH=/home/yang/135-data/data/a100-megatron/straggler-observer/python/src:$PYTHONPATH
 export MCORE_STRAGGLER_SOCKET=/tmp/straggler-${SLURM_JOB_ID}.sock
 export MCORE_STRAGGLER_MODEL_LAYOUT_SIGNATURE=tp1-pp31-ep8-cp1-v1
 export MCORE_STRAGGLER_SAMPLE_EVERY_WINDOWS=1
@@ -109,11 +121,15 @@ export MCORE_STRAGGLER_ITERATION_WARMUP=5
 # 可选：显式覆盖自动基线。26000 ms 超出 80% 即 actual >= 46800 ms。
 # export MCORE_STRAGGLER_EXPECTED_ITERATION_MS=26000
 
-python -m megatron_straggler_patch.launcher \
-  /path/to/Megatron-LM/pretrain_gpt.py \
+python /path/to/Megatron-LM/pretrain_gpt.py \
   --log-straggler \
   <其余原训练参数>
 ```
+
+分布式训练同样直接使用原 `torchrun ... pretrain_gpt.py --log-straggler ...` 命令。
+`.pth` 负责安装观察器，不修改训练参数；`--log-straggler`、采样配置以及
+Agent/Analyzer 的启动仍按原方式提供。源码或 editable 安装继续使用
+`python -m megatron_straggler_patch.launcher SCRIPT [ARGS ...]`。
 
 ### 单机 4 卡 A100 快速验收
 
@@ -201,13 +217,27 @@ callback 可参与路径判断，但不会单独把 rank 标成 `suspected_sourc
 若入口由另一个 Python 模块控制，也可以在导入 Megatron 训练入口前执行：
 
 ```python
-import megatron_straggler_patch.auto  # 安装 patch 和默认 hooks
+import megatron_straggler_patch.auto  # 注册自动 import hooks
 ```
+
+观察器会在目标模块导入完成后自动挂载内置 hook；已加载模块会立即补挂。
+无需手工指定挂载时机，也无需为 `TEGroupedMLP` / `SequentialMLP` 分别配置 hook。
+wheel 已负责自动启用；仅源码/editable 方式需要 launcher 或上面的入口导入。
+
+启动时尚未加载的模块在 `straggler_capabilities` 中显示
+`pending:module-not-imported`，加载后会输出更新的 capability 记录。
+未使用的可选实现保持 pending 是正常现象；模块存在但目标方法不匹配则显示
+`skipped:<ExceptionType>`。诊断不会为了查看签名主动加载模块。
 
 ## X1W MUSA 平台适配
 
-X1W 的 `musa_patch` 必须先于 Megatron/Transformer Engine 相关模块加载，不能使用
-通用 launcher。专用适配层按以下顺序启动：
+X1W 的 `musa_patch` 必须先于 Megatron/Transformer Engine 相关模块加载。
+安装 wheel 后，如果原训练入口已经先导入 `musa_patch`，观察器会等平台补丁执行完毕，
+再自动选择 X1W 适配器；不会在平台初始化中途包装即将被替换的函数。
+如果原入口依赖专用 launcher 来导入 `musa_patch`，仍需保留专用 launcher。
+MetaX fused-kernel 修复、X1W native 的 reload/LayerNorm 等兼容动作也仍由相应
+launcher 或原训练环境负责，`.pth` 不主动选择或加载这些平台补丁。
+专用适配层按以下顺序启动：
 
 ```text
 import musa_patch
@@ -308,7 +338,7 @@ python $X1W_ROOT/straggler-observer/python/tools/x1w_musa_probe.py
 成功时输出一行 JSON，`provider` 应为 `musa`、`region` 应为
 `checkpoint_d2h`，并包含非零 `elapsed_ms` 和 `work_units`。
 
-额外 hook 可通过 JSON 配置，不需要修改本项目或 Megatron：
+内置区域无需额外配置。自定义区域的 hook 可通过 JSON 注册，在对应模块导入时自动安装：
 
 ```bash
 export MCORE_STRAGGLER_EXTRA_HOOKS='[

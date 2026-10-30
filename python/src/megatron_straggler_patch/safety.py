@@ -100,3 +100,9 @@ def install_observer(installer, reporter, *, adapter: str, extra_results=None):
         reporter(merged, adapter=adapter)
 
     guard.call(report)
+    # Import-driven installation returns live statuses. Report resolved hooks
+    # after each watched module loads, without forcing those imports at startup.
+    from .import_hook import HookResults
+
+    if isinstance(results, HookResults):
+        results.subscribe(lambda: guard.call(report))

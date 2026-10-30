@@ -1,4 +1,4 @@
-"""Import this module before Megatron entrypoints to install the patch."""
+"""Import before Megatron entrypoints to enable automatic import-time hooks."""
 
 from .patch import install
 from .safety import ObservationGuard

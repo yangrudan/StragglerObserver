@@ -37,13 +37,18 @@ def _git_probe_enabled() -> bool:
     return True
 
 
-@functools.lru_cache(maxsize=1)
 def megatron_revision() -> dict[str, str | None]:
     """Resolve the imported Megatron checkout and exact Git revision when available."""
-    try:
-        import megatron
+    module = sys.modules.get("megatron")
+    location = getattr(module, "__file__", None)
+    return _megatron_revision(location)
 
-        location = Path(megatron.__file__).resolve()
+
+@functools.lru_cache(maxsize=2)
+def _megatron_revision(location: str | None) -> dict[str, str | None]:
+    # Cache by location so the pre-import report cannot hide the later revision.
+    try:
+        location = Path(location).resolve()
     except Exception:
         return {"root": None, "revision": None}
     root = next((parent for parent in location.parents if (parent / ".git").exists()), None)
@@ -66,11 +71,9 @@ def megatron_revision() -> dict[str, str | None]:
 
 
 def _resolve_target(path: str) -> Any:
-    """Resolve a ``module:qualified.name`` target without assuming it is a hook."""
-    import importlib
-
+    """Inspect a loaded target without importing optional training modules."""
     module_name, qualname = path.split(":", 1)
-    target: Any = importlib.import_module(module_name)
+    target: Any = sys.modules[module_name]
     for part in qualname.split("."):
         target = getattr(target, part)
     return target
@@ -82,12 +85,12 @@ def capability_report(
     adapter: str,
 ) -> dict[str, Any]:
     """Build a machine-readable report for the exact runtime being launched."""
-    provider = TorchEventProvider.detect()
+    provider = TorchEventProvider.detect(import_modules=False)
     hooks: list[dict[str, Any]] = []
     for path, status in sorted((hook_results or {}).items()):
         signature = None
         callback_binding = None
-        if ":" in path:
+        if ":" in path and status in {"installed", "already-installed"}:
             try:
                 target = _resolve_target(path)
                 callback_binding = getattr(target, "__low_overhead_straggler_callback_binding__", None)

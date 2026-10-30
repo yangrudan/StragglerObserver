@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from typing import Any, Protocol
 
 
@@ -34,14 +35,19 @@ class TorchEventProvider:
         return self._accelerator
 
     @classmethod
-    def detect(cls) -> TorchEventProvider | None:
-        try:
-            import torch
-        except ImportError:
-            return None
+    def detect(cls, *, import_modules: bool = True) -> TorchEventProvider | None:
+        if import_modules:
+            try:
+                import torch
+            except ImportError:
+                return None
+        else:
+            torch = sys.modules.get("torch")
+            if torch is None:
+                return None
 
         # torch_musa commonly registers torch.musa as an import side effect.
-        if not hasattr(torch, "musa"):
+        if import_modules and not hasattr(torch, "musa"):
             try:
                 import torch_musa  # noqa: F401
             except ImportError:
