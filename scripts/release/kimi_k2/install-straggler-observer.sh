@@ -26,7 +26,6 @@ _straggler_is_ipv4_literal() {
 }
 _straggler_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 export JOB_ID=${SLURM_JOB_ID:-${JOB_NAME:-${VC_MASTER_HOSTS:-${MASTER_ADDR:-kimi-k2}-${MASTER_PORT:-6000}}}}
-_straggler_layout_was_set=${MCORE_STRAGGLER_MODEL_LAYOUT_SIGNATURE+x}
 source "$_straggler_dir/source_kimi_k2_straggler.sh" || return 1
 
 _straggler_rank=${RANK:-${SLURM_PROCID:-${OMPI_COMM_WORLD_RANK:-0}}}
@@ -68,14 +67,8 @@ for _straggler_name in _straggler_nodes _straggler_total; do
   _straggler_require_positive_integer "${_straggler_name#_straggler_}" "$_straggler_value" || return 1
 done
 
-_straggler_group=$((_straggler_pp * _straggler_ep))
-if (( _straggler_group <= 0 || _straggler_total % _straggler_group != 0 )); then
-  _straggler_fail "invalid topology: world_size=$_straggler_total nodes=$_straggler_nodes gpus/node=$_straggler_gpus PP=$_straggler_pp EP=$_straggler_ep; set PP/EP or STRAGGLER_TOPOLOGY_PP/STRAGGLER_TOPOLOGY_EP to match the training job"
-  return 1
-fi
-if [[ -z $_straggler_layout_was_set ]]; then
-  export MCORE_STRAGGLER_MODEL_LAYOUT_SIGNATURE="tp${TP:-1}-pp${_straggler_pp}-ep${_straggler_ep}-x1w-kimi-k2-v1"
-fi
+# Actual parallel sizes and layout are reported by Megatron after initialization.
+# Shell values only seed analyzer capacity before the first runtime record.
 
 export MCORE_STRAGGLER_AGENT_SOCKET=${MCORE_STRAGGLER_AGENT_SOCKET:-/tmp/straggler-${JOB_ID}.sock}
 _straggler_analyzer_host=${STRAGGLER_ANALYZER_HOST:-${MASTER_ADDR:-}}
@@ -155,7 +148,7 @@ _straggler_log_base=${STRAGGLER_LOG_DIR:-${OUTPUT_DIR:-/tmp}/straggler-logs/$JOB
 mkdir -p "$_straggler_log_base" || return 1
 _straggler_suppressed_log=${STRAGGLER_SUPPRESSED_ANOMALY_LOG:-"$_straggler_log_base/suppressed-hook-anomalies.jsonl"}
 _straggler_host=${HOSTNAME:-$(hostname)}
-_straggler_expected=${STRAGGLER_EXPECTED_PER_COHORT:-$((_straggler_total / _straggler_group))}
+_straggler_expected=${STRAGGLER_EXPECTED_PER_COHORT:-$_straggler_total}
 _straggler_min=${STRAGGLER_MIN_SAMPLES:-$_straggler_expected}
 
 if (( _straggler_rank == 0 )); then
@@ -205,6 +198,9 @@ if (( _straggler_rank == 0 )); then
       --auto-debug-recovery-iterations "${STRAGGLER_AUTO_DEBUG_RECOVERY_ITERATIONS:-3}"
       --auto-debug-post-alert-iterations "${STRAGGLER_AUTO_DEBUG_POST_ALERT_ITERATIONS:-3}"
     )
+    if [[ -z ${STRAGGLER_EXPECTED_PER_COHORT:-} && -z ${STRAGGLER_MIN_SAMPLES:-} ]]; then
+      _straggler_analyzer_args+=(--runtime-cohorts)
+    fi
     case "${STRAGGLER_DEBUG_RECORDS:-0}" in
       1|true|TRUE|yes|YES|on|ON) _straggler_analyzer_args+=(--debug-records) ;;
       auto|AUTO|Auto) _straggler_analyzer_args+=(--auto-debug-records) ;;
@@ -254,9 +250,9 @@ if [[ ! -S "$MCORE_STRAGGLER_AGENT_SOCKET" ]]; then
   return 1
 fi
 
-echo "[straggler] ready rank=$_straggler_rank analyzer=$STRAGGLER_ANALYZER_ADDR world_size=$_straggler_total PP=$_straggler_pp EP=$_straggler_ep expected/cohort=$_straggler_expected logs=$_straggler_log_base suppressed=$_straggler_suppressed_log" >&2
+echo "[straggler] ready rank=$_straggler_rank analyzer=$STRAGGLER_ANALYZER_ADDR topology=pending_runtime seed_world_size=$_straggler_total seed_PP=$_straggler_pp seed_EP=$_straggler_ep fallback_expected/cohort=$_straggler_expected logs=$_straggler_log_base suppressed=$_straggler_suppressed_log" >&2
 unset _straggler_rank _straggler_nodes _straggler_gpus _straggler_pp _straggler_ep
-unset _straggler_total _straggler_group _straggler_analyzer _straggler_agent
+unset _straggler_total _straggler_analyzer _straggler_agent
 unset _straggler_analyzer_src _straggler_agent_src _straggler_torchrun_src
 unset _straggler_safe_job _straggler_local_root _straggler_local_bin
 unset _straggler_analyzer_host _straggler_analyzer_ip _straggler_python
@@ -264,5 +260,5 @@ unset _straggler_dns_retries _straggler_dns_interval _straggler_dns_attempt
 unset _straggler_log_base _straggler_host _straggler_expected _straggler_min _straggler_wait
 unset _straggler_suppressed_log
 unset _straggler_analyzer_args _straggler_agent_args
-unset _straggler_layout_was_set _straggler_name _straggler_value
+unset _straggler_name _straggler_value
 unset -f _straggler_require_positive_integer _straggler_is_ipv4_literal

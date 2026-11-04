@@ -56,7 +56,7 @@ class TestLaunchers(unittest.TestCase):
 
         self.assertNotIn("invalid topology", result.stderr)
         self.assertIn("MASTER_ADDR or STRAGGLER_ANALYZER_HOST is required", result.stderr)
-        self.assertEqual(result.stdout.strip(), "4|1|1|1|tp1-pp1-ep1-x1w-kimi-k2-v1")
+        self.assertEqual(result.stdout.strip(), "4|1|1|1|")
 
     def test_release_installer_understands_standard_torchrun_world_size(self):
         result = self._source_release_installer(
@@ -64,15 +64,15 @@ class TestLaunchers(unittest.TestCase):
         )
 
         self.assertNotIn("invalid topology", result.stderr)
-        self.assertEqual(result.stdout.strip(), "4|1|1|1|tp1-pp1-ep1-x1w-kimi-k2-v1")
+        self.assertEqual(result.stdout.strip(), "4|1|1|1|")
 
-    def test_release_installer_rejects_explicit_incompatible_topology(self):
+    def test_release_installer_defers_topology_to_runtime(self):
         result = self._source_release_installer(
             {"WORLD_SIZE": "1", "TQ_GPU_NUM": "4", "PP": "2", "EP": "8"}
         )
 
-        self.assertIn("invalid topology: world_size=4", result.stderr)
-        self.assertEqual(result.stdout.strip(), "4|1|2|8|tp1-pp2-ep8-x1w-kimi-k2-v1")
+        self.assertNotIn("invalid topology", result.stderr)
+        self.assertEqual(result.stdout.strip(), "4|1|2|8|")
 
     def test_local_analyzer_launchers_share_debug_record_mapping(self):
         root = Path(__file__).resolve().parents[2]

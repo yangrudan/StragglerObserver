@@ -9,6 +9,7 @@ import os
 import socket
 import subprocess
 import sys
+import time
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -133,4 +134,34 @@ def emit_rank_stats(*, rank: int, window_id: int, regions: Mapping[str, Any]) ->
         "regions": regions,
     }
     print(json.dumps(report, separators=(",", ":"), sort_keys=True), file=sys.stderr, flush=True)
+    return report
+
+
+def emit_topology_report(topology: Any) -> dict[str, Any]:
+    """Emit topology discovery independently of the application's logging level."""
+    report = {
+        "schema_version": 1,
+        "event": "straggler_topology",
+        "stage": "training",
+        "timestamp_ns": time.time_ns(),
+        "status": "resolved" if topology.runtime_topology is not None else "pending",
+        "source": "megatron.parallel_state+torch.distributed",
+        "job_id": topology.job_id,
+        "hostname": topology.hostname,
+        "global_rank": topology.global_rank,
+        "local_rank": topology.local_rank,
+        "tp_rank": topology.tp_rank,
+        "pp_rank": topology.pp_rank,
+        "ep_rank": topology.ep_rank,
+        "expert_dp_rank": topology.expert_dp_rank,
+        "runtime_topology": topology.runtime_topology,
+        "model_layout_signature": topology.model_layout_signature,
+        "reason": topology.resolution_error,
+        "retry_seconds": 1 if topology.runtime_topology is None else None,
+    }
+    try:
+        print(json.dumps(report, separators=(",", ":"), sort_keys=True), file=sys.stderr, flush=True)
+    except Exception:
+        # A closed diagnostic stream must not disable training observation.
+        pass
     return report
