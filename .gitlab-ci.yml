@@ -1,6 +1,7 @@
 workflow:
   rules:
     - if: '$CI_COMMIT_TAG'
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == "main"'
     - when: never
 
 stages:
@@ -37,7 +38,7 @@ python-test:
     - python -m pytest -q python/tests
     - python -m pip wheel --no-deps --no-build-isolation ./python --wheel-dir "dist/python-$PYTHON_VERSION"
   artifacts:
-    name: "straggler-observer-python-$PYTHON_VERSION-$CI_COMMIT_TAG"
+    name: "straggler-observer-python-$PYTHON_VERSION-$CI_COMMIT_REF_SLUG-$CI_COMMIT_SHORT_SHA"
     expire_in: 30 days
     paths:
       - dist/python-*/*.whl
@@ -81,7 +82,7 @@ rust-release:
   script:
     - cargo build --locked --release --workspace --manifest-path rust/Cargo.toml
   artifacts:
-    name: "straggler-observer-binaries-$CI_COMMIT_TAG"
+    name: "straggler-observer-binaries-$CI_COMMIT_REF_SLUG-$CI_COMMIT_SHORT_SHA"
     expire_in: 30 days
     paths:
       - rust/target/release/straggler-analyzer
@@ -97,18 +98,20 @@ package-release:
   variables:
     CARGO_HOME: "$CI_PROJECT_DIR/.cargo"
   script:
-    - RELEASE_DATE="$(date -u +%Y%m%d)" VERSION="$CI_COMMIT_TAG" SKIP_BUILD=1 scripts/release/kimi_k2/package_release.sh "$CI_PROJECT_DIR/release"
+    - RELEASE_DATE="$(date -u +%Y%m%d)" VERSION="${CI_COMMIT_TAG:-main-$CI_COMMIT_SHORT_SHA}" SKIP_BUILD=1 scripts/release/kimi_k2/package_release.sh "$CI_PROJECT_DIR/release"
     - cd release
     - sha256sum -c -- *.sha256
     - tar -tzf ./*.tar.gz
   artifacts:
-    name: "straggler-observer-$CI_COMMIT_TAG"
+    name: "straggler-observer-$CI_COMMIT_REF_SLUG-$CI_COMMIT_SHORT_SHA"
     expire_in: never
     paths:
       - release/*.tar.gz
       - release/*.tar.gz.sha256
 
 publish-release:
+  rules:
+    - if: '$CI_COMMIT_TAG'
   stage: release
   image: python:3.13-slim-bookworm
   needs:
