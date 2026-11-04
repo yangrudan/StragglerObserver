@@ -13,6 +13,7 @@ from collections import defaultdict, deque
 from dataclasses import dataclass
 from typing import Any, Iterator
 
+from .diagnostics import emit_topology_report
 from .device import EventProvider
 from .execution import current_execution
 from .iteration import IterationTimingConfig
@@ -73,6 +74,9 @@ class AsyncEventSampler:
         self.provider = provider
         self.sink = sink
         self.topology = topology
+        self._topology_retry_at = 0.0
+        self._topology_warning_at = time.monotonic() + 60.0
+        emit_topology_report(topology)
         self.queue_capacity = max(1, queue_capacity)
         self.sample_every_windows = max(1, sample_every_windows)
         self.event_timeout_s = max(0.1, event_timeout_s)
@@ -111,8 +115,21 @@ class AsyncEventSampler:
             return None, config.overrun_ratio, config.warmup_iterations
         return expected_ms, config.overrun_ratio, config.warmup_iterations
 
+    def _refresh_topology(self) -> None:
+        # Configuration can run before Megatron creates its process groups.
+        if self.topology.runtime_topology is None and time.monotonic() >= self._topology_retry_at:
+            self._topology_retry_at = time.monotonic() + 1.0
+            resolved = Topology.resolve(self.topology.global_rank)
+            if resolved.runtime_topology is not None:
+                self.topology = resolved
+                emit_topology_report(resolved)
+            elif time.monotonic() >= self._topology_warning_at:
+                self._topology_warning_at = time.monotonic() + 60.0
+                emit_topology_report(resolved)
+
     def claim(self, region: str, *, require_execution_context: bool = False) -> SamplingTicket | None:
         """Claim the rotating target call for a region in the current window."""
+        self._refresh_topology()
         execution = current_execution()
         if require_execution_context and execution is None:
             return None
@@ -301,6 +318,7 @@ class AsyncEventSampler:
         config = self.iteration_timing
         if config is None:
             return False
+        self._refresh_topology()
         learned_expected_ms: float | None = None
         with self._lock:
             expected_ms = self._expected_iteration_ms

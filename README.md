@@ -21,12 +21,19 @@ Python Patch ──── UDS ────▶ Node Agent ── TCP/ACK ──�
 
 ## 快速开始
 
-在仓库根目录构建并安装。需要 Rust 工具链、Python 3.10+ 及已配置好的 Megatron-LM 训练环境。
+在仓库根目录构建并安装。观察器支持 Python 3.8–3.15；训练所用的 PyTorch、Megatron 和设备插件需与对应解释器兼容。构建 Agent/Analyzer 需要 Rust 工具链。
 
 ```bash
 cargo build --release --workspace --manifest-path rust/Cargo.toml
-python -m pip install --no-deps -e ./python
+python -m pip wheel --no-deps ./python --wheel-dir dist
+python -m pip install --force-reinstall --no-deps dist/megatron_straggler_patch-0.1.0-py3-none-any.whl
 ```
+
+wheel 安装后通过 `.pth` 自动注册 import hook，可以直接使用原来的
+`python pretrain_gpt.py --log-straggler ...` 或 `torchrun ... pretrain_gpt.py --log-straggler ...`，
+无需观察器 launcher 或修改训练代码。Agent/Analyzer 仍按部署文档启动。
+设置 `MCORE_STRAGGLER_AUTO_INSTALL=0` 可关闭自动接入。
+X1W 原入口需要先加载 `musa_patch`；依赖专用 launcher 做平台初始化的环境仍保留该入口。
 
 在单机 4 卡 A100 环境中，可一键启动 Analyzer、Agent 和 mock 训练进行验证：
 

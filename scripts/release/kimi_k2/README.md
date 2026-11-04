@@ -78,12 +78,14 @@ Kubernetes launcher, `WORLD_SIZE` is treated as the number of nodes when
 counts respectively. `STRAGGLER_TOPOLOGY_WORLD_SIZE` can always provide the
 total rank count explicitly.
 
-The generic topology defaults are PP=1 and EP=1, so a single-node four-GPU
-TP1-PP1-DP4 job works without Kimi-K2 topology overrides. Kimi-K2 jobs using
-PP=2 and EP=8 must export `PP=2 EP=8` (or
-`STRAGGLER_TOPOLOGY_PP=2 STRAGGLER_TOPOLOGY_EP=8`) before sourcing the
-installer. The configured PP and EP must match the training arguments; the
-installer cannot inspect arguments defined later inside the training script.
+Topology is discovered from `torch.distributed` and Megatron `parallel_state`
+after initialization and included in metric records. The analyzer automatically
+expands capacity and derives cohort sizes from the reported world size, PP and
+EP. TP and CP sizes and each record's TP rank are also reported end to end.
+No `PP`, `EP`, or `STRAGGLER_TOPOLOGY_*` exports are required for topology discovery. Optional topology values seed capacity before runtime records arrive;
+explicit capacity limits remain authoritative. Setting `STRAGGLER_EXPECTED_PER_COHORT`
+or `STRAGGLER_MIN_SAMPLES` preserves manual cohort configuration. Layout signatures
+are generated from runtime TP/PP/EP/CP unless explicitly configured.
 `MASTER_ADDR` may be either an IPv4 address or a Kubernetes DNS hostname; the
 installer uses valid IPv4 literals directly without DNS resolution. Hostnames
 are resolved to IPv4 before starting the Rust node agent, with 30 attempts at
@@ -236,3 +238,27 @@ synchronization.
 Only the rank-0 process starts Analyzer, and it inherits these variables from the
 sourced installer. Do not put the webhook value in the release archive or training
 script. DingTalk delivery is asynchronous and does not block Analyzer's TCP ingest loop.
+
+## Runtime topology diagnostics
+
+Each training rank writes a structured `straggler_topology` JSON line to its
+training stderr when topology is resolved. It includes `runtime_topology`
+(`world_size`, `tp`, `pp`, `ep`, `cp`), `tp_rank`, PP/EP/expert-DP ranks, layout,
+and the runtime source. Explicit layout signatures do not disable TP discovery.
+If process groups are not ready, `status=pending` includes the error reason and
+one-second retry interval; pending reminders appear at most once per minute per
+rank. A successful retry emits `status=resolved` once.
+
+The analyzer writes the same event with `stage=analyzer` to `analyzer.log` in the
+log directory printed by the installer (`STRAGGLER_LOG_DIR` overrides it).
+`status=applied` records runtime topology, automatic/manual cohort mode, effective
+cohort size and sample threshold, and effective capacity limits. Missing or
+invalid metadata logs `status=missing` or `status=invalid` and indicates the
+startup fallback. Logs appear on first observation and topology/layout changes,
+not on every metric. Older records preserve unknown TP values rather than
+claiming TP=1. The installer's `seed_*` values are only startup estimates.
+
+```bash
+rg 'straggler_topology' /path/to/training.log
+rg 'straggler_topology' /path/to/log-directory/analyzer.log
+```

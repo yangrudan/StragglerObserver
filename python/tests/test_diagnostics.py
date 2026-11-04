@@ -1,9 +1,12 @@
+from __future__ import annotations
+
 import os
 import unittest
 from unittest.mock import patch
 
 from megatron_straggler_patch.diagnostics import (
     _git_probe_enabled,
+    _megatron_revision,
     megatron_revision,
 )
 
@@ -21,10 +24,10 @@ def _clean_env() -> dict[str, str]:
 
 class GitProbeGateTest(unittest.TestCase):
     def setUp(self):
-        megatron_revision.cache_clear()
+        _megatron_revision.cache_clear()
 
     def tearDown(self):
-        megatron_revision.cache_clear()
+        _megatron_revision.cache_clear()
 
     def test_skip_env_disables_probe(self):
         with patch.dict(os.environ, {**_clean_env(), "MCORE_STRAGGLER_SKIP_GIT_PROBE": "1"}, clear=True):

@@ -1,62 +1,55 @@
-"""Install the compatibility class without editing Megatron-LM."""
+"""Install Megatron observation automatically as its modules are imported."""
 
 from __future__ import annotations
 
-import sys
 import threading
 
 from .compat import StragglerDetector, get_detector
 from .hooks import install_default_hooks
+from .import_hook import ImportHooks
 from .safety import ObservationGuard
 
 _lock = threading.Lock()
 _installed = False
+_import_hooks: ImportHooks | None = None
+
+
+def _patch_utils(module) -> bool:
+    detector = get_detector()
+    changed = module.__dict__.get("StragglerDetector") is not StragglerDetector
+    module.StragglerDetector = StragglerDetector
+    module.__straggler__ = detector
+    return changed
+
+
+def _repair_stimer(module) -> bool:
+    if not hasattr(module, "stimer"):
+        return False
+    detector = get_detector()
+    changed = module.stimer is not detector
+    module.stimer = detector
+    return changed
 
 
 def install() -> dict[str, str]:
-    global _installed
+    """Enable import callbacks and return their live capability statuses."""
+    global _installed, _import_hooks
     with _lock:
         if _installed:
-            return {}
-        guard = ObservationGuard("patch_install")
-        missing = object()
-        changes = []
-
-        def replace(owner, attribute, value):
-            previous = vars(owner).get(attribute, missing)
-            changes.append((owner, attribute, previous))
-            setattr(owner, attribute, value)
-
-        # Best-effort late-import repair. The launcher installs before these
-        # modules load, which remains the supported path.
+            return _import_hooks.results if _import_hooks is not None else {}
+        import_hooks = ImportHooks()
         try:
-            from megatron.core import utils
-
-            detector = get_detector()
-            replace(utils, "StragglerDetector", StragglerDetector)
-            replace(utils, "__straggler__", detector)
-            for name in (
-                "megatron.training.training",
-                "pretrain_gpt",
-                "pretrain_hybrid",
-                "train_rl",
-            ):
-                module = sys.modules.get(name)
-                if module is not None and hasattr(module, "stimer"):
-                    replace(module, "stimer", detector)
-            hook_results = install_default_hooks()
+            install_default_hooks(import_hooks)
+            # In a fresh process the utils callback runs before a caller's
+            # `from ...utils import StragglerDetector` can capture the old class.
+            # Already-loaded training globals are repaired as well.
+            import_hooks.register("megatron.core.utils", "megatron.core.utils:StragglerDetector", _patch_utils)
+            for name in ("megatron.training.training", "pretrain_gpt", "pretrain_hybrid", "train_rl"):
+                import_hooks.register(name, f"{name}:stimer", _repair_stimer)
         except Exception as error:
-            guard.fail(error)
-            for owner, attribute, previous in reversed(changes):
-                if previous is missing:
-                    guard.call(lambda owner=owner, attribute=attribute: delattr(owner, attribute), force=True)
-                else:
-                    guard.call(
-                        lambda owner=owner, attribute=attribute, previous=previous: setattr(
-                            owner, attribute, previous
-                        ),
-                        force=True,
-                    )
+            import_hooks.uninstall()
+            ObservationGuard("patch_install").fail(error)
             return {"observer": f"disabled:{type(error).__name__}"}
+        _import_hooks = import_hooks
         _installed = True
-        return hook_results
+        return import_hooks.results

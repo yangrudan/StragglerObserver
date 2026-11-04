@@ -2,8 +2,45 @@ use serde::{Deserialize, Serialize};
 
 pub const ITERATION_WALL_TIME_REGION: &str = "iteration_wall_time";
 
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub struct RuntimeTopology {
+    pub world_size: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tp: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cp: Option<usize>,
+    pub pp: usize,
+    pub ep: usize,
+}
+
+impl RuntimeTopology {
+    pub fn is_valid(&self) -> bool {
+        self.tp
+            .map(|tp| tp > 0 && self.world_size % tp == 0)
+            .unwrap_or(true)
+            && self
+                .cp
+                .map(|cp| cp > 0 && self.world_size % cp == 0)
+                .unwrap_or(true)
+            && self.world_size > 0
+            && self.pp > 0
+            && self.ep > 0
+            && self.pp <= self.world_size
+            && self.ep <= self.world_size
+            && self.world_size % self.pp == 0
+            && self.world_size % self.ep == 0
+            && self
+                .pp
+                .checked_mul(self.ep)
+                .map(|group| self.world_size % group == 0)
+                .unwrap_or(false)
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct MetricRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_topology: Option<RuntimeTopology>,
     pub schema_version: u16,
     pub job_id: String,
     pub window_id: u64,
@@ -13,6 +50,8 @@ pub struct MetricRecord {
     pub host_ip: String,
     pub global_rank: i64,
     pub local_rank: i32,
+    #[serde(default = "default_negative_one")]
+    pub tp_rank: i32,
     pub pp_rank: i32,
     pub ep_rank: i32,
     pub expert_dp_rank: i32,
@@ -86,6 +125,8 @@ pub struct RankPeer {
     pub host_ip: String,
     pub global_rank: i64,
     pub local_rank: i32,
+    #[serde(default = "default_negative_one")]
+    pub tp_rank: i32,
     pub pp_rank: i32,
     pub ep_rank: i32,
     pub expert_dp_rank: i32,
@@ -128,6 +169,8 @@ pub struct NodeAlert {
     pub region: String,
     pub global_rank: i64,
     pub local_rank: i32,
+    #[serde(default = "default_negative_one")]
+    pub tp_rank: i32,
     pub pp_rank: i32,
     pub ep_rank: i32,
     #[serde(default)]
@@ -209,8 +252,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn old_runtime_topology_preserves_unknown_tp_and_rejects_invalid_dimensions() {
+        let mut topology: RuntimeTopology =
+            serde_json::from_str(r#"{"world_size":64,"pp":4,"ep":8}"#).unwrap();
+        assert_eq!(topology.tp, None);
+        assert_eq!(topology.cp, None);
+        assert!(topology.is_valid());
+        topology.tp = Some(0);
+        assert!(!topology.is_valid());
+        topology.tp = Some(3);
+        assert!(!topology.is_valid());
+        topology.tp = Some(2);
+        topology.world_size = 16;
+        assert!(!topology.is_valid());
+    }
+
+    #[test]
     fn metric_round_trip() {
         let metric = MetricRecord {
+            tp_rank: 1,
+            runtime_topology: Some(RuntimeTopology {
+                world_size: 64,
+                tp: Some(2),
+                cp: Some(1),
+                pp: 4,
+                ep: 8,
+            }),
             schema_version: 1,
             job_id: "job".into(),
             window_id: 7,
@@ -240,12 +307,17 @@ mod tests {
         let decoded: MetricRecord = serde_json::from_slice(&payload).unwrap();
         assert!(decoded.is_valid());
         assert_eq!(decoded.window_id, 7);
+        assert_eq!(decoded.tp_rank, 1);
+        assert_eq!(decoded.runtime_topology.as_ref().unwrap().tp, Some(2));
+        assert_eq!(decoded.runtime_topology.as_ref().unwrap().world_size, 64);
         assert_eq!(decoded.host_ip, "10.0.0.2");
     }
 
     #[test]
     fn rejects_oversized_identity_fields() {
         let mut metric = MetricRecord {
+            tp_rank: -1,
+            runtime_topology: None,
             schema_version: 1,
             job_id: "job".into(),
             window_id: 0,

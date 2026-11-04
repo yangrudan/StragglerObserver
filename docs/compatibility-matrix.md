@@ -1,5 +1,16 @@
 # Compatibility matrix
 
+The observer package supports CPython 3.8 through 3.15 with the same `py3-none-any`
+wheel. Python 3.8–3.14 use its `.pth` startup file; Python 3.15 uses the matching
+`.start` entry point. The CI Python matrix runs the full test suite on all eight
+minor versions, including wheel build/install/uninstall, direct script and module
+entrypoints, spawned workers, and the MUSA initialization order. Source builds on
+Python 3.8 select `setuptools>=68,<75.4`; wheel installation has no build dependency.
+
+These checks cover the observer's Python runtime and packaging. PyTorch, Megatron,
+and accelerator plugins must separately support the selected Python version;
+the interpreter matrix does not replace hardware training validation below.
+
 `tests/integration/compatibility_matrix.json` is the executable minimum matrix for Megatron
 revision, accelerator, model family, and TP/PP/EP topology coverage. A result is revision-specific:
 the probe and startup capability record include the exact Megatron Git SHA.

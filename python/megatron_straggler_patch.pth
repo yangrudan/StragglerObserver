@@ -1,0 +1,1 @@
+import _megatron_straggler_bootstrap; _megatron_straggler_bootstrap.install()

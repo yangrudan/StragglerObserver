@@ -21,19 +21,41 @@ class Topology:
     ep_rank: int
     expert_dp_rank: int
     model_layout_signature: str
+    runtime_topology: dict[str, int] | None = None
+    tp_rank: int = -1
+    resolution_error: str | None = None
 
     @classmethod
     def resolve(cls, global_rank: int) -> "Topology":
         pp_rank = ep_rank = expert_dp_rank = 0
+        runtime_topology = None
+        tp_rank = -1
+        resolution_error = None
+        signature = os.getenv("MCORE_STRAGGLER_MODEL_LAYOUT_SIGNATURE", "unknown")
         try:
             from megatron.core import parallel_state
 
             pp_rank = int(parallel_state.get_pipeline_model_parallel_rank())
             ep_rank = int(parallel_state.get_expert_model_parallel_rank())
             expert_dp_rank = int(parallel_state.get_expert_data_parallel_rank())
-        except Exception:
-            # The patch is intentionally usable outside Megatron for tests and probes.
-            pass
+            tp_rank = int(parallel_state.get_tensor_model_parallel_rank())
+            import torch.distributed as dist
+
+            runtime_topology = {
+                "world_size": int(dist.get_world_size()),
+                "pp": int(parallel_state.get_pipeline_model_parallel_world_size()),
+                "ep": int(parallel_state.get_expert_model_parallel_world_size()),
+                "tp": int(parallel_state.get_tensor_model_parallel_world_size()),
+                "cp": int(getattr(parallel_state, "get_context_parallel_world_size", lambda: 1)()),
+            }
+            if signature == "unknown":
+                signature = (
+                    f"tp{runtime_topology['tp']}-pp{runtime_topology['pp']}"
+                    f"-ep{runtime_topology['ep']}-cp{runtime_topology['cp']}"
+                )
+        except Exception as error:
+            # Initialization may not have happened yet; retain the reason for diagnostics.
+            resolution_error = f"{type(error).__name__}: {str(error)[:240]}"
         return cls(
             job_id=os.getenv("SLURM_JOB_ID", os.getenv("JOB_ID", "unknown")),
             hostname=socket.gethostname(),
@@ -42,7 +64,10 @@ class Topology:
             pp_rank=pp_rank,
             ep_rank=ep_rank,
             expert_dp_rank=expert_dp_rank,
-            model_layout_signature=os.getenv("MCORE_STRAGGLER_MODEL_LAYOUT_SIGNATURE", "unknown"),
+            model_layout_signature=signature,
+            runtime_topology=runtime_topology,
+            tp_rank=tp_rank,
+            resolution_error=resolution_error,
         )
 
 
@@ -68,6 +93,8 @@ class MetricRecord:
     num_microbatches: int
     vp_stage: int
     call_index: int
+    tp_rank: int = -1
+    runtime_topology: dict[str, int] | None = None
     expected_iteration_ms: float | None = None
     iteration_overrun_ratio: float | None = None
     iteration_warmup: int | None = None
@@ -92,6 +119,8 @@ class MetricRecord:
         iteration_warmup: int | None = None,
     ) -> "MetricRecord":
         return cls(
+            runtime_topology=topology.runtime_topology,
+            tp_rank=topology.tp_rank,
             schema_version=1,
             job_id=topology.job_id,
             window_id=window_id,

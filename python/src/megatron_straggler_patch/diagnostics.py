@@ -9,6 +9,7 @@ import os
 import socket
 import subprocess
 import sys
+import time
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -37,13 +38,18 @@ def _git_probe_enabled() -> bool:
     return True
 
 
-@functools.lru_cache(maxsize=1)
 def megatron_revision() -> dict[str, str | None]:
     """Resolve the imported Megatron checkout and exact Git revision when available."""
-    try:
-        import megatron
+    module = sys.modules.get("megatron")
+    location = getattr(module, "__file__", None)
+    return _megatron_revision(location)
 
-        location = Path(megatron.__file__).resolve()
+
+@functools.lru_cache(maxsize=2)
+def _megatron_revision(location: str | None) -> dict[str, str | None]:
+    # Cache by location so the pre-import report cannot hide the later revision.
+    try:
+        location = Path(location).resolve()
     except Exception:
         return {"root": None, "revision": None}
     root = next((parent for parent in location.parents if (parent / ".git").exists()), None)
@@ -66,11 +72,9 @@ def megatron_revision() -> dict[str, str | None]:
 
 
 def _resolve_target(path: str) -> Any:
-    """Resolve a ``module:qualified.name`` target without assuming it is a hook."""
-    import importlib
-
+    """Inspect a loaded target without importing optional training modules."""
     module_name, qualname = path.split(":", 1)
-    target: Any = importlib.import_module(module_name)
+    target: Any = sys.modules[module_name]
     for part in qualname.split("."):
         target = getattr(target, part)
     return target
@@ -82,12 +86,12 @@ def capability_report(
     adapter: str,
 ) -> dict[str, Any]:
     """Build a machine-readable report for the exact runtime being launched."""
-    provider = TorchEventProvider.detect()
+    provider = TorchEventProvider.detect(import_modules=False)
     hooks: list[dict[str, Any]] = []
     for path, status in sorted((hook_results or {}).items()):
         signature = None
         callback_binding = None
-        if ":" in path:
+        if ":" in path and status in {"installed", "already-installed"}:
             try:
                 target = _resolve_target(path)
                 callback_binding = getattr(target, "__low_overhead_straggler_callback_binding__", None)
@@ -130,4 +134,34 @@ def emit_rank_stats(*, rank: int, window_id: int, regions: Mapping[str, Any]) ->
         "regions": regions,
     }
     print(json.dumps(report, separators=(",", ":"), sort_keys=True), file=sys.stderr, flush=True)
+    return report
+
+
+def emit_topology_report(topology: Any) -> dict[str, Any]:
+    """Emit topology discovery independently of the application's logging level."""
+    report = {
+        "schema_version": 1,
+        "event": "straggler_topology",
+        "stage": "training",
+        "timestamp_ns": time.time_ns(),
+        "status": "resolved" if topology.runtime_topology is not None else "pending",
+        "source": "megatron.parallel_state+torch.distributed",
+        "job_id": topology.job_id,
+        "hostname": topology.hostname,
+        "global_rank": topology.global_rank,
+        "local_rank": topology.local_rank,
+        "tp_rank": topology.tp_rank,
+        "pp_rank": topology.pp_rank,
+        "ep_rank": topology.ep_rank,
+        "expert_dp_rank": topology.expert_dp_rank,
+        "runtime_topology": topology.runtime_topology,
+        "model_layout_signature": topology.model_layout_signature,
+        "reason": topology.resolution_error,
+        "retry_seconds": 1 if topology.runtime_topology is None else None,
+    }
+    try:
+        print(json.dumps(report, separators=(",", ":"), sort_keys=True), file=sys.stderr, flush=True)
+    except Exception:
+        # A closed diagnostic stream must not disable training observation.
+        pass
     return report

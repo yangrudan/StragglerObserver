@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import functools
 import importlib
-import sys
 import threading
 import time
 from contextlib import nullcontext
 from typing import Any, Iterable
 
 from ..compat import StragglerDetector, get_detector
+from ..import_hook import HookResults, ImportHooks
 from ..iteration import IterationTimingConfig
 from ..patch import install as install_generic
 from ..safety import ObservationGuard, observation_context
@@ -20,6 +20,7 @@ from ..transfer_hooks import wrap_optimizer_h2d_registration as _wrap_optimizer_
 
 _lock = threading.Lock()
 _installed = False
+_import_hooks: ImportHooks | None = None
 
 MEGATRON_CHECKPOINT_CLASS = "megatron.core.dist_checkpointing.strategies.filesystem_async:FileSystemWriterAsync"
 LEGACY_X1W_CHECKPOINT_CLASS = "musa_patch.ckpt_torch_dist.filesystem_async:FileSystemWriterAsync_patch"
@@ -167,55 +168,57 @@ def install_musa_iteration_timing_hook(config: IterationTimingConfig) -> bool:
     return _wrap_musa_iteration_timing(owner, torch.musa, config)
 
 
-def _repair_stimer_globals(detector: StragglerDetector) -> dict[str, str]:
-    results: dict[str, str] = {}
-    for module_name in ("megatron.training.training", "musa_patch.training"):
-        module = sys.modules.get(module_name)
-        if module is None:
-            try:
-                module = importlib.import_module(module_name)
-            except Exception as exc:
-                results[f"{module_name}:stimer"] = f"skipped:{type(exc).__name__}"
-                continue
+def _repair_stimer_globals(detector: StragglerDetector, import_hooks: ImportHooks) -> None:
+    def repair(module):
+        changed = getattr(module, "stimer", None) is not detector
         module.stimer = detector
-        results[f"{module_name}:stimer"] = "installed"
-    return results
+        return changed
+
+    for module_name in ("megatron.training.training", "musa_patch.training"):
+        import_hooks.register(module_name, f"{module_name}:stimer", repair)
 
 
 def install() -> dict[str, str]:
     """Load MUSA first, then install and repair the standalone detector."""
-    global _installed
+    global _installed, _import_hooks
     with _lock:
         if _installed:
-            return {}
+            return _import_hooks.results if _import_hooks is not None else {}
 
         # X1W requires torch/Megatron monkey patches before downstream imports.
         importlib.import_module("musa_patch")
 
         results = install_generic()
+        if not isinstance(results, HookResults):
+            statuses = HookResults()
+            statuses.update(results)
+            results = statuses
+        import_hooks = ImportHooks(results)
         detector = get_detector()
         # The generic Megatron train_step may not drive X1W's training loop.
         # Require the platform-specific wrapper below before suppressing the
         # report()-driven fallback.
         detector.set_iteration_hook_active(False)
-        results.update(_repair_stimer_globals(detector))
+        _repair_stimer_globals(detector, import_hooks)
         try:
             iteration_timing = IterationTimingConfig.from_environment()
             if iteration_timing is None:
                 results[MUSA_ITERATION_HOOK_PATH] = "disabled:expected-iteration-ms-unset"
             else:
-                results[MUSA_ITERATION_HOOK_PATH] = (
-                    "installed" if install_musa_iteration_timing_hook(iteration_timing) else "already-installed"
+                import_hooks.register(
+                    "musa_patch.training",
+                    MUSA_ITERATION_HOOK_PATH,
+                    lambda _module: install_musa_iteration_timing_hook(iteration_timing),
                 )
         except Exception as exc:
             results[MUSA_ITERATION_HOOK_PATH] = f"skipped:{type(exc).__name__}"
         for checkpoint_class in X1W_CHECKPOINT_CLASSES:
             capability = checkpoint_class + ".preload_tensors"
-            try:
-                results[capability] = (
-                    "installed" if install_checkpoint_d2h_hook(checkpoint_class) else "already-installed"
-                )
-            except Exception as exc:
-                results[capability] = f"skipped:{type(exc).__name__}"
+            import_hooks.register(
+                checkpoint_class.split(":", 1)[0],
+                capability,
+                lambda _module, path=checkpoint_class: install_checkpoint_d2h_hook(path),
+            )
+        _import_hooks = import_hooks
         _installed = True
         return results

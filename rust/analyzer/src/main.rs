@@ -23,7 +23,7 @@ use rotating_jsonl::RotatingJsonl;
 
 const DEFAULT_TRANSFER_MIN_BYTES: u64 = 16 * 1024 * 1024;
 
-#[derive(Debug, Parser)]
+#[derive(Clone, Debug, Parser)]
 #[command(about = "Node-level analyzer for Megatron compute and D2H stragglers")]
 struct Args {
     #[arg(long, default_value = "0.0.0.0:39091")]
@@ -42,6 +42,10 @@ struct Args {
 
     #[arg(long, default_value_t = 48)]
     expected_per_cohort: usize,
+
+    /// Derive cohort membership from each window's runtime topology.
+    #[arg(long)]
+    runtime_cohorts: bool,
 
     #[arg(long, default_value_t = 8)]
     min_samples: usize,
@@ -312,6 +316,34 @@ impl Args {
             .max(Duration::from_millis(self.window_timeout_ms).saturating_mul(4))
     }
 
+    fn observe_topology(&mut self, record: &MetricRecord) {
+        if let Some(topology) = record.runtime_topology.as_ref().filter(|t| t.is_valid()) {
+            // Global capacities retain the largest dimensions observed across jobs.
+            // Explicit max_* limits continue to override derived capacities.
+            self.topology_world_size = self.topology_world_size.max(topology.world_size);
+            self.topology_pp = self.topology_pp.max(topology.pp);
+            self.topology_ep = self.topology_ep.max(topology.ep);
+        }
+    }
+
+    fn for_record(&self, record: Option<&MetricRecord>) -> Self {
+        let mut resolved = self.clone();
+        if self.runtime_cohorts {
+            if let Some(topology) = record
+                .and_then(|r| r.runtime_topology.as_ref())
+                .filter(|t| t.is_valid())
+            {
+                if let Some(group) = topology.pp.checked_mul(topology.ep) {
+                    if group > 0 && topology.world_size % group == 0 {
+                        resolved.expected_per_cohort = topology.world_size / group;
+                        resolved.min_samples = resolved.expected_per_cohort;
+                    }
+                }
+            }
+        }
+        resolved
+    }
+
     fn cohort_stream_capacity(&self) -> usize {
         self.topology_pp
             .saturating_mul(self.topology_ep)
@@ -348,6 +380,64 @@ impl Args {
         self.topology_world_size
             .saturating_mul(self.capacity_region_slots)
             .clamp(200_000, 500_000)
+    }
+}
+
+#[derive(Default)]
+struct TopologyDiagnostics {
+    observations: HashMap<String, (Option<straggler_protocol::RuntimeTopology>, String)>,
+}
+
+impl TopologyDiagnostics {
+    fn observe(&mut self, record: &MetricRecord, args: &Args) -> Option<serde_json::Value> {
+        if self
+            .observations
+            .get(&record.job_id)
+            .is_some_and(|(topology, layout)| {
+                topology == &record.runtime_topology && layout == &record.model_layout_signature
+            })
+        {
+            return None;
+        }
+        let changed = self.observations.contains_key(&record.job_id);
+        if !changed && self.observations.len() >= args.max_active_jobs {
+            if let Some(oldest) = self.observations.keys().next().cloned() {
+                self.observations.remove(&oldest);
+            }
+        }
+        self.observations.insert(
+            record.job_id.clone(),
+            (
+                record.runtime_topology.clone(),
+                record.model_layout_signature.clone(),
+            ),
+        );
+        let valid = record
+            .runtime_topology
+            .as_ref()
+            .is_some_and(|t| t.is_valid());
+        let resolved = args.for_record(Some(record));
+        Some(serde_json::json!({
+            "schema_version": 1,
+            "event": "straggler_topology",
+            "stage": "analyzer",
+            "status": if valid { "applied" } else if record.runtime_topology.is_some() { "invalid" } else { "missing" },
+            "changed": changed,
+            "job_id": record.job_id,
+            "hostname": record.hostname,
+            "global_rank": record.global_rank,
+            "tp_rank": record.tp_rank,
+            "timestamp_ns": record.timestamp_ns,
+            "source": if valid { "training_runtime" } else { "startup_fallback" },
+            "runtime_topology": record.runtime_topology,
+            "model_layout_signature": record.model_layout_signature,
+            "cohort_mode": if args.runtime_cohorts && valid { "runtime" } else { "configured" },
+            "expected_per_cohort": resolved.expected_per_cohort,
+            "min_samples": resolved.min_samples,
+            "max_pending_cohorts": args.resolved_max_pending_cohorts(),
+            "max_finalized_tombstones": args.resolved_max_finalized_tombstones(),
+            "max_rank_histories": args.resolved_max_rank_histories(),
+        }))
     }
 }
 
@@ -2357,6 +2447,8 @@ fn insert_record(
         now,
         args,
     );
+    let resolved_args = args.for_record(Some(&record));
+    let args = &resolved_args;
     let key = CohortKey::from(&record);
     if finalized.contains_key(&key) {
         resources.late_records_rejected += 1;
@@ -2853,6 +2945,7 @@ fn rank_peer(record: &MetricRecord) -> RankPeer {
         host_ip: record.host_ip.clone(),
         global_rank: record.global_rank,
         local_rank: record.local_rank,
+        tp_rank: record.tp_rank,
         pp_rank: record.pp_rank,
         ep_rank: record.ep_rank,
         expert_dp_rank: record.expert_dp_rank,
@@ -3136,6 +3229,7 @@ fn analyze_window(
                 region: record.region.clone(),
                 global_rank: record.global_rank,
                 local_rank: record.local_rank,
+                tp_rank: record.tp_rank,
                 pp_rank: record.pp_rank,
                 ep_rank: record.ep_rank,
                 expert_dp_rank: record.expert_dp_rank,
@@ -3336,7 +3430,7 @@ async fn tcp_accept_loop(
 }
 #[tokio::main]
 async fn main() -> Result<()> {
-    let args = Args::parse();
+    let mut args = Args::parse();
     args.validate()?;
     let dingtalk = DingTalkNotifier::from_env()?;
     let suppressed_log = match args.suppressed_anomaly_log.clone() {
@@ -3363,6 +3457,7 @@ async fn main() -> Result<()> {
         args.max_frame_bytes,
         args.max_tcp_connections,
     ));
+    let mut topology_diagnostics = TopologyDiagnostics::default();
     let mut agent_sequences: HashMap<String, AgentSequenceState> = HashMap::new();
     let mut windows: HashMap<CohortKey, WindowState> = HashMap::new();
     let mut finalized: HashMap<CohortKey, Instant> = HashMap::new();
@@ -3434,6 +3529,7 @@ async fn main() -> Result<()> {
                 windows.retain(|key, _| !expired_jobs.contains(&key.job_id));
                 finalized.retain(|key, _| !expired_jobs.contains(&key.job_id));
                 histories.retain(|key, _| !expired_jobs.contains(&key.job_id));
+                topology_diagnostics.observations.retain(|job, _| !expired_jobs.contains(job));
                 iteration_gate.remove_jobs(&expired_jobs);
                 device_gate.remove_jobs(&expired_jobs);
                 if let Some(controller) = auto_debug.as_mut() {
@@ -3464,13 +3560,14 @@ async fn main() -> Result<()> {
                 let now = Instant::now();
                 let mut ready: Vec<CohortKey> = windows.iter()
                     .filter(|(_, state)| {
-                        state.records.len() >= args.expected_per_cohort
+                        state.records.len() >= args.for_record(state.records.values().next()).expected_per_cohort
                             || now.saturating_duration_since(state.first_seen) >= timeout
                     })
                     .map(|(key, _)| key.clone()).collect();
                 ready.sort_by_key(|key| key.window_id);
                 for key in ready {
                     if let Some(state) = windows.remove(&key) {
+                        let args = args.for_record(state.records.values().next());
                         add_finalized(&mut finalized, &mut resources, key.clone(), now, &args);
                         if observe_cohort(&mut observability, &key.region, state.records.len(), &args) {
                             analyze_window(
@@ -3523,6 +3620,10 @@ async fn main() -> Result<()> {
                 let source_ip = peer.ip().to_string();
                 stamp_source_ip(&mut records, &source_ip);
                 for record in records.into_iter().filter(MetricRecord::is_valid) {
+                    args.observe_topology(&record);
+                    if let Some(report) = topology_diagnostics.observe(&record, &args) {
+                        println!("{report}");
+                    }
                     transport.records_processed.fetch_add(1, Ordering::Relaxed);
                     if args.debug_records {
                         if let Ok(line) = raw_metric_debug_line(&agent_hostname, sent_at_ns, &record) {
@@ -3624,8 +3725,91 @@ async fn main() -> Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn topology_diagnostics_logs_first_change_and_invalid_without_per_metric_spam() {
+        let mut config = args();
+        config.runtime_cohorts = true;
+        config.max_active_jobs = 1;
+        let mut diagnostics = TopologyDiagnostics::default();
+        let mut record = metric(1.0);
+        let missing = diagnostics.observe(&record, &config).unwrap();
+        assert_eq!(missing["status"], "missing");
+        assert_eq!(missing["source"], "startup_fallback");
+        assert!(diagnostics.observe(&record, &config).is_none());
+        record.tp_rank = 1;
+        record.runtime_topology = Some(straggler_protocol::RuntimeTopology {
+            world_size: 64,
+            tp: Some(2),
+            cp: Some(1),
+            pp: 4,
+            ep: 8,
+        });
+        config.observe_topology(&record);
+        let applied = diagnostics.observe(&record, &config).unwrap();
+        assert_eq!(applied["status"], "applied");
+        assert_eq!(applied["changed"], true);
+        assert_eq!(applied["runtime_topology"]["tp"], 2);
+        assert_eq!(applied["tp_rank"], 1);
+        assert_eq!(applied["expected_per_cohort"], 2);
+        assert_eq!(
+            applied["max_pending_cohorts"],
+            config.resolved_max_pending_cohorts()
+        );
+        record.tp_rank = 0; // A different rank with the same topology is not a topology change.
+        assert!(diagnostics.observe(&record, &config).is_none());
+        record.runtime_topology.as_mut().unwrap().tp = Some(0);
+        let invalid = diagnostics.observe(&record, &config).unwrap();
+        assert_eq!(invalid["status"], "invalid");
+        assert_eq!(invalid["cohort_mode"], "configured");
+        record.job_id = "second-job".into();
+        diagnostics.observe(&record, &config).unwrap();
+        assert_eq!(diagnostics.observations.len(), 1);
+    }
+
+    #[test]
+    fn runtime_topology_resolves_each_job_and_preserves_explicit_limits() {
+        let mut config = args();
+        config.runtime_cohorts = true;
+        config.max_pending_cohorts = 77;
+        let mut record = metric(1.0);
+        record.runtime_topology = Some(straggler_protocol::RuntimeTopology {
+            world_size: 64,
+            tp: Some(2),
+            cp: Some(1),
+            pp: 4,
+            ep: 8,
+        });
+        config.observe_topology(&record);
+        let resolved = config.for_record(Some(&record));
+        assert_eq!(resolved.expected_per_cohort, 2);
+        assert_eq!(resolved.min_samples, 2);
+        assert_eq!(config.resolved_max_pending_cohorts(), 77);
+        assert!(config.topology_world_size >= 64);
+        assert!(config.topology_pp >= 4);
+        assert!(config.topology_ep >= 8);
+        record.runtime_topology.as_mut().unwrap().world_size = 128;
+        assert_eq!(config.for_record(Some(&record)).expected_per_cohort, 4);
+        assert_eq!(
+            config.for_record(None).expected_per_cohort,
+            config.expected_per_cohort
+        );
+        config.runtime_cohorts = false;
+        assert_eq!(
+            config.for_record(Some(&record)).expected_per_cohort,
+            config.expected_per_cohort
+        );
+        config.runtime_cohorts = true;
+        record.runtime_topology.as_mut().unwrap().pp = 0;
+        assert_eq!(
+            config.for_record(Some(&record)).expected_per_cohort,
+            config.expected_per_cohort
+        );
+    }
+
     fn metric(value: f64) -> MetricRecord {
         MetricRecord {
+            tp_rank: -1,
+            runtime_topology: None,
             schema_version: 1,
             job_id: "job".into(),
             window_id: 1,
@@ -3720,6 +3904,7 @@ mod tests {
             agent_sequence_ttl_ms: 3_600_000,
             max_agent_sequences: 100_000,
             expected_per_cohort: 4,
+            runtime_cohorts: false,
             min_samples: 4,
             window_timeout_ms: 5_000,
             ratio_threshold: 1.10,
