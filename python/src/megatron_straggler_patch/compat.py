@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
+import sys
 import threading
 from typing import Any
 
@@ -117,6 +118,26 @@ class StragglerDetector:
         self._enabled = bool(enabled)
         self._sampler.enabled = self._enabled
         self._stats_every_windows = max(0, _env_int("MCORE_STRAGGLER_STATS_EVERY_WINDOWS", 100))
+
+    @observer_method()
+    def maybe_auto_configure(self) -> None:
+        """Configure on the first training hook after process groups are ready."""
+        if self._configured:
+            return
+        auto_enable = os.getenv("MCORE_STRAGGLER_AUTO_ENABLE", "0").strip().lower()
+        if auto_enable not in {"1", "true", "yes", "on"}:
+            return
+        # Never import Torch or initialize process groups on the observer's behalf.
+        torch = sys.modules.get("torch")
+        distributed = getattr(torch, "distributed", None)
+        distributed_ready = getattr(distributed, "is_initialized", None)
+        if distributed_ready is None or not distributed_ready():
+            return
+        parallel_state = sys.modules.get("megatron.core.parallel_state")
+        initialized = getattr(parallel_state, "model_parallel_is_initialized", None)
+        if initialized is None or not initialized():
+            return
+        self.configure(distributed.get_world_size(), distributed.get_rank(), enabled=True)
 
     @property
     def enabled(self) -> bool:
@@ -308,4 +329,6 @@ class StragglerDetector:
 
 
 def get_detector() -> StragglerDetector:
-    return StragglerDetector()
+    detector = StragglerDetector()
+    detector.maybe_auto_configure()
+    return detector
