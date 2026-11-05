@@ -28,7 +28,7 @@ megatron-straggler-metax-launch = "megatron_straggler_patch.metax_launcher:main"
 megatron-straggler-x1w-launch = "megatron_straggler_patch.x1w_launcher:main"
 
 [tool.setuptools]
-py-modules = ["_megatron_straggler_bootstrap"]
+py-modules = ["_megatron_straggler_bootstrap", "_megatron_straggler_release_startup"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

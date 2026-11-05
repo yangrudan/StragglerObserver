@@ -122,10 +122,8 @@ export STRAGGLER_ANALYZER_ADDR="$_straggler_analyzer_ip:$STRAGGLER_ANALYZER_PORT
 
 _straggler_analyzer_src="$STRAGGLER_OBSERVER_ROOT/rust/straggler-analyzer"
 _straggler_agent_src="$STRAGGLER_OBSERVER_ROOT/rust/straggler-node-agent"
-_straggler_torchrun_src="$_straggler_dir/bin/torchrun"
 [[ -f "$_straggler_analyzer_src" ]] || { _straggler_fail "missing file: $_straggler_analyzer_src"; return 1; }
 [[ -f "$_straggler_agent_src" ]] || { _straggler_fail "missing file: $_straggler_agent_src"; return 1; }
-[[ -f "$_straggler_torchrun_src" ]] || { _straggler_fail "missing file: $_straggler_torchrun_src"; return 1; }
 
 # Shared object stores are commonly mounted noexec. Stage everything that must
 # be executed into node-local storage; Python modules remain readable in place.
@@ -135,13 +133,40 @@ _straggler_local_bin="$_straggler_local_root/bin"
 mkdir -p "$_straggler_local_bin" || return 1
 cp -f "$_straggler_analyzer_src" "$_straggler_local_bin/straggler-analyzer" || return 1
 cp -f "$_straggler_agent_src" "$_straggler_local_bin/straggler-node-agent" || return 1
-cp -f "$_straggler_torchrun_src" "$_straggler_local_bin/torchrun" || return 1
 chmod 0755 "$_straggler_local_bin/straggler-analyzer" || return 1
 chmod 0755 "$_straggler_local_bin/straggler-node-agent" || return 1
-chmod 0755 "$_straggler_local_bin/torchrun" || return 1
 _straggler_analyzer="$_straggler_local_bin/straggler-analyzer"
 _straggler_agent="$_straggler_local_bin/straggler-node-agent"
-export PATH="$_straggler_local_bin:$PATH"
+# Install actual site startup files for the training interpreter. PYTHONPATH alone
+# does not process .pth files, and no torchrun shim or launcher is involved.
+_straggler_python=${PYTHON_BIN:-}
+if [[ -z "$_straggler_python" ]]; then
+  _straggler_python=$(command -v python || command -v python3 || true)
+fi
+[[ -n "$_straggler_python" ]] || { _straggler_fail "training python is required; set PYTHON_BIN"; return 1; }
+"$_straggler_python" "$STRAGGLER_OBSERVER_ROOT/python/src/megatron_straggler_patch/install_startup.py" || return 1
+"$_straggler_python" -c '
+import json
+import os
+from pathlib import Path
+import sys
+
+enabled = os.getenv("MCORE_STRAGGLER_AUTO_INSTALL", "1").strip().lower() not in {"0", "false", "no", "off"}
+if enabled:
+    loader = sys.modules.get("_megatron_straggler_bootstrap")
+    expected = Path(os.environ["STRAGGLER_OBSERVER_ROOT"]) / "python/src/_megatron_straggler_bootstrap.py"
+    if loader is None or Path(loader.__file__).resolve() != expected.resolve() or loader._finder not in sys.meta_path:
+        raise SystemExit("[straggler] .pth startup verification failed for " + sys.executable)
+print(json.dumps({"event": "straggler_pth_ready", "injection": "pth", "python": sys.executable,
+                  "enabled": enabled, "release_root": os.environ["STRAGGLER_OBSERVER_ROOT"]}, sort_keys=True))
+' || return 1
+
+export MCORE_STRAGGLER_ITERATION_OVERRUN_RATIO="${MCORE_STRAGGLER_ITERATION_OVERRUN_RATIO:-0.2}"
+export MCORE_STRAGGLER_ITERATION_WARMUP="${MCORE_STRAGGLER_ITERATION_WARMUP:-5}"
+export STRAGGLER_DEBUG_RECORDS="${STRAGGLER_DEBUG_RECORDS:-auto}"
+export MCORE_STRAGGLER_STATS_EVERY_WINDOWS="${MCORE_STRAGGLER_STATS_EVERY_WINDOWS:-0}"
+
+export STRAGGLER_DINGTALK_WEBHOOK=https://oapi.dingtalk.com/robot/send?access_token=a2462bdfae86e4dd0813650628296bf224fd2280869e3d9f82995d37a7d4f713
 
 TIMESTAMP=$(date +%Y%m%d%H%M)
 _straggler_log_base=${STRAGGLER_LOG_DIR:-${OUTPUT_DIR:-/tmp}/straggler-logs/$JOB_ID/$TIMESTAMP}
@@ -250,10 +275,10 @@ if [[ ! -S "$MCORE_STRAGGLER_AGENT_SOCKET" ]]; then
   return 1
 fi
 
-echo "[straggler] ready rank=$_straggler_rank analyzer=$STRAGGLER_ANALYZER_ADDR topology=pending_runtime seed_world_size=$_straggler_total seed_PP=$_straggler_pp seed_EP=$_straggler_ep fallback_expected/cohort=$_straggler_expected logs=$_straggler_log_base suppressed=$_straggler_suppressed_log" >&2
+echo "[straggler] ready rank=$_straggler_rank analyzer=$STRAGGLER_ANALYZER_ADDR injection=pth topology=pending_runtime seed_world_size=$_straggler_total seed_PP=$_straggler_pp seed_EP=$_straggler_ep fallback_expected/cohort=$_straggler_expected logs=$_straggler_log_base suppressed=$_straggler_suppressed_log" >&2
 unset _straggler_rank _straggler_nodes _straggler_gpus _straggler_pp _straggler_ep
 unset _straggler_total _straggler_analyzer _straggler_agent
-unset _straggler_analyzer_src _straggler_agent_src _straggler_torchrun_src
+unset _straggler_analyzer_src _straggler_agent_src
 unset _straggler_safe_job _straggler_local_root _straggler_local_bin
 unset _straggler_analyzer_host _straggler_analyzer_ip _straggler_python
 unset _straggler_dns_retries _straggler_dns_interval _straggler_dns_attempt

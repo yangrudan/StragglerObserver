@@ -1,8 +1,10 @@
 import os
+import sys
+import types
 import unittest
 from unittest.mock import MagicMock, patch
 
-from megatron_straggler_patch.compat import StragglerDetector, _env_float, _env_int
+from megatron_straggler_patch.compat import StragglerDetector, _env_float, _env_int, get_detector
 from megatron_straggler_patch.iteration import IterationTimingConfig
 
 
@@ -14,6 +16,37 @@ class StragglerDetectorCompatibilityTest(unittest.TestCase):
         detector = StragglerDetector()
         detector.close()
         StragglerDetector._instance = None
+
+    def test_pth_auto_configuration_waits_for_distributed_and_model_parallel(self):
+        detector = StragglerDetector()
+        distributed = MagicMock()
+        distributed.is_initialized.return_value = False
+        distributed.get_world_size.return_value = 32
+        distributed.get_rank.return_value = 7
+        parallel = types.SimpleNamespace(model_parallel_is_initialized=MagicMock(return_value=False))
+        with patch.dict(os.environ, {"MCORE_STRAGGLER_AUTO_ENABLE": "1"}), patch.dict(
+            sys.modules, {"torch": types.SimpleNamespace(distributed=distributed), "megatron.core.parallel_state": parallel}
+        ), patch.object(detector, "configure") as configure:
+            self.assertIs(get_detector(), detector)
+            configure.assert_not_called()
+            distributed.is_initialized.return_value = True
+            get_detector()
+            configure.assert_not_called()
+            parallel.model_parallel_is_initialized.return_value = True
+            get_detector()
+            configure.assert_called_once_with(32, 7, enabled=True)
+            detector._configured = True
+            get_detector()
+            configure.assert_called_once()
+
+    def test_auto_configuration_respects_opt_out_and_explicit_configuration(self):
+        detector = StragglerDetector()
+        for enabled, configured in (("0", False), ("1", True)):
+            with self.subTest(enabled=enabled, configured=configured):
+                detector._configured = configured
+                with patch.dict(os.environ, {"MCORE_STRAGGLER_AUTO_ENABLE": enabled}), patch.object(detector, "configure") as configure:
+                    get_detector()
+                    configure.assert_not_called()
 
     def test_singleton_and_context_shape(self):
         first = StragglerDetector()

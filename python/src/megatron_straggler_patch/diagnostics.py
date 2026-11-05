@@ -105,6 +105,7 @@ def capability_report(
     return {
         "schema_version": 1,
         "event": "straggler_capabilities",
+        "injection": os.getenv("MCORE_STRAGGLER_INJECTION_MODE", "wheel_or_explicit"),
         "adapter": adapter,
         "provider": provider.name if provider is not None else None,
         "megatron": megatron_revision(),

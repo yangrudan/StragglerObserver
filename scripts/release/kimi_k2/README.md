@@ -33,21 +33,41 @@ source /shared/tools/straggler-observer/scripts/install-straggler-observer.sh &&
 ```
 
 The sourced script uses `RANK` as the node rank. Rank 0 starts the analyzer;
-every node starts one node agent. It also prepends a transparent `torchrun`
-shim so that the unchanged training script is launched through
-`megatron_straggler_patch.x1w_launcher`. This preserves the Kimi-K2-specific
-`musa_patch.training` implementation, including tuple-loss handling.
-The shim also appends `--log-straggler` when the original command does not
-contain it. Set `MCORE_STRAGGLER_AUTO_ENABLE=0` to suppress this behavior.
+every node starts one node agent. Python injection is **site startup only**:
+the installer writes and verifies `.pth` startup files in the training Python
+environment. It does not change `PATH` or `PYTHONPATH`, wrap `torchrun`, inject a
+launcher module, or add training arguments. No pip invocation or network access
+is required. The release archive contains no `scripts/bin/torchrun`.
 
-Both ordinary `torchrun ... pretrain_kimi.py ...` and NUMA-bound
-`torchrun ... --no-python numa_bind_by_node.sh python pretrain_kimi.py ...`
-are supported. The ordinary path uses torchrun's `--module`; the NUMA path
-preserves the wrapper and inserts Python's `-m` after the interpreter.
-`--no_python`, versioned interpreters such as `python3.10`, and absolute
-interpreter paths are supported too. For `--no-python`, automatic injection
-requires the Python interpreter immediately before the `.py` entrypoint;
-unrecognized executable forms pass through unchanged.
+Activate the training environment **before** sourcing the installer. By default
+it selects `python` on the current PATH, falling back to `python3`; set
+`PYTHON_BIN=/path/to/training/python` if the interpreter must be selected explicitly.
+The actual training workers must use that same Python environment, with normal
+site initialization enabled. If a training script activates a different
+environment later, activate/select that environment before sourcing instead.
+The interpreter's site-packages must be writable, or an enabled user site must
+be writable. Installation or verification failure stops the installer.
+
+The startup files select the release through the job's `STRAGGLER_OBSERVER_ROOT`
+environment variable. They are inert outside a sourced job, can be reused by
+concurrent jobs using different release directories, and are installed
+idempotently. Python 3.15's `.start` entrypoint is installed alongside `.pth`.
+Ordinary `torchrun`, absolute torchrun paths, NUMA wrappers, direct Python scripts,
+and spawned Python workers all retain their original command and arguments.
+
+At Python startup, the bootstrap waits for training imports. For MUSA it lets
+`musa_patch` finish its platform changes before installing the observer, preserving
+the original training loop and tuple-loss behavior. The first training hook after
+distributed and model-parallel initialization configures the observer automatically;
+`--log-straggler` is not required. `MCORE_STRAGGLER_AUTO_ENABLE=0` disables automatic
+configuration while leaving explicit detector configuration intact.
+The default `MCORE_STRAGGLER_ITERATION_OVERRUN_RATIO=0.80` enables per-step window
+advancement and learns the baseline from warmup iterations. Existing explicit
+detector configuration and iteration settings are respected.
+
+`straggler_pth_install` and `straggler_pth_ready` startup logs identify the Python
+environment and release. Training `straggler_capabilities` reports contain
+`injection=pth`. `MCORE_STRAGGLER_AUTO_INSTALL=0` opts out of automatic injection.
 
 For current Kimi-K2/DeepEP jobs the patch samples these production transfer
 paths in addition to compute regions:
@@ -66,7 +86,7 @@ method scope. They do not globally classify arbitrary Tensor copies, and they
 do not insert device synchronization.
 
 The release may be placed on a `noexec` shared mount. Each node automatically
-copies the analyzer, node agent, and `torchrun` shim to
+copies the analyzer and node agent to
 `/tmp/straggler-observer-$JOB_ID/bin`, applies executable permissions, and
 runs them from there.
 
@@ -94,8 +114,9 @@ record has time to become visible. Override this with
 `STRAGGLER_DNS_RESOLVE_RETRIES` and `STRAGGLER_DNS_RESOLVE_INTERVAL_SECONDS`
 when necessary.
 
-Logs default to `$OUTPUT_DIR/straggler-logs/$JOB_ID`, or to
-`/tmp/straggler-logs/$JOB_ID` when `OUTPUT_DIR` is unset. Useful overrides:
+Logs default to `$OUTPUT_DIR/straggler-logs/$JOB_ID/<timestamp>`, or to
+`/tmp/straggler-logs/$JOB_ID/<timestamp>` when `OUTPUT_DIR` is unset. The installer
+prints the actual directory as `logs=...`. Useful overrides:
 
 - `STRAGGLER_LOG_DIR`
 - `STRAGGLER_SUPPRESSED_ANOMALY_LOG` (default `$STRAGGLER_LOG_DIR/suppressed-hook-anomalies.jsonl`)
