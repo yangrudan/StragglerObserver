@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -194,6 +194,47 @@ struct Args {
     /// Maximum confirmed hook anomalies retained for one normal iteration.
     #[arg(long, default_value_t = 64)]
     suppressed_anomaly_max_candidates_per_iteration: usize,
+
+    /// Phase 2 (docs/rank-anomaly-propagation-design.md section 17): enable
+    /// dynamic PP/EP propagation edge tracking and the
+    /// `straggler_rank_propagation` output event. Disabled by default; only
+    /// turn on for experiments that have validated the static topology
+    /// association against the deployment's actual layout.
+    #[arg(long, default_value_t = false)]
+    propagation_enabled: bool,
+
+    /// Rolling window (in finalized iterations) `K` used for
+    /// `source_iterations`/`supporting_iterations`/`propagation_ratio`.
+    #[arg(long, default_value_t = 10)]
+    propagation_window_iterations: usize,
+
+    /// Minimum `source_iterations` within the window before a propagation
+    /// edge is reported (design section 8.2).
+    #[arg(long, default_value_t = 3)]
+    propagation_min_source_iterations: usize,
+
+    /// Minimum `supporting_iterations` within the window before a
+    /// propagation edge is reported (design section 8.2).
+    #[arg(long, default_value_t = 3)]
+    propagation_min_supporting_iterations: usize,
+
+    /// `propagation_ratio` at/above which an edge is colored red instead of
+    /// orange (design section 8.3).
+    #[arg(long, default_value_t = 0.80)]
+    propagation_red_ratio: f64,
+
+    /// `propagation_ratio` at/above which an edge is colored orange instead
+    /// of hidden/gray (design section 8.3).
+    #[arg(long, default_value_t = 0.50)]
+    propagation_orange_ratio: f64,
+
+    /// Per-job cap on distinct ranks retained in propagation edge state.
+    #[arg(long, default_value_t = 20_000)]
+    max_propagation_ranks_per_job: usize,
+
+    /// Per-job cap on distinct propagation edges retained.
+    #[arg(long, default_value_t = 200_000)]
+    max_propagation_edges_per_job: usize,
 }
 
 impl Args {
@@ -240,6 +281,26 @@ impl Args {
             (
                 "suppressed-anomaly-max-candidates-per-iteration",
                 self.suppressed_anomaly_max_candidates_per_iteration,
+            ),
+            (
+                "propagation-window-iterations",
+                self.propagation_window_iterations,
+            ),
+            (
+                "propagation-min-source-iterations",
+                self.propagation_min_source_iterations,
+            ),
+            (
+                "propagation-min-supporting-iterations",
+                self.propagation_min_supporting_iterations,
+            ),
+            (
+                "max-propagation-ranks-per-job",
+                self.max_propagation_ranks_per_job,
+            ),
+            (
+                "max-propagation-edges-per-job",
+                self.max_propagation_edges_per_job,
             ),
         ] {
             if value == 0 {
@@ -307,6 +368,23 @@ impl Args {
         }
         if self.max_frame_bytes < 256 {
             bail!("--max-frame-bytes must be at least 256");
+        }
+        if self.propagation_min_source_iterations > self.propagation_window_iterations
+            || self.propagation_min_supporting_iterations > self.propagation_window_iterations
+        {
+            bail!(
+                "--propagation-min-source-iterations and --propagation-min-supporting-iterations must not exceed --propagation-window-iterations"
+            );
+        }
+        if !self.propagation_orange_ratio.is_finite()
+            || !self.propagation_red_ratio.is_finite()
+            || !(0.0..=1.0).contains(&self.propagation_orange_ratio)
+            || !(0.0..=1.0).contains(&self.propagation_red_ratio)
+            || self.propagation_orange_ratio > self.propagation_red_ratio
+        {
+            bail!(
+                "--propagation-orange-ratio and --propagation-red-ratio must be within [0, 1] with orange <= red"
+            );
         }
         Ok(())
     }
@@ -482,6 +560,15 @@ struct ResourceCounters {
     device_windows_expired: u64,
     device_rank_states_evicted_capacity: u64,
     device_rank_states_expired: u64,
+    /// Candidates dropped by `iteration_candidate_capacity` truncation
+    /// within a single iteration window. At `world_size=10000`, the default
+    /// capacity (256) only bounds already-anomalous candidates (healthy
+    /// ranks are filtered before reaching this list), so this should stay
+    /// near zero unless an unusually large fraction of ranks degrade in the
+    /// same iteration; a sustained nonzero rate signals the operator should
+    /// raise `--iteration-candidate-capacity` for the deployment's expected
+    /// blast radius (docs/rank-anomaly-propagation-design.md section 19).
+    iteration_candidates_evicted_capacity: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -577,6 +664,24 @@ pub(crate) struct IterationCandidate {
     num_microbatches: i32,
     vp_stage: i32,
     call_index: i32,
+    /// True when this rank's own temporal history (self_z + self_baseline_ratio)
+    /// shows degradation, independent of any peer/cohort ratio. Stays
+    /// meaningful when `expected_per_cohort == 1` (docs/rank-anomaly-propagation-design.md 5.4).
+    self_bad: bool,
+    /// Consecutive self_bad windows observed so far for this history key.
+    self_streak: usize,
+    /// self_bad sustained for at least `required_bad_windows`, usable as a
+    /// peer-independent corroboration signal in `annotate_source_evidence`.
+    self_high_confidence: bool,
+    /// Number of records actually received for this cohort/window; `1` means
+    /// peer/cohort ratio is not informative and must not gate self evidence.
+    cohort_received: usize,
+    /// All non-default attribution roles observed for this rank across
+    /// regions in the same window (design section 4.4). Empty when the rank
+    /// only has `"affected_rank"` evidence.
+    role_tags: Vec<&'static str>,
+    /// Highest-priority role among `role_tags`, or `"affected_rank"` when empty.
+    primary_role: &'static str,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -617,12 +722,25 @@ fn candidate_evidence_order(
     left: &IterationCandidate,
     right: &IterationCandidate,
 ) -> std::cmp::Ordering {
-    right
-        .high_confidence
-        .cmp(&left.high_confidence)
+    // `estimated_excess_ms`/`ratio` are peer/cohort-derived and degenerate to
+    // ~0/~1.0 whenever a cohort has only one reporting rank
+    // (`expected_per_cohort == 1`). Without this, a single-rank-cohort
+    // source candidate would always sort last and get evicted by
+    // `iteration_candidate_capacity` before `annotate_source_evidence` runs
+    // (docs/rank-anomaly-propagation-design.md 5.4).
+    let left_strong = left.high_confidence || left.self_high_confidence;
+    let right_strong = right.high_confidence || right.self_high_confidence;
+    right_strong
+        .cmp(&left_strong)
+        .then_with(|| right.high_confidence.cmp(&left.high_confidence))
         .then_with(|| {
             (right.estimated_excess_ms * right.num_microbatches.max(1) as f64)
                 .total_cmp(&(left.estimated_excess_ms * left.num_microbatches.max(1) as f64))
+        })
+        .then_with(|| {
+            let left_self = left.self_baseline_ratio.unwrap_or(left.ratio);
+            let right_self = right.self_baseline_ratio.unwrap_or(right.ratio);
+            right_self.total_cmp(&left_self)
         })
         .then_with(|| right.ratio.total_cmp(&left.ratio))
         .then_with(|| left.global_rank.cmp(&right.global_rank))
@@ -647,6 +765,12 @@ fn iteration_candidate_group(region: &str) -> usize {
 fn annotate_source_evidence(candidates: &mut [IterationCandidate], args: &Args) {
     let mut witnesses: HashMap<(String, i64, u64), (Vec<String>, bool)> = HashMap::new();
     for candidate in candidates.iter() {
+        // Peer/cohort ratio is only informative when more than one rank
+        // reported into this cohort window; when `expected_per_cohort == 1`
+        // (or a window degraded to a single report) the ratio degenerates to
+        // 1 and must not disqualify otherwise-valid self-history evidence
+        // (docs/rank-anomaly-propagation-design.md 5.4).
+        let peer_ratio_informative = candidate.cohort_received > 1;
         if !is_source_evidence_region(&candidate.region)
             || candidate.temporal_samples < args.temporal_min_samples
             || !candidate
@@ -655,7 +779,7 @@ fn annotate_source_evidence(candidates: &mut [IterationCandidate], args: &Args) 
             || !candidate
                 .self_baseline_ratio
                 .is_some_and(|r| r >= args.device_corroborating_ratio_threshold)
-            || candidate.ratio < args.device_corroborating_ratio_threshold
+            || (peer_ratio_informative && candidate.ratio < args.device_corroborating_ratio_threshold)
         {
             continue;
         }
@@ -669,15 +793,14 @@ fn annotate_source_evidence(candidates: &mut [IterationCandidate], args: &Args) 
         if !entry.0.contains(&candidate.region) {
             entry.0.push(candidate.region.clone());
         }
-        entry.1 |= candidate.high_confidence && candidate.ratio >= args.ratio_threshold;
+        let peer_strong = peer_ratio_informative
+            && candidate.high_confidence
+            && candidate.ratio >= args.ratio_threshold;
+        entry.1 |= peer_strong || candidate.self_high_confidence;
     }
     for candidate in candidates.iter_mut() {
         candidate.source_evidence_regions.clear();
-        candidate.attribution_role = if candidate.region == "forward_callback_span" {
-            "forward_path_affected"
-        } else {
-            "affected_rank"
-        };
+        candidate.attribution_role = "affected_rank";
         if is_source_evidence_region(&candidate.region) {
             if let Some((regions, strong)) = witnesses.get(&(
                 candidate.hostname.clone(),
@@ -690,7 +813,67 @@ fn annotate_source_evidence(candidates: &mut [IterationCandidate], args: &Args) 
                     candidate.attribution_role = "suspected_source";
                 }
             }
+            continue;
         }
+        // forward_callback_span and downstream sync/device regions are not
+        // multi-region source evidence; they only get a non-default role
+        // when this rank's own path/sync envelope is actually degraded
+        // (self history) or strongly corroborated by peers. A normal rank
+        // (e.g. a PP neighbour with a short callback) must stay
+        // "affected_rank" rather than being force-labeled as affected
+        // (docs/rank-anomaly-propagation-design.md 4.2, 4.3, section 15).
+        let peer_affected = candidate.cohort_received > 1
+            && candidate.high_confidence
+            && candidate.ratio >= args.ratio_threshold;
+        let affected = candidate.self_bad || peer_affected;
+        if candidate.region == "forward_callback_span" {
+            if affected {
+                candidate.attribution_role = "forward_path_affected";
+            }
+        } else if is_downstream_sync_region(&candidate.region) && affected {
+            candidate.attribution_role = "downstream_sync_affected";
+        }
+    }
+    // A rank can simultaneously carry multiple evidence roles across its
+    // regions in the same window (e.g. its own forward_callback_span also
+    // degrading alongside a suspected_source direct-compute region). Keep
+    // the full set as `role_tags` and pick a single `primary_role` using the
+    // priority order from docs/rank-anomaly-propagation-design.md section 4.4:
+    // suspected_source > forward_path_affected (affected_path) >
+    // downstream_sync_affected.
+    fn role_priority(role: &str) -> u8 {
+        match role {
+            "suspected_source" => 0,
+            "forward_path_affected" => 1,
+            "downstream_sync_affected" => 2,
+            _ => 3,
+        }
+    }
+    let mut rank_roles: HashMap<(String, i64, u64), Vec<&'static str>> = HashMap::new();
+    for candidate in candidates.iter() {
+        if candidate.attribution_role != "affected_rank" {
+            let entry = rank_roles
+                .entry((
+                    candidate.hostname.clone(),
+                    candidate.global_rank,
+                    candidate.window_id,
+                ))
+                .or_default();
+            if !entry.contains(&candidate.attribution_role) {
+                entry.push(candidate.attribution_role);
+            }
+        }
+    }
+    for candidate in candidates.iter_mut() {
+        let key = (
+            candidate.hostname.clone(),
+            candidate.global_rank,
+            candidate.window_id,
+        );
+        let mut tags = rank_roles.get(&key).cloned().unwrap_or_default();
+        tags.sort_by_key(|role| role_priority(role));
+        candidate.primary_role = tags.first().copied().unwrap_or("affected_rank");
+        candidate.role_tags = tags;
     }
 }
 
@@ -801,6 +984,14 @@ struct IterationGateStats {
     notifications_without_high_confidence: u64,
     notifications_with_causal_confidence: u64,
     notifications_without_causal_confidence: u64,
+    /// Phase 2 propagation bookkeeping evicted a rank's coordinate/source
+    /// window entry due to `max_propagation_ranks_per_job`.
+    propagation_ranks_evicted_capacity: u64,
+    /// Phase 2 propagation bookkeeping evicted an edge due to
+    /// `max_propagation_edges_per_job`.
+    propagation_edges_evicted_capacity: u64,
+    /// Number of `straggler_rank_propagation` events emitted.
+    propagation_events_emitted: u64,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -860,6 +1051,355 @@ const TOPOLOGY_RESIDUAL_MAD_MULTIPLIER: f64 = 4.5;
 const TOPOLOGY_RESIDUAL_REQUIRED_ITERATIONS: usize = 3;
 const TOPOLOGY_MIN_EP_SAMPLES_PER_HOST: usize = 4;
 const TOPOLOGY_MACHINE_TOP_K: usize = 3;
+
+/// Phase 2 propagation-edge data-structure preparation
+/// (docs/rank-anomaly-propagation-design.md 7.1/7.2). This is an in-process,
+/// unserialized grouping of global ranks by PP stage and by (PP stage, EP
+/// rank) "virtual group node" — it does not emit `pp_group_ranks`/
+/// `ep_group_ranks` on the wire and does not build any propagation edges.
+/// `pp_group_ranks` keys by `pp_rank` and lists every global rank observed at
+/// that pipeline stage; `ep_group_ranks` keys by `(pp_rank, ep_rank)` and
+/// lists the global ranks sharing that stage/expert coordinate, matching the
+/// "EP group(pp=k)" virtual node in design section 7.2.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)] // Phase 2 edge construction will consume this; Phase 1 only prepares it.
+struct TopologyGroups {
+    pp_group_ranks: BTreeMap<i32, Vec<i64>>,
+    ep_group_ranks: BTreeMap<(i32, i32), Vec<i64>>,
+}
+
+/// Builds `TopologyGroups` from topology span observations. Pure and
+/// side-effect free so it can be reused for any retained observation set
+/// (current per-job iteration states, or a synthetic/test set) without
+/// introducing a separate cache or TTL: callers derive groups on demand from
+/// observations that are already bounded by `iteration_state_ttl_ms` /
+/// `max_iteration_states`, so grouping inherits the existing eviction
+/// guarantees instead of duplicating them.
+#[allow(dead_code)] // Phase 2 edge construction will consume this; Phase 1 only prepares it.
+fn build_topology_groups<'a, I>(observations: I) -> TopologyGroups
+where
+    I: IntoIterator<Item = &'a TopologySpanObservation>,
+{
+    let mut pp: BTreeMap<i32, BTreeSet<i64>> = BTreeMap::new();
+    let mut ep: BTreeMap<(i32, i32), BTreeSet<i64>> = BTreeMap::new();
+    for observation in observations {
+        pp.entry(observation.pp_rank)
+            .or_default()
+            .insert(observation.global_rank);
+        ep.entry((observation.pp_rank, observation.ep_rank))
+            .or_default()
+            .insert(observation.global_rank);
+    }
+    TopologyGroups {
+        pp_group_ranks: pp
+            .into_iter()
+            .map(|(pp_rank, ranks)| (pp_rank, ranks.into_iter().collect()))
+            .collect(),
+        ep_group_ranks: ep
+            .into_iter()
+            .map(|(key, ranks)| (key, ranks.into_iter().collect()))
+            .collect(),
+    }
+}
+
+/// Phase 2 static topology relation between two global ranks
+/// (docs/rank-anomaly-propagation-design.md 7.1/7.2). MVP coordinate-based
+/// reconstruction: `ep_rank` stands in for the "lane" coordinate needed to
+/// match adjacent PP stages (no dedicated lane/tp coordinate is currently
+/// recorded on `TopologySpanObservation`), and ranks sharing a PP stage but
+/// differing `ep_rank` are treated as belonging to the same EP group.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum TopologyRelation {
+    PpAdjacent,
+    EpAssociated,
+}
+
+impl TopologyRelation {
+    fn as_str(self) -> &'static str {
+        match self {
+            TopologyRelation::PpAdjacent => "pp_adjacent",
+            TopologyRelation::EpAssociated => "ep_associated",
+        }
+    }
+}
+
+/// Determines the Phase 2 static topology relation between two ranks from
+/// their `(pp_rank, ep_rank)` coordinates, or `None` when they are
+/// topologically unrelated under the MVP rule (section 7.2: propagation
+/// edges only connect ranks with an explicit PP-adjacency or EP-group
+/// relation, never an all-pairs connection).
+fn topology_relation(u: (i32, i32), v: (i32, i32)) -> Option<TopologyRelation> {
+    let (u_pp, u_ep) = u;
+    let (v_pp, v_ep) = v;
+    if u_ep == v_ep && (u_pp - v_pp).abs() == 1 {
+        Some(TopologyRelation::PpAdjacent)
+    } else if u_pp == v_pp && u_ep != v_ep {
+        Some(TopologyRelation::EpAssociated)
+    } else {
+        None
+    }
+}
+
+/// Roles counted as "affected" evidence for Phase 2 propagation edges
+/// (docs/rank-anomaly-propagation-design.md 8.2's A(v,i)). Deliberately
+/// excludes the default `"affected_rank"` tag, which merely means "no
+/// stronger role applied" rather than confirmed propagated impact.
+fn is_propagation_affected_role(role: &str) -> bool {
+    matches!(role, "forward_path_affected" | "downstream_sync_affected")
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RankCoord {
+    pp_rank: i32,
+    ep_rank: i32,
+    last_touch_iteration: i64,
+}
+
+/// One candidate (u -> v, relation) propagation edge's rolling evidence
+/// window (docs/rank-anomaly-propagation-design.md 8.2/8.3). `supporting_iterations`
+/// holds the subset of a job's currently retained `evaluated_iterations`
+/// (see `JobPropagationState`) in which `u` was a source AND `v` was
+/// simultaneously affected; it is always a subset of
+/// `source_iterations[u]`, which is itself always a subset of
+/// `evaluated_iterations`.
+struct PropagationEdgeState {
+    supporting_iterations: BTreeSet<i64>,
+    last_updated_iteration: i64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+struct PropagationEdgeKey {
+    from_rank: i64,
+    to_rank: i64,
+    relation: TopologyRelation,
+}
+
+/// Per-job Phase 2 propagation bookkeeping. All three maps are kept
+/// synchronized to `evaluated_iterations`: whenever an iteration id ages out
+/// of the rolling window, it is removed from every rank's `source_iterations`
+/// set and every edge's `supporting_iterations` set in the same step, so
+/// `propagation_ratio` is always computed over a consistent window rather
+/// than independently-aged counters drifting apart.
+#[derive(Default)]
+struct JobPropagationState {
+    evaluated_iterations: BTreeSet<i64>,
+    source_iterations: HashMap<i64, BTreeSet<i64>>,
+    rank_coords: HashMap<i64, RankCoord>,
+    edges: HashMap<PropagationEdgeKey, PropagationEdgeState>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct PropagationEdgeReport {
+    from_rank: i64,
+    to_rank: i64,
+    relation: &'static str,
+    source_iterations: usize,
+    supporting_iterations: usize,
+    propagation_ratio: f64,
+    /// Fixed `true` for Phase 2: every edge here was inferred from
+    /// co-occurring evidence rather than an observed wait/dependency signal
+    /// (docs/rank-anomaly-propagation-design.md section 11). Reassess once
+    /// Phase 3 adds a directly-observed-wait source.
+    inferred: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct RankPropagationEvent {
+    schema_version: u32,
+    event: &'static str,
+    job_id: String,
+    iteration_id: i64,
+    edges: Vec<PropagationEdgeReport>,
+}
+
+/// Phase 2 propagation-edge tracking across all active jobs
+/// (docs/rank-anomaly-propagation-design.md 7-8, scoped per section 17's
+/// phased rollout to static relations + propagation counting only; the
+/// episode state machine of section 9 is Phase 3 and intentionally not
+/// implemented here).
+#[derive(Default)]
+struct PropagationGate {
+    jobs: HashMap<String, JobPropagationState>,
+}
+
+impl PropagationGate {
+    /// Updates propagation bookkeeping for one finalized iteration and
+    /// returns the qualifying edges (if any) as a ready-to-serialize report.
+    /// Must only be called when `args.propagation_enabled` is true; callers
+    /// are responsible for that gate so the default-disabled configuration
+    /// never allocates or mutates any propagation state.
+    fn observe_iteration(
+        &mut self,
+        job_id: &str,
+        iteration_id: i64,
+        candidates: &[IterationCandidate],
+        stats: &mut IterationGateStats,
+        args: &Args,
+    ) -> Vec<PropagationEdgeReport> {
+        let job = self.jobs.entry(job_id.to_string()).or_default();
+
+        // 1. Refresh coordinate cache for every rank seen this iteration,
+        // evicting the least-recently-touched rank when at capacity.
+        for candidate in candidates {
+            let rank = candidate.global_rank;
+            if !job.rank_coords.contains_key(&rank)
+                && job.rank_coords.len() >= args.max_propagation_ranks_per_job
+            {
+                if let Some(evict_rank) = job
+                    .rank_coords
+                    .iter()
+                    .min_by_key(|(_, coord)| coord.last_touch_iteration)
+                    .map(|(rank, _)| *rank)
+                {
+                    job.rank_coords.remove(&evict_rank);
+                    job.source_iterations.remove(&evict_rank);
+                    job.edges
+                        .retain(|key, _| key.from_rank != evict_rank && key.to_rank != evict_rank);
+                    stats.propagation_ranks_evicted_capacity += 1;
+                }
+            }
+            job.rank_coords
+                .entry(rank)
+                .and_modify(|coord| {
+                    coord.pp_rank = candidate.pp_rank;
+                    coord.ep_rank = candidate.ep_rank;
+                    coord.last_touch_iteration = iteration_id;
+                })
+                .or_insert(RankCoord {
+                    pp_rank: candidate.pp_rank,
+                    ep_rank: candidate.ep_rank,
+                    last_touch_iteration: iteration_id,
+                });
+        }
+
+        // 2. Record this iteration as evaluated, trimming the rolling window
+        // and cascading removal into source_iterations/edges so everything
+        // stays synchronized to the same set of retained iteration ids.
+        job.evaluated_iterations.insert(iteration_id);
+        while job.evaluated_iterations.len() > args.propagation_window_iterations {
+            let Some(&oldest) = job.evaluated_iterations.iter().next() else {
+                break;
+            };
+            job.evaluated_iterations.remove(&oldest);
+            for window in job.source_iterations.values_mut() {
+                window.remove(&oldest);
+            }
+            for edge in job.edges.values_mut() {
+                edge.supporting_iterations.remove(&oldest);
+            }
+        }
+
+        // 3. Determine this iteration's source/affected ranks from the
+        // already-computed `primary_role` (annotate_source_evidence).
+        let mut source_ranks: HashSet<i64> = HashSet::new();
+        let mut affected_ranks: HashSet<i64> = HashSet::new();
+        for candidate in candidates {
+            if candidate.primary_role == "suspected_source" {
+                source_ranks.insert(candidate.global_rank);
+            } else if is_propagation_affected_role(candidate.primary_role) {
+                affected_ranks.insert(candidate.global_rank);
+            }
+        }
+
+        for &source_rank in &source_ranks {
+            job.source_iterations
+                .entry(source_rank)
+                .or_default()
+                .insert(iteration_id);
+        }
+
+        // 4. Only materialize an edge when source and affected ranks are
+        // simultaneously present in this iteration and topologically
+        // related (docs/rank-anomaly-propagation-design.md 7.2: never build
+        // an all-pairs EP group connection).
+        for &source_rank in &source_ranks {
+            let Some(source_coord) = job.rank_coords.get(&source_rank).copied() else {
+                continue;
+            };
+            for &affected_rank in &affected_ranks {
+                if affected_rank == source_rank {
+                    continue;
+                }
+                let Some(affected_coord) = job.rank_coords.get(&affected_rank).copied() else {
+                    continue;
+                };
+                let Some(relation) = topology_relation(
+                    (source_coord.pp_rank, source_coord.ep_rank),
+                    (affected_coord.pp_rank, affected_coord.ep_rank),
+                ) else {
+                    continue;
+                };
+                let key = PropagationEdgeKey {
+                    from_rank: source_rank,
+                    to_rank: affected_rank,
+                    relation,
+                };
+                if !job.edges.contains_key(&key) && job.edges.len() >= args.max_propagation_edges_per_job
+                {
+                    if let Some(evict_key) = job
+                        .edges
+                        .iter()
+                        .min_by_key(|(_, edge)| edge.last_updated_iteration)
+                        .map(|(key, _)| *key)
+                    {
+                        job.edges.remove(&evict_key);
+                        stats.propagation_edges_evicted_capacity += 1;
+                    }
+                }
+                let edge = job.edges.entry(key).or_insert_with(|| PropagationEdgeState {
+                    supporting_iterations: BTreeSet::new(),
+                    last_updated_iteration: iteration_id,
+                });
+                edge.supporting_iterations.insert(iteration_id);
+                edge.last_updated_iteration = iteration_id;
+            }
+        }
+
+        // 5. Build the report: only edges meeting both minimum-evidence
+        // thresholds (docs/rank-anomaly-propagation-design.md 8.3) qualify.
+        let mut reports: Vec<PropagationEdgeReport> = Vec::new();
+        for (key, edge) in &job.edges {
+            let source_count = job
+                .source_iterations
+                .get(&key.from_rank)
+                .map(BTreeSet::len)
+                .unwrap_or(0);
+            let supporting_count = edge.supporting_iterations.len();
+            if source_count < args.propagation_min_source_iterations
+                || supporting_count < args.propagation_min_supporting_iterations
+            {
+                continue;
+            }
+            let ratio = if source_count == 0 {
+                0.0
+            } else {
+                supporting_count as f64 / source_count as f64
+            };
+            reports.push(PropagationEdgeReport {
+                from_rank: key.from_rank,
+                to_rank: key.to_rank,
+                relation: key.relation.as_str(),
+                source_iterations: source_count,
+                supporting_iterations: supporting_count,
+                propagation_ratio: ratio,
+                inferred: true,
+            });
+        }
+        reports.sort_by(|left, right| {
+            right
+                .propagation_ratio
+                .total_cmp(&left.propagation_ratio)
+                .then_with(|| left.from_rank.cmp(&right.from_rank))
+                .then_with(|| left.to_rank.cmp(&right.to_rank))
+        });
+        reports
+    }
+
+    fn remove_jobs(&mut self, jobs: &HashSet<String>) {
+        self.jobs.retain(|job_id, _| !jobs.contains(job_id));
+    }
+}
 
 fn topology_residuals(observations: &[TopologySpanObservation]) -> Vec<TopologyResidualCandidate> {
     let mut by_host: BTreeMap<(i32, String), Vec<&TopologySpanObservation>> = BTreeMap::new();
@@ -1408,6 +1948,7 @@ struct IterationGate {
     suppressed_log: RotatingJsonl,
     slow_streaks: HashMap<String, SlowIterationStreak>,
     stats: IterationGateStats,
+    propagation: PropagationGate,
 }
 
 impl IterationGate {
@@ -1461,6 +2002,21 @@ impl IterationGate {
             0
         };
         Some(streak.consecutive_slow_iterations)
+    }
+
+    /// Derives PP/EP topology groups (docs/rank-anomaly-propagation-design.md
+    /// 7.1/7.2) for a job from the topology observations of its currently
+    /// retained iteration states. Deliberately recomputed on demand rather
+    /// than cached, so grouping always reflects the already TTL/capacity
+    /// bounded `states` map and never outlives it.
+    #[allow(dead_code)] // Phase 2 edge construction will consume this; Phase 1 only prepares it.
+    fn topology_groups_for_job(&self, job_id: &str) -> TopologyGroups {
+        build_topology_groups(
+            self.states
+                .iter()
+                .filter(|(key, _)| key.job_id == job_id)
+                .flat_map(|(_, state)| state.topology_observations.iter()),
+        )
     }
 
     fn ensure_capacity(&mut self, resources: &mut ResourceCounters, args: &Args) {
@@ -1667,7 +2223,10 @@ impl IterationGate {
         resources: &mut ResourceCounters,
         args: &Args,
     ) {
-        if key.iteration_id < 0 || key.iteration_id < warmup as i64 || candidate.ratio <= 1.0 {
+        if key.iteration_id < 0
+            || key.iteration_id < warmup as i64
+            || (candidate.ratio <= 1.0 && !candidate.self_bad)
+        {
             return;
         }
         self.stats.candidate_observations += 1;
@@ -1719,12 +2278,16 @@ impl IterationGate {
         }
         // Do not let a long, statistically normal span evict confirmed evidence.
         state.candidates.sort_by(candidate_evidence_order);
-        state.candidates.truncate(
-            args.iteration_candidate_capacity
-                .max(args.iteration_top_k)
-                .max(args.iteration_forward_top_k)
-                .max(args.iteration_auxiliary_top_k),
-        );
+        let capacity = args
+            .iteration_candidate_capacity
+            .max(args.iteration_top_k)
+            .max(args.iteration_forward_top_k)
+            .max(args.iteration_auxiliary_top_k);
+        if state.candidates.len() > capacity {
+            resources.iteration_candidates_evicted_capacity +=
+                (state.candidates.len() - capacity) as u64;
+        }
+        state.candidates.truncate(capacity);
         if dropped_capacity {
             self.stats.hook_anomalies_dropped_capacity += 1;
         }
@@ -1830,6 +2393,28 @@ impl IterationGate {
             };
             let iteration_excess_ms = (timing.actual_ms - timing.expected_ms).max(f64::EPSILON);
             finalize_iteration_candidates(&mut candidates, iteration_excess_ms, args);
+            if args.propagation_enabled {
+                let edges = self.propagation.observe_iteration(
+                    &key.job_id,
+                    key.iteration_id,
+                    &candidates,
+                    &mut self.stats,
+                    args,
+                );
+                if !edges.is_empty() {
+                    let event = RankPropagationEvent {
+                        schema_version: 1,
+                        event: "straggler_rank_propagation",
+                        job_id: key.job_id.clone(),
+                        iteration_id: key.iteration_id,
+                        edges,
+                    };
+                    if let Ok(line) = serde_json::to_string(&event) {
+                        println!("{line}");
+                    }
+                    self.stats.propagation_events_emitted += 1;
+                }
+            }
             let topology_residual_candidates =
                 persistent_topology_residuals(&self.states, &key, &topology_observations);
             let signal_confidence_candidates = candidates
@@ -1918,6 +2503,7 @@ impl IterationGate {
         self.charts.remove_jobs(jobs);
         self.states.retain(|key, _| !jobs.contains(&key.job_id));
         self.slow_streaks.retain(|job_id, _| !jobs.contains(job_id));
+        self.propagation.remove_jobs(jobs);
     }
 }
 
@@ -1976,8 +2562,25 @@ fn is_source_evidence_region(region: &str) -> bool {
     is_primary_compute_region(region)
 }
 
+/// Regions whose downstream/synchronization envelopes may reflect propagated
+/// impact rather than the rank's own compute degradation. Self-history is
+/// still tracked for these so a rank can be labeled `downstream_sync_affected`
+/// without requiring peer/cohort corroboration (see
+/// docs/rank-anomaly-propagation-design.md section 4.3).
+fn is_downstream_sync_region(region: &str) -> bool {
+    matches!(
+        region,
+        "loss_callback_span"
+            | "forward_device_span"
+            | "iteration_device_span"
+            | "optimizer_update_compute"
+    )
+}
+
 fn is_temporal_baseline_region(region: &str) -> bool {
-    is_source_evidence_region(region) || region == "forward_callback_span"
+    is_source_evidence_region(region)
+        || region == "forward_callback_span"
+        || is_downstream_sync_region(region)
 }
 
 fn iteration_gate_configured(
@@ -2541,6 +3144,11 @@ struct RankHistory {
     excess_values_ms: VecDeque<f64>,
     episode_active: bool,
     recovery_good_windows: usize,
+    /// Consecutive self-history "bad" observations, independent of any
+    /// peer/cohort comparison. Used to require a short streak (section 5.3)
+    /// before a rank's own temporal degradation is treated as source/affected
+    /// evidence, so a single noisy iteration cannot flip the role.
+    self_bad_streak: usize,
 }
 
 impl RankHistory {
@@ -2554,6 +3162,7 @@ impl RankHistory {
             excess_values_ms: VecDeque::new(),
             episode_active: false,
             recovery_good_windows: 0,
+            self_bad_streak: 0,
         }
     }
 
@@ -2566,9 +3175,22 @@ impl RankHistory {
             self.excess_values_ms.clear();
             self.episode_active = false;
             self.recovery_good_windows = 0;
+            self.self_bad_streak = 0;
         }
         self.last_window_id = Some(window_id);
         self.last_seen = now;
+    }
+
+    /// Updates the self-only consecutive-bad streak and returns its new
+    /// value. Unlike `observe_decision`, this never depends on peer/cohort
+    /// ratio, so it stays meaningful even when `expected_per_cohort == 1`.
+    fn observe_self_decision(&mut self, self_bad: bool) -> usize {
+        self.self_bad_streak = if self_bad {
+            self.self_bad_streak.saturating_add(1)
+        } else {
+            0
+        };
+        self.self_bad_streak
     }
 
     fn temporal_assessment(
@@ -3131,6 +3753,15 @@ fn analyze_window(
                     .peer_z
                     .is_some_and(|z| z >= args.temporal_z_threshold));
         let signal_bad = bad && absolute_excess_bad && temporal_bad;
+        let self_bad = temporal_baseline_region
+            && temporal.ready
+            && temporal
+                .self_z
+                .is_some_and(|z| z >= args.temporal_z_threshold)
+            && self_baseline_ratio
+                .is_some_and(|r| r >= args.device_corroborating_ratio_threshold);
+        let self_streak = history.observe_self_decision(self_bad);
+        let self_high_confidence = self_bad && self_streak >= args.required_bad_windows.max(1);
         if bad && transfer {
             if !absolute_excess_bad {
                 region_stats.decisions_transfer_excess_below_threshold += 1;
@@ -3211,6 +3842,12 @@ fn analyze_window(
                     num_microbatches: record.num_microbatches,
                     vp_stage: record.vp_stage,
                     call_index: record.call_index,
+                    self_bad,
+                    self_streak,
+                    self_high_confidence,
+                    cohort_received,
+                    role_tags: Vec::new(),
+                    primary_role: "affected_rank",
                 },
                 record.iteration_warmup.unwrap_or_default(),
                 now,
@@ -3489,7 +4126,7 @@ async fn main() -> Result<()> {
         "off"
     };
     eprintln!(
-        "straggler-analyzer bind={} pending_limit={} finalized_limit={} history_limit={} job_limit={} iteration_state_limit={} window_timeout_ms={} finalized_ttl_ms={} history_ttl_ms={} job_idle_ttl_ms={} iteration_state_ttl_ms={} iteration_correlation_wait_ms={} required_slow_iterations={} iteration_top_k={} iteration_forward_top_k={} iteration_auxiliary_top_k={} ratio_threshold={} device_corroborating_ratio_threshold={} transfer_ratio_threshold={} robust_z_threshold={} history_windows={} required_bad_windows={} transfer_min_bytes={} transfer_min_excess_ms={} temporal_baseline_windows={} temporal_min_samples={} temporal_z_threshold={} episode_recovery_windows={} min_explanation_ratio={} debug_records_mode={} auto_debug_buffer_bytes={} auto_debug_recovery_iterations={} auto_debug_post_alert_iterations={} dingtalk_enabled={} suppressed_anomaly_log={} suppressed_anomaly_max_bytes={} suppressed_anomaly_retained_files={} suppressed_anomaly_max_candidates_per_iteration={}",
+        "straggler-analyzer bind={} pending_limit={} finalized_limit={} history_limit={} job_limit={} iteration_state_limit={} window_timeout_ms={} finalized_ttl_ms={} history_ttl_ms={} job_idle_ttl_ms={} iteration_state_ttl_ms={} iteration_correlation_wait_ms={} required_slow_iterations={} iteration_top_k={} iteration_forward_top_k={} iteration_auxiliary_top_k={} ratio_threshold={} device_corroborating_ratio_threshold={} transfer_ratio_threshold={} robust_z_threshold={} history_windows={} required_bad_windows={} transfer_min_bytes={} transfer_min_excess_ms={} temporal_baseline_windows={} temporal_min_samples={} temporal_z_threshold={} episode_recovery_windows={} min_explanation_ratio={} debug_records_mode={} auto_debug_buffer_bytes={} auto_debug_recovery_iterations={} auto_debug_post_alert_iterations={} dingtalk_enabled={} suppressed_anomaly_log={} suppressed_anomaly_max_bytes={} suppressed_anomaly_retained_files={} suppressed_anomaly_max_candidates_per_iteration={} propagation_enabled={} propagation_window_iterations={} propagation_min_source_iterations={} propagation_min_supporting_iterations={}",
         args.bind, args.resolved_max_pending_cohorts(), args.resolved_max_finalized_tombstones(),
         args.resolved_max_rank_histories(), args.max_active_jobs, args.max_iteration_states, args.window_timeout_ms,
         args.finalized_ttl().as_millis(), args.rank_history_ttl_ms, args.job_idle_ttl_ms,
@@ -3507,6 +4144,8 @@ async fn main() -> Result<()> {
         dingtalk.enabled(), suppressed_log_path,
         args.suppressed_anomaly_max_bytes, args.suppressed_anomaly_retained_files,
         args.suppressed_anomaly_max_candidates_per_iteration,
+        args.propagation_enabled, args.propagation_window_iterations,
+        args.propagation_min_source_iterations, args.propagation_min_supporting_iterations,
     );
 
     loop {
@@ -3952,6 +4591,14 @@ mod tests {
             suppressed_anomaly_max_bytes: 64 * 1024 * 1024,
             suppressed_anomaly_retained_files: 5,
             suppressed_anomaly_max_candidates_per_iteration: 64,
+            propagation_enabled: false,
+            propagation_window_iterations: 10,
+            propagation_min_source_iterations: 3,
+            propagation_min_supporting_iterations: 3,
+            propagation_red_ratio: 0.80,
+            propagation_orange_ratio: 0.50,
+            max_propagation_ranks_per_job: 20_000,
+            max_propagation_edges_per_job: 200_000,
         }
     }
 
@@ -4442,6 +5089,84 @@ mod tests {
         args.topology_world_size = 100_000;
         assert_eq!(args.resolved_max_rank_histories(), 500_000);
     }
+
+    /// Phase 1 PP/EP topology group preparation (design section 7.1/7.2):
+    /// groups must key by `pp_rank` (PP lanes) and `(pp_rank, ep_rank)` (EP
+    /// virtual group nodes) and list exactly the distinct global ranks
+    /// observed at each coordinate, with no propagation edges derived.
+    #[test]
+    fn topology_groups_key_by_pp_rank_and_pp_ep_rank_pair() {
+        let observation = |global_rank: i64, pp_rank: i32, ep_rank: i32| TopologySpanObservation {
+            hostname: format!("host-{global_rank}"),
+            host_ip: String::new(),
+            global_rank,
+            pp_rank,
+            ep_rank,
+            elapsed_ms: 10.0,
+            self_baseline_ms: 10.0,
+        };
+        let observations = vec![
+            observation(8, 1, 0),
+            observation(9, 1, 1),
+            observation(10, 1, 0),
+            observation(26, 3, 0),
+        ];
+        let groups = build_topology_groups(observations.iter());
+        assert_eq!(groups.pp_group_ranks[&1], vec![8, 9, 10]);
+        assert_eq!(groups.pp_group_ranks[&3], vec![26]);
+        assert_eq!(groups.ep_group_ranks[&(1, 0)], vec![8, 10]);
+        assert_eq!(groups.ep_group_ranks[&(1, 1)], vec![9]);
+        assert_eq!(groups.ep_group_ranks[&(3, 0)], vec![26]);
+    }
+
+    /// Capacity/TTL evaluation for `world_size=10000` (design section 7.1/7.2
+    /// prep): grouping a full 10000-rank topology must stay cheap (groups are
+    /// bounded by `world_size` entries, never by iteration count) and must
+    /// only reflect ranks reachable through the already TTL/capacity bounded
+    /// `IterationGate::states`, so no separate unbounded cache is needed.
+    #[test]
+    fn topology_groups_for_job_scale_to_ten_thousand_ranks_without_separate_cache() {
+        let pp = 4;
+        let ep = 8;
+        let world_size = 10_000usize;
+        let mut gate = IterationGate::default();
+        let now = Instant::now();
+        let mut args = args();
+        args.max_iteration_states = world_size; // avoid eviction during setup
+        let mut resources = ResourceCounters::default();
+        for global_rank in 0..world_size as i64 {
+            let pp_rank = (global_rank / (world_size as i64 / pp as i64)) as i32;
+            let ep_rank = (global_rank % ep as i64) as i32;
+            let key = IterationKey {
+                job_id: "job".into(),
+                iteration_id: global_rank,
+            };
+            let state = gate.state_mut(key, now, &mut resources, &args);
+            state.topology_observations.push(TopologySpanObservation {
+                hostname: format!("host-{global_rank}"),
+                host_ip: String::new(),
+                global_rank,
+                pp_rank,
+                ep_rank,
+                elapsed_ms: 10.0,
+                self_baseline_ms: 10.0,
+            });
+        }
+        let groups = gate.topology_groups_for_job("job");
+        assert_eq!(groups.pp_group_ranks.len(), pp);
+        assert_eq!(groups.ep_group_ranks.len(), pp * ep);
+        let total_pp_ranks: usize = groups.pp_group_ranks.values().map(Vec::len).sum();
+        let total_ep_ranks: usize = groups.ep_group_ranks.values().map(Vec::len).sum();
+        assert_eq!(total_pp_ranks, world_size);
+        assert_eq!(total_ep_ranks, world_size);
+        // A job with no retained states contributes no groups: grouping is
+        // derived, not cached, so it cannot outlive evicted iteration state.
+        assert!(gate
+            .topology_groups_for_job("other-job")
+            .pp_group_ranks
+            .is_empty());
+    }
+
     #[test]
     fn transfer_threshold_defaults_are_production_values() {
         let args = Args::try_parse_from(["straggler-analyzer"]).unwrap();
@@ -4789,7 +5514,236 @@ mod tests {
             num_microbatches: 4,
             vp_stage: 0,
             call_index: 2,
+            self_bad: false,
+            self_streak: 0,
+            self_high_confidence: false,
+            cohort_received: 2,
+            role_tags: Vec::new(),
+            primary_role: "affected_rank",
         }
+    }
+
+    /// world_size=10000 capacity evaluation (design section 19,
+    /// plan 3.4/4): `iteration_candidate_capacity` only bounds candidates
+    /// that already passed `observe_candidate`'s bad-signal gate, so a
+    /// correlated blast radius larger than the configured capacity must
+    /// truncate observably (via `iteration_candidates_evicted_capacity`)
+    /// rather than silently vanish, and must keep the strongest
+    /// (`self_high_confidence`/`high_confidence`) evidence over weaker
+    /// marginal candidates.
+    #[test]
+    fn iteration_candidate_capacity_truncation_is_observable_and_keeps_strongest_evidence() {
+        let mut args = args();
+        args.iteration_candidate_capacity = 64;
+        let mut gate = IterationGate::default();
+        let mut resources = ResourceCounters::default();
+        let now = Instant::now();
+        let key = IterationKey {
+            job_id: "job".into(),
+            iteration_id: 1,
+        };
+        let total_candidates = 200usize;
+        let strong_count = 10usize;
+        for rank in 0..total_candidates as i64 {
+            let mut candidate = iteration_candidate(rank, 5.0, false);
+            if (rank as usize) < strong_count {
+                // Single-rank-cohort-style strong self evidence: weak ratio,
+                // but must still be retained over the many weak/marginal
+                // high_confidence candidates below.
+                candidate.ratio = 1.0;
+                candidate.self_bad = true;
+                candidate.self_high_confidence = true;
+            }
+            gate.observe_candidate(key.clone(), candidate, 0, now, &mut resources, &args);
+        }
+        let retained = &gate.states[&key].candidates;
+        assert_eq!(retained.len(), args.iteration_candidate_capacity);
+        assert_eq!(
+            resources.iteration_candidates_evicted_capacity,
+            (total_candidates - args.iteration_candidate_capacity) as u64
+        );
+        let retained_strong = retained.iter().filter(|c| c.self_high_confidence).count();
+        assert_eq!(
+            retained_strong, strong_count,
+            "all self-high-confidence evidence must survive truncation even at 10000-rank-scale blast radii"
+        );
+    }
+
+    #[test]
+    fn topology_relation_matches_pp_adjacency_and_ep_association_mutually_exclusively() {
+        // Same lane (ep_rank), adjacent PP stage.
+        assert_eq!(
+            topology_relation((1, 3), (2, 3)),
+            Some(TopologyRelation::PpAdjacent)
+        );
+        assert_eq!(
+            topology_relation((2, 3), (1, 3)),
+            Some(TopologyRelation::PpAdjacent)
+        );
+        // Same PP stage, different ep_rank: same EP group.
+        assert_eq!(
+            topology_relation((1, 3), (1, 5)),
+            Some(TopologyRelation::EpAssociated)
+        );
+        // Same lane, non-adjacent PP stage: unrelated.
+        assert_eq!(topology_relation((1, 3), (3, 3)), None);
+        // Adjacent PP stage but different lane: unrelated (MVP coordinate rule).
+        assert_eq!(topology_relation((1, 3), (2, 5)), None);
+        // Identical coordinates: no relation (would otherwise self-loop).
+        assert_eq!(topology_relation((1, 3), (1, 3)), None);
+    }
+
+    /// docs/rank-anomaly-propagation-design.md section 16.1 item 6: a source
+    /// rank with 8 evaluated source iterations and 7 iterations where a
+    /// topologically related rank was simultaneously affected must report
+    /// `propagation_ratio == 7/8 == 0.875`.
+    #[test]
+    fn propagation_ratio_reflects_supporting_over_source_iterations_within_window() {
+        let mut args = args();
+        args.propagation_enabled = true;
+        args.propagation_window_iterations = 10;
+        args.propagation_min_source_iterations = 3;
+        args.propagation_min_supporting_iterations = 3;
+        let mut gate = PropagationGate::default();
+        let mut stats = IterationGateStats::default();
+
+        let mut reports = Vec::new();
+        for iteration in 0..8i64 {
+            let mut source = iteration_candidate(2, 5.0, true);
+            source.pp_rank = 1;
+            source.ep_rank = 0;
+            source.primary_role = "suspected_source";
+            let mut candidates = vec![source];
+            // Affected rank co-occurs in every iteration except index 3
+            // (7 of the 8 evaluated iterations).
+            if iteration != 3 {
+                let mut affected = iteration_candidate(10, 3.0, false);
+                affected.pp_rank = 2;
+                affected.ep_rank = 0;
+                affected.primary_role = "forward_path_affected";
+                candidates.push(affected);
+            }
+            reports = gate.observe_iteration("job", iteration, &candidates, &mut stats, &args);
+        }
+
+        let edge = reports
+            .iter()
+            .find(|edge| edge.from_rank == 2 && edge.to_rank == 10)
+            .expect("pp_adjacent edge from source to affected rank must be reported");
+        assert_eq!(edge.relation, "pp_adjacent");
+        assert_eq!(edge.source_iterations, 8);
+        assert_eq!(edge.supporting_iterations, 7);
+        assert!((edge.propagation_ratio - 0.875).abs() < 1e-9);
+        assert!(edge.inferred);
+    }
+
+    #[test]
+    fn edges_below_minimum_evidence_thresholds_are_not_reported() {
+        let mut args = args();
+        args.propagation_enabled = true;
+        args.propagation_window_iterations = 10;
+        args.propagation_min_source_iterations = 3;
+        args.propagation_min_supporting_iterations = 5;
+        let mut gate = PropagationGate::default();
+        let mut stats = IterationGateStats::default();
+
+        let mut reports = Vec::new();
+        for iteration in 0..6i64 {
+            let mut source = iteration_candidate(2, 5.0, true);
+            source.pp_rank = 1;
+            source.ep_rank = 0;
+            source.primary_role = "suspected_source";
+            let mut candidates = vec![source];
+            // Only 3 of 6 iterations co-occur with affected evidence: below
+            // the configured `propagation_min_supporting_iterations` of 5.
+            if iteration < 3 {
+                let mut affected = iteration_candidate(10, 3.0, false);
+                affected.pp_rank = 2;
+                affected.ep_rank = 0;
+                affected.primary_role = "forward_path_affected";
+                candidates.push(affected);
+            }
+            reports = gate.observe_iteration("job", iteration, &candidates, &mut stats, &args);
+        }
+
+        assert!(
+            !reports.iter().any(|edge| edge.from_rank == 2 && edge.to_rank == 10),
+            "edge with only 3 supporting iterations must stay below the min-supporting-iterations=5 threshold"
+        );
+    }
+
+    /// Default configuration must never build or report any propagation
+    /// state: `propagation_enabled` defaults to `false`, so existing
+    /// NodeAlert/dingtalk/signal_bad behavior is unaffected unless an
+    /// operator explicitly opts in (docs/rank-anomaly-propagation-design.md
+    /// section 17 phased rollout).
+    #[test]
+    fn propagation_disabled_by_default_builds_no_state_through_flush_due() {
+        let mut args = args();
+        assert!(!args.propagation_enabled, "propagation must default to disabled");
+        args.iteration_correlation_wait_ms = 0;
+        args.iteration_top_k = 2;
+        args.min_explanation_ratio = 0.001;
+        let now = Instant::now();
+        let key = IterationKey {
+            job_id: "job".into(),
+            iteration_id: 7,
+        };
+        let mut gate = IterationGate::default();
+        let mut resources = ResourceCounters::default();
+        gate.observe_timing(iteration_record(7, 48_000.0), now, &mut resources, &args);
+        for (rank, excess, high_confidence) in [(1, 2.0, false), (2, 8.0, true), (3, 5.0, false)] {
+            gate.observe_candidate(
+                key.clone(),
+                iteration_candidate(rank, excess, high_confidence),
+                5,
+                now,
+                &mut resources,
+                &args,
+            );
+        }
+
+        gate.flush_due(now, &DingTalkNotifier::disabled(), &args);
+
+        assert_eq!(gate.stats.notifications_emitted, 1);
+        assert!(
+            gate.propagation.jobs.is_empty(),
+            "propagation gate must stay untouched when propagation_enabled is false"
+        );
+        assert_eq!(gate.stats.propagation_events_emitted, 0);
+    }
+
+    /// At `world_size=10000`, feeding every rank as a candidate in a single
+    /// iteration must not grow `rank_coords` unbounded: capacity eviction
+    /// (`max_propagation_ranks_per_job`) keeps per-job propagation state
+    /// bounded regardless of job size, and the eviction is observable via
+    /// `propagation_ranks_evicted_capacity`
+    /// (docs/rank-anomaly-propagation-design.md section 19).
+    #[test]
+    fn propagation_rank_bookkeeping_is_capacity_bounded_at_ten_thousand_ranks() {
+        let mut args = args();
+        args.propagation_enabled = true;
+        args.max_propagation_ranks_per_job = 50;
+        let mut gate = PropagationGate::default();
+        let mut stats = IterationGateStats::default();
+
+        let world_size = 10_000i64;
+        let candidates: Vec<IterationCandidate> = (0..world_size)
+            .map(|rank| {
+                let mut candidate = iteration_candidate(rank, 1.0, false);
+                candidate.pp_rank = (rank % 4) as i32;
+                candidate.ep_rank = (rank / 4) as i32;
+                candidate
+            })
+            .collect();
+        gate.observe_iteration("job", 0, &candidates, &mut stats, &args);
+
+        let job = gate.jobs.get("job").expect("job propagation state exists");
+        assert_eq!(job.rank_coords.len(), args.max_propagation_ranks_per_job);
+        assert_eq!(
+            stats.propagation_ranks_evicted_capacity,
+            world_size as u64 - args.max_propagation_ranks_per_job as u64
+        );
     }
 
     #[test]
@@ -5054,6 +6008,241 @@ mod tests {
         assert!((candidates[0].self_baseline_ratio.unwrap() - 2.0).abs() < 1e-6);
         assert_eq!(candidates[0].temporal_samples, 8);
         assert_eq!(candidates[0].source_evidence_regions.len(), 2);
+    }
+
+    /// Phase 1 validation criterion 1 (docs/rank-anomaly-propagation-design.md
+    /// section 19): with `expected_per_cohort == 1`, peer ratio is always 1.0
+    /// and must not block `suspected_source` detection driven purely by
+    /// self-history degradation across two direct compute regions.
+    #[test]
+    fn single_rank_cohort_detects_suspected_source_from_self_history_alone() {
+        let mut args = args();
+        args.expected_per_cohort = 1;
+        args.min_samples = 1;
+        let mut histories = HashMap::new();
+        let mut observability = BTreeMap::new();
+        let mut resources = ResourceCounters::default();
+        let mut gate = IterationGate::default();
+        let mut device = DeviceDegradationGate::default();
+        let now = Instant::now();
+        for window in 0..=10 {
+            for region in ["mlp_compute", "attention_core_compute"] {
+                let mut record = metric(if window >= 8 { 20.0 } else { 10.0 });
+                record.region = region.into();
+                record.iteration_id = window;
+                record.window_id = window as u64;
+                record.iteration_warmup = Some(0);
+                record.iteration_overrun_ratio = Some(0.2);
+                let records: HashMap<_, _> = std::iter::once((record.global_rank, record)).collect();
+                let key = CohortKey::from(records.values().next().unwrap());
+                analyze_window(
+                    &key,
+                    WindowState {
+                        first_seen: now,
+                        records,
+                    },
+                    &args,
+                    &mut histories,
+                    &mut observability,
+                    &mut resources,
+                    &mut gate,
+                    &mut device,
+                    None,
+                    now,
+                );
+            }
+        }
+        let key = IterationKey {
+            job_id: "job".into(),
+            iteration_id: 10,
+        };
+        let mut candidates = gate.states[&key].candidates.clone();
+        assert!(
+            candidates.iter().all(|c| c.cohort_received == 1),
+            "single-rank cohort candidates must record cohort_received == 1"
+        );
+        finalize_iteration_candidates(&mut candidates, 100.0, &args);
+        // Both direct-compute regions share the same (hostname, rank, group)
+        // truncation slot (docs/rank-anomaly-propagation-design.md 4.4), so
+        // only one representative candidate survives; its region identity is
+        // not load-bearing, only that the surviving evidence is correctly
+        // attributed as `suspected_source` across both corroborating regions.
+        assert_eq!(candidates.len(), 1);
+        let survivor = &candidates[0];
+        assert!(
+            survivor.region == "mlp_compute" || survivor.region == "attention_core_compute"
+        );
+        assert_eq!(survivor.attribution_role, "suspected_source");
+        assert_eq!(survivor.primary_role, "suspected_source");
+        assert_eq!(survivor.source_evidence_regions.len(), 2);
+        assert!((survivor.ratio - 1.0).abs() < 1e-9, "peer ratio degenerates to 1.0 for a single-rank cohort");
+    }
+
+    /// A single direct compute region degrading alone must not escalate to
+    /// `suspected_source`, even with strong self-history evidence and a
+    /// single-rank cohort (design section 5.3).
+    #[test]
+    fn single_rank_cohort_single_region_degradation_does_not_escalate() {
+        let mut args = args();
+        args.expected_per_cohort = 1;
+        args.min_samples = 1;
+        let mut histories = HashMap::new();
+        let mut observability = BTreeMap::new();
+        let mut resources = ResourceCounters::default();
+        let mut gate = IterationGate::default();
+        let mut device = DeviceDegradationGate::default();
+        let now = Instant::now();
+        for window in 0..=10 {
+            let mut record = metric(if window >= 8 { 20.0 } else { 10.0 });
+            record.region = "mlp_compute".into();
+            record.iteration_id = window;
+            record.window_id = window as u64;
+            record.iteration_warmup = Some(0);
+            record.iteration_overrun_ratio = Some(0.2);
+            let records: HashMap<_, _> = std::iter::once((record.global_rank, record)).collect();
+            let key = CohortKey::from(records.values().next().unwrap());
+            analyze_window(
+                &key,
+                WindowState {
+                    first_seen: now,
+                    records,
+                },
+                &args,
+                &mut histories,
+                &mut observability,
+                &mut resources,
+                &mut gate,
+                &mut device,
+                None,
+                now,
+            );
+        }
+        let key = IterationKey {
+            job_id: "job".into(),
+            iteration_id: 10,
+        };
+        let mut candidates = gate.states[&key].candidates.clone();
+        finalize_iteration_candidates(&mut candidates, 100.0, &args);
+        assert!(candidates
+            .iter()
+            .all(|c| c.attribution_role != "suspected_source"));
+    }
+
+    /// Design section 4.3: a `loss_callback_span`/device/optimizer region
+    /// degrading against its own history (independent of peer ratio) becomes
+    /// `downstream_sync_affected`, not `suspected_source` or the generic
+    /// `affected_rank` default.
+    #[test]
+    fn downstream_sync_region_self_degradation_becomes_downstream_sync_affected() {
+        let mut args = args();
+        args.expected_per_cohort = 1;
+        args.min_samples = 1;
+        let mut histories = HashMap::new();
+        let mut observability = BTreeMap::new();
+        let mut resources = ResourceCounters::default();
+        let mut gate = IterationGate::default();
+        let mut device = DeviceDegradationGate::default();
+        let now = Instant::now();
+        for window in 0..=10 {
+            let mut record = metric(if window >= 8 { 50.0 } else { 10.0 });
+            record.region = "loss_callback_span".into();
+            record.iteration_id = window;
+            record.window_id = window as u64;
+            record.iteration_warmup = Some(0);
+            record.iteration_overrun_ratio = Some(0.2);
+            let records: HashMap<_, _> = std::iter::once((record.global_rank, record)).collect();
+            let key = CohortKey::from(records.values().next().unwrap());
+            analyze_window(
+                &key,
+                WindowState {
+                    first_seen: now,
+                    records,
+                },
+                &args,
+                &mut histories,
+                &mut observability,
+                &mut resources,
+                &mut gate,
+                &mut device,
+                None,
+                now,
+            );
+        }
+        let key = IterationKey {
+            job_id: "job".into(),
+            iteration_id: 10,
+        };
+        let mut candidates = gate.states[&key].candidates.clone();
+        finalize_iteration_candidates(&mut candidates, 100.0, &args);
+        let loss = candidates
+            .iter()
+            .find(|c| c.region == "loss_callback_span")
+            .expect("loss_callback_span candidate must survive capacity truncation");
+        assert_eq!(loss.attribution_role, "downstream_sync_affected");
+        assert_eq!(loss.primary_role, "downstream_sync_affected");
+        assert!(loss.self_bad);
+    }
+
+    /// Before the self-history window warms up, a rank must not be labeled
+    /// as source evidence even if the raw value looks elevated.
+    #[test]
+    fn single_rank_cohort_warming_up_suppresses_suspected_source() {
+        let mut args = args();
+        args.expected_per_cohort = 1;
+        args.min_samples = 1;
+        let mut histories = HashMap::new();
+        let mut observability = BTreeMap::new();
+        let mut resources = ResourceCounters::default();
+        let mut gate = IterationGate::default();
+        let mut device = DeviceDegradationGate::default();
+        let now = Instant::now();
+        // Only 3 windows: below `temporal_min_samples` (8), so history stays
+        // "warming_up" and self_z/self_baseline_ratio remain unavailable.
+        for window in 0..3 {
+            for region in ["mlp_compute", "attention_core_compute"] {
+                let mut record = metric(20.0);
+                record.region = region.into();
+                record.iteration_id = window;
+                record.window_id = window as u64;
+                record.iteration_warmup = Some(0);
+                record.iteration_overrun_ratio = Some(0.2);
+                let records: HashMap<_, _> = std::iter::once((record.global_rank, record)).collect();
+                let key = CohortKey::from(records.values().next().unwrap());
+                analyze_window(
+                    &key,
+                    WindowState {
+                        first_seen: now,
+                        records,
+                    },
+                    &args,
+                    &mut histories,
+                    &mut observability,
+                    &mut resources,
+                    &mut gate,
+                    &mut device,
+                    None,
+                    now,
+                );
+            }
+        }
+        let key = IterationKey {
+            job_id: "job".into(),
+            iteration_id: 2,
+        };
+        // Before self-history warms up, `self_bad` stays false and the
+        // peer-degenerate ratio (1.0) never qualifies on its own, so
+        // `observe_candidate` drops every candidate before a state entry is
+        // even created (docs/rank-anomaly-propagation-design.md 5.4). Lacking
+        // an entry is itself proof the rank was correctly suppressed.
+        let mut candidates = gate
+            .states
+            .get(&key)
+            .map(|state| state.candidates.clone())
+            .unwrap_or_default();
+        finalize_iteration_candidates(&mut candidates, 100.0, &args);
+        assert!(candidates
+            .iter()
+            .all(|c| c.attribution_role != "suspected_source"));
     }
 
     #[test]
