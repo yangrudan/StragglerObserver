@@ -235,6 +235,26 @@ struct Args {
     /// Per-job cap on distinct propagation edges retained.
     #[arg(long, default_value_t = 200_000)]
     max_propagation_edges_per_job: usize,
+
+    /// Phase 3 (docs/rank-anomaly-propagation-design.md section 9): number
+    /// of consecutive known-normal iterations for both endpoints before an
+    /// `active`/`source_active_effect_absent`/`draining` edge transitions to
+    /// `recovering`.
+    #[arg(long, default_value_t = 3)]
+    propagation_recovering_iterations: usize,
+
+    /// Phase 3: number of consecutive known-normal iterations while
+    /// `recovering` before an edge transitions to `hidden` (still retained
+    /// in state, just not surfaced as currently active).
+    #[arg(long, default_value_t = 5)]
+    propagation_hide_iterations: usize,
+
+    /// Phase 3: maximum number of iterations an edge may stay `draining`
+    /// (source recovered, effect still abnormal) before the episode is
+    /// closed and the edge transitions to `hidden`, so a stuck "draining"
+    /// edge cannot linger forever.
+    #[arg(long, default_value_t = 5)]
+    propagation_draining_timeout_iterations: usize,
 }
 
 impl Args {
@@ -301,6 +321,18 @@ impl Args {
             (
                 "max-propagation-edges-per-job",
                 self.max_propagation_edges_per_job,
+            ),
+            (
+                "propagation-recovering-iterations",
+                self.propagation_recovering_iterations,
+            ),
+            (
+                "propagation-hide-iterations",
+                self.propagation_hide_iterations,
+            ),
+            (
+                "propagation-draining-timeout-iterations",
+                self.propagation_draining_timeout_iterations,
             ),
         ] {
             if value == 0 {
@@ -1156,17 +1188,158 @@ struct RankCoord {
     last_touch_iteration: i64,
 }
 
+/// Phase 3 (docs/rank-anomaly-propagation-design.md section 9) per-edge
+/// episode state machine.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum EdgeState {
+    InsufficientEvidence,
+    Active,
+    SourceActiveEffectAbsent,
+    Draining,
+    Recovering,
+    Hidden,
+}
+
+impl EdgeState {
+    fn as_str(self) -> &'static str {
+        match self {
+            EdgeState::InsufficientEvidence => "insufficient_evidence",
+            EdgeState::Active => "active",
+            EdgeState::SourceActiveEffectAbsent => "source_active_effect_absent",
+            EdgeState::Draining => "draining",
+            EdgeState::Recovering => "recovering",
+            EdgeState::Hidden => "hidden",
+        }
+    }
+
+    /// States surfaced in `straggler_rank_propagation` output (design
+    /// section 9.1): `insufficient_evidence` stays hidden by default (only a
+    /// debug mode would show it), and `hidden` is, by definition, not shown
+    /// on the current graph even though its history is retained internally.
+    fn is_visible(self) -> bool {
+        !matches!(self, EdgeState::InsufficientEvidence | EdgeState::Hidden)
+    }
+}
+
+/// Computes the next Phase 3 edge state (docs/rank-anomaly-propagation-design.md
+/// section 9.2) from the current state and this iteration's known evidence.
+/// Only called when both endpoints are "known" this iteration (see
+/// `PropagationGate::observe_iteration`); callers must leave the state
+/// untouched on `unknown` iterations.
+#[allow(clippy::too_many_arguments)]
+fn next_edge_state(
+    current: EdgeState,
+    u_abnormal: bool,
+    v_abnormal: bool,
+    evidence_sufficient: bool,
+    clean_streak: usize,
+    draining_iterations: &mut usize,
+    args: &Args,
+) -> EdgeState {
+    let both_normal = !u_abnormal && !v_abnormal;
+    match current {
+        EdgeState::InsufficientEvidence => {
+            if evidence_sufficient && u_abnormal && v_abnormal {
+                EdgeState::Active
+            } else {
+                EdgeState::InsufficientEvidence
+            }
+        }
+        EdgeState::Active => {
+            if u_abnormal && v_abnormal {
+                EdgeState::Active
+            } else if u_abnormal {
+                EdgeState::SourceActiveEffectAbsent
+            } else if v_abnormal {
+                *draining_iterations = 0;
+                EdgeState::Draining
+            } else if clean_streak >= args.propagation_recovering_iterations {
+                EdgeState::Recovering
+            } else {
+                EdgeState::Active
+            }
+        }
+        EdgeState::SourceActiveEffectAbsent => {
+            if u_abnormal && v_abnormal {
+                EdgeState::Active
+            } else if both_normal && clean_streak >= args.propagation_recovering_iterations {
+                EdgeState::Recovering
+            } else {
+                EdgeState::SourceActiveEffectAbsent
+            }
+        }
+        EdgeState::Draining => {
+            if u_abnormal && v_abnormal {
+                EdgeState::Active
+            } else if both_normal && clean_streak >= args.propagation_recovering_iterations {
+                EdgeState::Recovering
+            } else {
+                *draining_iterations = draining_iterations.saturating_add(1);
+                if *draining_iterations > args.propagation_draining_timeout_iterations {
+                    EdgeState::Hidden
+                } else {
+                    EdgeState::Draining
+                }
+            }
+        }
+        EdgeState::Recovering => {
+            if u_abnormal && v_abnormal {
+                EdgeState::Active
+            } else if both_normal && clean_streak >= args.propagation_hide_iterations {
+                EdgeState::Hidden
+            } else {
+                EdgeState::Recovering
+            }
+        }
+        EdgeState::Hidden => {
+            if u_abnormal && v_abnormal {
+                EdgeState::Active
+            } else {
+                EdgeState::Hidden
+            }
+        }
+    }
+}
+
 /// One candidate (u -> v, relation) propagation edge's rolling evidence
-/// window (docs/rank-anomaly-propagation-design.md 8.2/8.3). `supporting_iterations`
-/// holds the subset of a job's currently retained `evaluated_iterations`
-/// (see `JobPropagationState`) in which `u` was a source AND `v` was
-/// simultaneously affected; it is always a subset of
-/// `source_iterations[u]`, which is itself always a subset of
-/// `evaluated_iterations`.
+/// window (docs/rank-anomaly-propagation-design.md 8.2/8.3) plus its Phase 3
+/// episode state (section 9). `supporting_iterations` holds the subset of a
+/// job's currently retained `evaluated_iterations` (see
+/// `JobPropagationState`) in which `u` was a source AND `v` was
+/// simultaneously affected; it is always a subset of `source_iterations[u]`,
+/// which is itself always a subset of `evaluated_iterations`.
 struct PropagationEdgeState {
     supporting_iterations: BTreeSet<i64>,
     last_updated_iteration: i64,
+    state: EdgeState,
+    /// Consecutive known-evaluated iterations where both endpoints were
+    /// simultaneously known-normal (design 9.1's "clean streak"); reset to 0
+    /// whenever either endpoint is abnormal, left unchanged on `unknown`
+    /// iterations.
+    clean_streak: usize,
+    /// Iterations spent continuously in `Draining` since it was last
+    /// (re-)entered; bounds how long a "source recovered, effect still
+    /// abnormal" edge can linger before the episode is force-closed.
+    draining_iterations: usize,
+    source_onset_iteration: Option<i64>,
+    affected_onset_iteration: Option<i64>,
+    source_last_abnormal_iteration: Option<i64>,
+    affected_last_abnormal_iteration: Option<i64>,
+    /// Number of times this edge has gone `Hidden -> Active` (i.e. started a
+    /// new episode after a prior one fully recovered/expired).
+    episodes_seen: u64,
+    /// `(state, propagation_ratio)` as of the last emitted
+    /// `straggler_rank_propagation` event, used to detect "state changed
+    /// since last round" (design section 11) without re-emitting an
+    /// unchanged graph every iteration.
+    last_emitted: Option<(EdgeState, OrderedF64)>,
 }
+
+/// Thin wrapper so `(EdgeState, f64)` can be compared/stored as a dedup key;
+/// `propagation_ratio` is always finite (a ratio of two bounded counters).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct OrderedF64(f64);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 struct PropagationEdgeKey {
@@ -1175,12 +1348,15 @@ struct PropagationEdgeKey {
     relation: TopologyRelation,
 }
 
-/// Per-job Phase 2 propagation bookkeeping. All three maps are kept
-/// synchronized to `evaluated_iterations`: whenever an iteration id ages out
-/// of the rolling window, it is removed from every rank's `source_iterations`
-/// set and every edge's `supporting_iterations` set in the same step, so
-/// `propagation_ratio` is always computed over a consistent window rather
-/// than independently-aged counters drifting apart.
+/// Per-job Phase 2/3 propagation bookkeeping. `evaluated_iterations`,
+/// `source_iterations`, and each edge's `supporting_iterations` are kept
+/// synchronized: whenever an iteration id ages out of the rolling window, it
+/// is removed from every rank's `source_iterations` set and every edge's
+/// `supporting_iterations` set in the same step, so `propagation_ratio` is
+/// always computed over a consistent window rather than independently-aged
+/// counters drifting apart. The Phase 3 state machine fields on each edge
+/// are not windowed (they track the edge's current/ongoing episode, not a
+/// rolling count).
 #[derive(Default)]
 struct JobPropagationState {
     evaluated_iterations: BTreeSet<i64>,
@@ -1194,14 +1370,64 @@ struct PropagationEdgeReport {
     from_rank: i64,
     to_rank: i64,
     relation: &'static str,
+    state: &'static str,
     source_iterations: usize,
     supporting_iterations: usize,
     propagation_ratio: f64,
-    /// Fixed `true` for Phase 2: every edge here was inferred from
-    /// co-occurring evidence rather than an observed wait/dependency signal
-    /// (docs/rank-anomaly-propagation-design.md section 11). Reassess once
-    /// Phase 3 adds a directly-observed-wait source.
+    source_onset_iteration: Option<i64>,
+    affected_onset_iteration: Option<i64>,
+    /// `affected_onset_iteration - source_onset_iteration` (design 8.4):
+    /// positive means the affected rank lagged the source, `0` means same
+    /// iteration, negative means the "affected" rank actually showed
+    /// evidence first (a contradiction of the propagation hypothesis).
+    onset_lag: Option<i64>,
+    source_last_abnormal_iteration: Option<i64>,
+    affected_last_abnormal_iteration: Option<i64>,
+    /// `affected_last_abnormal_iteration - source_last_abnormal_iteration`
+    /// (design 8.5).
+    recovery_lag: Option<i64>,
+    /// Fixed `true`: every edge here was inferred from co-occurring
+    /// evidence rather than an observed wait/dependency signal
+    /// (docs/rank-anomaly-propagation-design.md section 11).
     inferred: bool,
+    /// Fixed `false`: no communication-hook-derived wait signal exists yet
+    /// (design section 3/11); reassess if that data source is ever added.
+    observed_wait: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NodeEvidenceStatus {
+    Abnormal,
+    Normal,
+    Unknown,
+}
+
+impl NodeEvidenceStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            NodeEvidenceStatus::Abnormal => "abnormal",
+            NodeEvidenceStatus::Normal => "normal",
+            NodeEvidenceStatus::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct PropagationNodeReport {
+    global_rank: i64,
+    hostname: String,
+    pp_rank: i32,
+    ep_rank: i32,
+    primary_role: &'static str,
+    role_tags: Vec<&'static str>,
+    /// Strongest `ratio` among this rank's candidates this iteration, or
+    /// `0.0` when the rank was not observed this iteration (`unknown`).
+    strongest_ratio: f64,
+    /// Approximated from `bad_windows` (consecutive bad peer/cohort windows)
+    /// as the closest existing per-rank streak counter; Phase 3 does not
+    /// introduce a separate node-level streak tracker.
+    streak: usize,
+    evidence_status: &'static str,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1210,14 +1436,12 @@ struct RankPropagationEvent {
     event: &'static str,
     job_id: String,
     iteration_id: i64,
+    nodes: Vec<PropagationNodeReport>,
     edges: Vec<PropagationEdgeReport>,
 }
 
-/// Phase 2 propagation-edge tracking across all active jobs
-/// (docs/rank-anomaly-propagation-design.md 7-8, scoped per section 17's
-/// phased rollout to static relations + propagation counting only; the
-/// episode state machine of section 9 is Phase 3 and intentionally not
-/// implemented here).
+/// Phase 2/3 propagation-edge tracking across all active jobs
+/// (docs/rank-anomaly-propagation-design.md 7-9).
 #[derive(Default)]
 struct PropagationGate {
     jobs: HashMap<String, JobPropagationState>,
@@ -1225,10 +1449,11 @@ struct PropagationGate {
 
 impl PropagationGate {
     /// Updates propagation bookkeeping for one finalized iteration and
-    /// returns the qualifying edges (if any) as a ready-to-serialize report.
-    /// Must only be called when `args.propagation_enabled` is true; callers
-    /// are responsible for that gate so the default-disabled configuration
-    /// never allocates or mutates any propagation state.
+    /// returns the qualifying nodes/edges (if any, and if changed since the
+    /// last emission) as a ready-to-serialize report. Must only be called
+    /// when `args.propagation_enabled` is true; callers are responsible for
+    /// that gate so the default-disabled configuration never allocates or
+    /// mutates any propagation state.
     fn observe_iteration(
         &mut self,
         job_id: &str,
@@ -1236,7 +1461,7 @@ impl PropagationGate {
         candidates: &[IterationCandidate],
         stats: &mut IterationGateStats,
         args: &Args,
-    ) -> Vec<PropagationEdgeReport> {
+    ) -> (Vec<PropagationNodeReport>, Vec<PropagationEdgeReport>) {
         let job = self.jobs.entry(job_id.to_string()).or_default();
 
         // 1. Refresh coordinate cache for every rank seen this iteration,
@@ -1290,8 +1515,13 @@ impl PropagationGate {
             }
         }
 
-        // 3. Determine this iteration's source/affected ranks from the
+        // 3. Determine this iteration's known/source/affected ranks from the
         // already-computed `primary_role` (annotate_source_evidence).
+        // "known" = this rank was present in the finalized candidates list
+        // for this iteration (docs/rank-anomaly-propagation-design.md 8.2's
+        // tri-state evidence: absence is treated as `unknown`, never as a
+        // confirmed-normal counter-example).
+        let known_ranks: HashSet<i64> = candidates.iter().map(|c| c.global_rank).collect();
         let mut source_ranks: HashSet<i64> = HashSet::new();
         let mut affected_ranks: HashSet<i64> = HashSet::new();
         for candidate in candidates {
@@ -1309,8 +1539,8 @@ impl PropagationGate {
                 .insert(iteration_id);
         }
 
-        // 4. Only materialize an edge when source and affected ranks are
-        // simultaneously present in this iteration and topologically
+        // 4. Only materialize/refresh an edge when source and affected ranks
+        // are simultaneously present in this iteration and topologically
         // related (docs/rank-anomaly-propagation-design.md 7.2: never build
         // an all-pairs EP group connection).
         for &source_rank in &source_ranks {
@@ -1350,40 +1580,157 @@ impl PropagationGate {
                 let edge = job.edges.entry(key).or_insert_with(|| PropagationEdgeState {
                     supporting_iterations: BTreeSet::new(),
                     last_updated_iteration: iteration_id,
+                    state: EdgeState::InsufficientEvidence,
+                    clean_streak: 0,
+                    draining_iterations: 0,
+                    source_onset_iteration: None,
+                    affected_onset_iteration: None,
+                    source_last_abnormal_iteration: None,
+                    affected_last_abnormal_iteration: None,
+                    episodes_seen: 0,
+                    last_emitted: None,
                 });
                 edge.supporting_iterations.insert(iteration_id);
                 edge.last_updated_iteration = iteration_id;
             }
         }
 
-        // 5. Build the report: only edges meeting both minimum-evidence
-        // thresholds (docs/rank-anomaly-propagation-design.md 8.3) qualify.
+        // 5. Phase 3 state machine pass (docs/rank-anomaly-propagation-design.md
+        // 9.2): re-evaluate every existing edge whose endpoints are both
+        // known this iteration, independent of whether they co-occurred as
+        // a source/affected pair this round (needed to detect e.g. a
+        // recovered source with an effect that is still abnormal).
+        let JobPropagationState {
+            edges,
+            source_iterations,
+            ..
+        } = job;
+        for (key, edge) in edges.iter_mut() {
+            let u_known = known_ranks.contains(&key.from_rank);
+            let v_known = known_ranks.contains(&key.to_rank);
+            if !u_known || !v_known {
+                // Unknown (missing sample) iterations neither advance nor
+                // reset the clean streak and leave state untouched (design
+                // 8.2/9.1).
+                continue;
+            }
+            let u_abnormal = source_ranks.contains(&key.from_rank);
+            let v_abnormal = affected_ranks.contains(&key.to_rank);
+            if u_abnormal {
+                edge.source_last_abnormal_iteration = Some(iteration_id);
+                edge.source_onset_iteration.get_or_insert(iteration_id);
+            }
+            if v_abnormal {
+                edge.affected_last_abnormal_iteration = Some(iteration_id);
+                edge.affected_onset_iteration.get_or_insert(iteration_id);
+            }
+            edge.clean_streak = if !u_abnormal && !v_abnormal {
+                edge.clean_streak.saturating_add(1)
+            } else {
+                0
+            };
+            let source_count = source_iterations
+                .get(&key.from_rank)
+                .map(BTreeSet::len)
+                .unwrap_or(0);
+            let supporting_count = edge.supporting_iterations.len();
+            let evidence_sufficient = source_count >= args.propagation_min_source_iterations
+                && supporting_count >= args.propagation_min_supporting_iterations;
+            let previous_state = edge.state;
+            edge.state = next_edge_state(
+                previous_state,
+                u_abnormal,
+                v_abnormal,
+                evidence_sufficient,
+                edge.clean_streak,
+                &mut edge.draining_iterations,
+                args,
+            );
+            if edge.state != EdgeState::Draining {
+                edge.draining_iterations = 0;
+            }
+            if previous_state != EdgeState::Hidden && edge.state == EdgeState::Hidden {
+                // Episode closed: clear this episode's onset/last-abnormal
+                // bookkeeping (while `episodes_seen` and the windowed
+                // supporting-iteration counters persist) so that if either
+                // endpoint shows abnormal evidence again while the edge is
+                // still `Hidden` (before co-occurrence is re-confirmed and
+                // the edge returns to `Active`), that evidence is recorded
+                // as the *new* episode's onset rather than inheriting the
+                // just-closed episode's iteration ids. Without this, onset
+                // tracking would stay frozen at the old episode's value and
+                // `onset_lag` could never reflect a real source/affected
+                // delay across episodes.
+                edge.source_onset_iteration = None;
+                edge.affected_onset_iteration = None;
+                edge.source_last_abnormal_iteration = None;
+                edge.affected_last_abnormal_iteration = None;
+                edge.clean_streak = 0;
+            }
+            if previous_state == EdgeState::Hidden && edge.state == EdgeState::Active {
+                // A fresh episode's co-occurrence has just been reconfirmed;
+                // only the episode counter advances here; onset bookkeeping
+                // was already reset when the prior episode became hidden
+                // (see above) and may already hold earlier-than-`iteration_id`
+                // values if either endpoint turned abnormal before this
+                // exact iteration while still nominally `Hidden`.
+                edge.episodes_seen = edge.episodes_seen.saturating_add(1);
+            }
+        }
+
+        // 6. Build the report: only edges in a visible state (design 9.1;
+        // `insufficient_evidence`/`hidden` are suppressed from output but
+        // retained internally) are included, and only when they changed
+        // state or ratio since the last emission for this job.
         let mut reports: Vec<PropagationEdgeReport> = Vec::new();
-        for (key, edge) in &job.edges {
+        let mut changed = false;
+        for (key, edge) in job.edges.iter_mut() {
+            if !edge.state.is_visible() {
+                continue;
+            }
             let source_count = job
                 .source_iterations
                 .get(&key.from_rank)
                 .map(BTreeSet::len)
                 .unwrap_or(0);
             let supporting_count = edge.supporting_iterations.len();
-            if source_count < args.propagation_min_source_iterations
-                || supporting_count < args.propagation_min_supporting_iterations
-            {
-                continue;
-            }
             let ratio = if source_count == 0 {
                 0.0
             } else {
                 supporting_count as f64 / source_count as f64
             };
+            let onset_lag = match (edge.source_onset_iteration, edge.affected_onset_iteration) {
+                (Some(source), Some(affected)) => Some(affected - source),
+                _ => None,
+            };
+            let recovery_lag = match (
+                edge.source_last_abnormal_iteration,
+                edge.affected_last_abnormal_iteration,
+            ) {
+                (Some(source), Some(affected)) => Some(affected - source),
+                _ => None,
+            };
+            let signature = (edge.state, OrderedF64(ratio));
+            if edge.last_emitted != Some(signature) {
+                changed = true;
+            }
+            edge.last_emitted = Some(signature);
             reports.push(PropagationEdgeReport {
                 from_rank: key.from_rank,
                 to_rank: key.to_rank,
                 relation: key.relation.as_str(),
+                state: edge.state.as_str(),
                 source_iterations: source_count,
                 supporting_iterations: supporting_count,
                 propagation_ratio: ratio,
+                source_onset_iteration: edge.source_onset_iteration,
+                affected_onset_iteration: edge.affected_onset_iteration,
+                onset_lag,
+                source_last_abnormal_iteration: edge.source_last_abnormal_iteration,
+                affected_last_abnormal_iteration: edge.affected_last_abnormal_iteration,
+                recovery_lag,
                 inferred: true,
+                observed_wait: false,
             });
         }
         reports.sort_by(|left, right| {
@@ -1393,7 +1740,60 @@ impl PropagationGate {
                 .then_with(|| left.from_rank.cmp(&right.from_rank))
                 .then_with(|| left.to_rank.cmp(&right.to_rank))
         });
-        reports
+
+        if reports.is_empty() || !changed {
+            return (Vec::new(), Vec::new());
+        }
+
+        // 7. Build node entries for every rank referenced by a reported edge
+        // (design section 11): prefer this iteration's live candidate data,
+        // falling back to the cached coordinate (and `unknown` status) when
+        // the rank wasn't known this round but its edge still changed.
+        let mut referenced_ranks: BTreeSet<i64> = BTreeSet::new();
+        for report in &reports {
+            referenced_ranks.insert(report.from_rank);
+            referenced_ranks.insert(report.to_rank);
+        }
+        let mut nodes = Vec::with_capacity(referenced_ranks.len());
+        for rank in referenced_ranks {
+            let best_candidate = candidates
+                .iter()
+                .filter(|c| c.global_rank == rank)
+                .max_by(|left, right| left.ratio.total_cmp(&right.ratio));
+            if let Some(candidate) = best_candidate {
+                let evidence_status = if source_ranks.contains(&rank) || affected_ranks.contains(&rank)
+                {
+                    NodeEvidenceStatus::Abnormal
+                } else {
+                    NodeEvidenceStatus::Normal
+                };
+                nodes.push(PropagationNodeReport {
+                    global_rank: rank,
+                    hostname: candidate.hostname.clone(),
+                    pp_rank: candidate.pp_rank,
+                    ep_rank: candidate.ep_rank,
+                    primary_role: candidate.primary_role,
+                    role_tags: candidate.role_tags.clone(),
+                    strongest_ratio: candidate.ratio,
+                    streak: candidate.bad_windows,
+                    evidence_status: evidence_status.as_str(),
+                });
+            } else if let Some(coord) = job.rank_coords.get(&rank) {
+                nodes.push(PropagationNodeReport {
+                    global_rank: rank,
+                    hostname: String::new(),
+                    pp_rank: coord.pp_rank,
+                    ep_rank: coord.ep_rank,
+                    primary_role: "unknown",
+                    role_tags: Vec::new(),
+                    strongest_ratio: 0.0,
+                    streak: 0,
+                    evidence_status: NodeEvidenceStatus::Unknown.as_str(),
+                });
+            }
+        }
+
+        (nodes, reports)
     }
 
     fn remove_jobs(&mut self, jobs: &HashSet<String>) {
@@ -2394,7 +2794,7 @@ impl IterationGate {
             let iteration_excess_ms = (timing.actual_ms - timing.expected_ms).max(f64::EPSILON);
             finalize_iteration_candidates(&mut candidates, iteration_excess_ms, args);
             if args.propagation_enabled {
-                let edges = self.propagation.observe_iteration(
+                let (nodes, edges) = self.propagation.observe_iteration(
                     &key.job_id,
                     key.iteration_id,
                     &candidates,
@@ -2407,6 +2807,7 @@ impl IterationGate {
                         event: "straggler_rank_propagation",
                         job_id: key.job_id.clone(),
                         iteration_id: key.iteration_id,
+                        nodes,
                         edges,
                     };
                     if let Ok(line) = serde_json::to_string(&event) {
@@ -4126,7 +4527,7 @@ async fn main() -> Result<()> {
         "off"
     };
     eprintln!(
-        "straggler-analyzer bind={} pending_limit={} finalized_limit={} history_limit={} job_limit={} iteration_state_limit={} window_timeout_ms={} finalized_ttl_ms={} history_ttl_ms={} job_idle_ttl_ms={} iteration_state_ttl_ms={} iteration_correlation_wait_ms={} required_slow_iterations={} iteration_top_k={} iteration_forward_top_k={} iteration_auxiliary_top_k={} ratio_threshold={} device_corroborating_ratio_threshold={} transfer_ratio_threshold={} robust_z_threshold={} history_windows={} required_bad_windows={} transfer_min_bytes={} transfer_min_excess_ms={} temporal_baseline_windows={} temporal_min_samples={} temporal_z_threshold={} episode_recovery_windows={} min_explanation_ratio={} debug_records_mode={} auto_debug_buffer_bytes={} auto_debug_recovery_iterations={} auto_debug_post_alert_iterations={} dingtalk_enabled={} suppressed_anomaly_log={} suppressed_anomaly_max_bytes={} suppressed_anomaly_retained_files={} suppressed_anomaly_max_candidates_per_iteration={} propagation_enabled={} propagation_window_iterations={} propagation_min_source_iterations={} propagation_min_supporting_iterations={}",
+        "straggler-analyzer bind={} pending_limit={} finalized_limit={} history_limit={} job_limit={} iteration_state_limit={} window_timeout_ms={} finalized_ttl_ms={} history_ttl_ms={} job_idle_ttl_ms={} iteration_state_ttl_ms={} iteration_correlation_wait_ms={} required_slow_iterations={} iteration_top_k={} iteration_forward_top_k={} iteration_auxiliary_top_k={} ratio_threshold={} device_corroborating_ratio_threshold={} transfer_ratio_threshold={} robust_z_threshold={} history_windows={} required_bad_windows={} transfer_min_bytes={} transfer_min_excess_ms={} temporal_baseline_windows={} temporal_min_samples={} temporal_z_threshold={} episode_recovery_windows={} min_explanation_ratio={} debug_records_mode={} auto_debug_buffer_bytes={} auto_debug_recovery_iterations={} auto_debug_post_alert_iterations={} dingtalk_enabled={} suppressed_anomaly_log={} suppressed_anomaly_max_bytes={} suppressed_anomaly_retained_files={} suppressed_anomaly_max_candidates_per_iteration={} propagation_enabled={} propagation_window_iterations={} propagation_min_source_iterations={} propagation_min_supporting_iterations={} propagation_recovering_iterations={} propagation_hide_iterations={} propagation_draining_timeout_iterations={}",
         args.bind, args.resolved_max_pending_cohorts(), args.resolved_max_finalized_tombstones(),
         args.resolved_max_rank_histories(), args.max_active_jobs, args.max_iteration_states, args.window_timeout_ms,
         args.finalized_ttl().as_millis(), args.rank_history_ttl_ms, args.job_idle_ttl_ms,
@@ -4146,6 +4547,8 @@ async fn main() -> Result<()> {
         args.suppressed_anomaly_max_candidates_per_iteration,
         args.propagation_enabled, args.propagation_window_iterations,
         args.propagation_min_source_iterations, args.propagation_min_supporting_iterations,
+        args.propagation_recovering_iterations, args.propagation_hide_iterations,
+        args.propagation_draining_timeout_iterations,
     );
 
     loop {
@@ -4599,6 +5002,9 @@ mod tests {
             propagation_orange_ratio: 0.50,
             max_propagation_ranks_per_job: 20_000,
             max_propagation_edges_per_job: 200_000,
+            propagation_recovering_iterations: 3,
+            propagation_hide_iterations: 5,
+            propagation_draining_timeout_iterations: 5,
         }
     }
 
@@ -5623,7 +6029,7 @@ mod tests {
                 affected.primary_role = "forward_path_affected";
                 candidates.push(affected);
             }
-            reports = gate.observe_iteration("job", iteration, &candidates, &mut stats, &args);
+            (_, reports) = gate.observe_iteration("job", iteration, &candidates, &mut stats, &args);
         }
 
         let edge = reports
@@ -5663,13 +6069,304 @@ mod tests {
                 affected.primary_role = "forward_path_affected";
                 candidates.push(affected);
             }
-            reports = gate.observe_iteration("job", iteration, &candidates, &mut stats, &args);
+            (_, reports) = gate.observe_iteration("job", iteration, &candidates, &mut stats, &args);
         }
 
         assert!(
             !reports.iter().any(|edge| edge.from_rank == 2 && edge.to_rank == 10),
             "edge with only 3 supporting iterations must stay below the min-supporting-iterations=5 threshold"
         );
+    }
+
+    /// Builds a `(source, affected)` candidate pair for one iteration of a
+    /// Phase 3 state-machine test, with `source_abnormal`/`affected_abnormal`
+    /// controlling whether each rank's role makes it count as abnormal this
+    /// iteration. Both ranks are always present (i.e. "known").
+    fn propagation_pair_candidates(
+        source_abnormal: bool,
+        affected_abnormal: bool,
+    ) -> Vec<IterationCandidate> {
+        let mut source = iteration_candidate(2, 5.0, true);
+        source.pp_rank = 1;
+        source.ep_rank = 0;
+        source.primary_role = if source_abnormal {
+            "suspected_source"
+        } else {
+            "affected_rank"
+        };
+        let mut affected = iteration_candidate(10, 3.0, false);
+        affected.pp_rank = 2;
+        affected.ep_rank = 0;
+        affected.primary_role = if affected_abnormal {
+            "forward_path_affected"
+        } else {
+            "affected_rank"
+        };
+        vec![source, affected]
+    }
+
+    /// docs/rank-anomaly-propagation-design.md section 9.2: a propagation
+    /// edge must progress `insufficient_evidence -> active -> recovering ->
+    /// hidden`, and then start a fresh episode (`episodes_seen` incrementing)
+    /// when the same source/affected pair co-occurs again after `hidden`.
+    #[test]
+    fn propagation_edge_state_machine_progresses_through_full_episode_lifecycle() {
+        let mut args = args();
+        args.propagation_enabled = true;
+        args.propagation_window_iterations = 20;
+        args.propagation_min_source_iterations = 2;
+        args.propagation_min_supporting_iterations = 2;
+        args.propagation_recovering_iterations = 2;
+        args.propagation_hide_iterations = 2;
+        let mut gate = PropagationGate::default();
+        let mut stats = IterationGateStats::default();
+
+        // iter0, iter1: co-occurring abnormal -> insufficient_evidence, then active.
+        gate.observe_iteration(
+            "job",
+            0,
+            &propagation_pair_candidates(true, true),
+            &mut stats,
+            &args,
+        );
+        let edge = gate.jobs["job"].edges.values().next().unwrap();
+        assert_eq!(edge.state, EdgeState::InsufficientEvidence);
+
+        gate.observe_iteration(
+            "job",
+            1,
+            &propagation_pair_candidates(true, true),
+            &mut stats,
+            &args,
+        );
+        let edge = gate.jobs["job"].edges.values().next().unwrap();
+        assert_eq!(edge.state, EdgeState::Active);
+
+        // iter2, iter3: both ranks recover (known-normal) for
+        // propagation_recovering_iterations=2 -> active -> recovering.
+        gate.observe_iteration(
+            "job",
+            2,
+            &propagation_pair_candidates(false, false),
+            &mut stats,
+            &args,
+        );
+        let edge = gate.jobs["job"].edges.values().next().unwrap();
+        assert_eq!(edge.state, EdgeState::Active);
+
+        gate.observe_iteration(
+            "job",
+            3,
+            &propagation_pair_candidates(false, false),
+            &mut stats,
+            &args,
+        );
+        let edge = gate.jobs["job"].edges.values().next().unwrap();
+        assert_eq!(edge.state, EdgeState::Recovering);
+
+        // iter4: another clean iteration pushes clean_streak past
+        // propagation_hide_iterations=2 -> recovering -> hidden.
+        gate.observe_iteration(
+            "job",
+            4,
+            &propagation_pair_candidates(false, false),
+            &mut stats,
+            &args,
+        );
+        let edge = gate.jobs["job"].edges.values().next().unwrap();
+        assert_eq!(edge.state, EdgeState::Hidden);
+        assert_eq!(edge.episodes_seen, 0, "first episode never fully recorded as 'seen' until a new one starts");
+        assert_eq!(
+            edge.source_onset_iteration, None,
+            "onset bookkeeping must clear once the episode is hidden"
+        );
+
+        // iter5: co-occurring abnormal again starts a fresh episode.
+        gate.observe_iteration(
+            "job",
+            5,
+            &propagation_pair_candidates(true, true),
+            &mut stats,
+            &args,
+        );
+        let edge = gate.jobs["job"].edges.values().next().unwrap();
+        assert_eq!(edge.state, EdgeState::Active);
+        assert_eq!(edge.episodes_seen, 1, "hidden -> active must start a new episode");
+        assert_eq!(edge.source_onset_iteration, Some(5), "onset starts fresh for the new episode");
+        assert_eq!(edge.affected_onset_iteration, Some(5));
+    }
+
+    /// docs/rank-anomaly-propagation-design.md section 8.4: `onset_lag` is
+    /// `affected_onset_iteration - source_onset_iteration`, i.e. how many
+    /// iterations after the source first showed evidence before the
+    /// affected rank did. Exercised across an episode boundary: the source
+    /// flickers abnormal alone while the edge is still `hidden` (before
+    /// co-occurrence resumes), so its onset is recorded earlier than the
+    /// affected rank's.
+    #[test]
+    fn onset_lag_reflects_delay_between_source_and_affected_first_evidence() {
+        let mut args = args();
+        args.propagation_enabled = true;
+        args.propagation_window_iterations = 20;
+        args.propagation_min_source_iterations = 2;
+        args.propagation_min_supporting_iterations = 2;
+        args.propagation_recovering_iterations = 2;
+        args.propagation_hide_iterations = 2;
+        let mut gate = PropagationGate::default();
+        let mut stats = IterationGateStats::default();
+
+        // First episode: co-occur to Active, then recover all the way to Hidden.
+        for iteration in 0..2i64 {
+            gate.observe_iteration(
+                "job",
+                iteration,
+                &propagation_pair_candidates(true, true),
+                &mut stats,
+                &args,
+            );
+        }
+        for iteration in 2..5i64 {
+            gate.observe_iteration(
+                "job",
+                iteration,
+                &propagation_pair_candidates(false, false),
+                &mut stats,
+                &args,
+            );
+        }
+        assert_eq!(gate.jobs["job"].edges.values().next().unwrap().state, EdgeState::Hidden);
+
+        // iteration 5: source alone goes abnormal again while still hidden.
+        gate.observe_iteration(
+            "job",
+            5,
+            &propagation_pair_candidates(true, false),
+            &mut stats,
+            &args,
+        );
+        // iteration 6: affected catches up, reconfirming co-occurrence and
+        // starting the new episode.
+        let (_, reports) = gate.observe_iteration(
+            "job",
+            6,
+            &propagation_pair_candidates(true, true),
+            &mut stats,
+            &args,
+        );
+        let edge = reports
+            .iter()
+            .find(|edge| edge.from_rank == 2 && edge.to_rank == 10)
+            .expect("edge must qualify once both endpoints co-occur again");
+        assert_eq!(edge.source_onset_iteration, Some(5));
+        assert_eq!(edge.affected_onset_iteration, Some(6));
+        assert_eq!(edge.onset_lag, Some(1));
+    }
+
+    /// docs/rank-anomaly-propagation-design.md section 9.2: once the source
+    /// recovers but the affected rank stays abnormal for more than
+    /// `propagation_draining_timeout_iterations`, the episode must be forced
+    /// closed to `hidden` rather than lingering in `draining` forever.
+    #[test]
+    fn draining_edge_exceeding_timeout_is_forced_hidden() {
+        let mut args = args();
+        args.propagation_enabled = true;
+        args.propagation_window_iterations = 20;
+        args.propagation_min_source_iterations = 2;
+        args.propagation_min_supporting_iterations = 2;
+        args.propagation_recovering_iterations = 100; // never reached in this test
+        args.propagation_draining_timeout_iterations = 2;
+        let mut gate = PropagationGate::default();
+        let mut stats = IterationGateStats::default();
+
+        for iteration in 0..2i64 {
+            gate.observe_iteration(
+                "job",
+                iteration,
+                &propagation_pair_candidates(true, true),
+                &mut stats,
+                &args,
+            );
+        }
+        let edge = gate.jobs["job"].edges.values().next().unwrap();
+        assert_eq!(edge.state, EdgeState::Active);
+
+        // Source recovers, affected rank stays abnormal: active -> draining,
+        // then draining for 3 more iterations exceeds the timeout of 2.
+        for iteration in 2..6i64 {
+            gate.observe_iteration(
+                "job",
+                iteration,
+                &propagation_pair_candidates(false, true),
+                &mut stats,
+                &args,
+            );
+        }
+        let edge = gate.jobs["job"].edges.values().next().unwrap();
+        assert_eq!(
+            edge.state,
+            EdgeState::Hidden,
+            "draining beyond the timeout must force-close the episode"
+        );
+    }
+
+    /// docs/rank-anomaly-propagation-design.md 8.2/9.1: an iteration where
+    /// either endpoint is absent from the finalized candidates list
+    /// (`unknown`) must leave the edge's state and clean streak untouched.
+    #[test]
+    fn unknown_iteration_leaves_edge_state_and_clean_streak_untouched() {
+        let mut args = args();
+        args.propagation_enabled = true;
+        args.propagation_window_iterations = 20;
+        args.propagation_min_source_iterations = 2;
+        args.propagation_min_supporting_iterations = 2;
+        args.propagation_recovering_iterations = 2;
+        let mut gate = PropagationGate::default();
+        let mut stats = IterationGateStats::default();
+
+        for iteration in 0..2i64 {
+            gate.observe_iteration(
+                "job",
+                iteration,
+                &propagation_pair_candidates(true, true),
+                &mut stats,
+                &args,
+            );
+        }
+        let edge = gate.jobs["job"].edges.values().next().unwrap();
+        assert_eq!(edge.state, EdgeState::Active);
+
+        // iteration 2: both ranks known-normal, advancing clean_streak to 1.
+        gate.observe_iteration(
+            "job",
+            2,
+            &propagation_pair_candidates(false, false),
+            &mut stats,
+            &args,
+        );
+        let edge = gate.jobs["job"].edges.values().next().unwrap();
+        assert_eq!(edge.clean_streak, 1);
+
+        // iteration 3: affected rank missing entirely (unknown) -> must not
+        // advance or reset clean_streak, and state must stay Active.
+        let mut source_only = propagation_pair_candidates(false, false);
+        source_only.truncate(1);
+        gate.observe_iteration("job", 3, &source_only, &mut stats, &args);
+        let edge = gate.jobs["job"].edges.values().next().unwrap();
+        assert_eq!(edge.clean_streak, 1, "unknown iterations must not change clean_streak");
+        assert_eq!(edge.state, EdgeState::Active);
+
+        // iteration 4: both known-normal again resumes the streak from where
+        // it left off, reaching propagation_recovering_iterations=2.
+        gate.observe_iteration(
+            "job",
+            4,
+            &propagation_pair_candidates(false, false),
+            &mut stats,
+            &args,
+        );
+        let edge = gate.jobs["job"].edges.values().next().unwrap();
+        assert_eq!(edge.clean_streak, 2);
+        assert_eq!(edge.state, EdgeState::Recovering);
     }
 
     /// Default configuration must never build or report any propagation
