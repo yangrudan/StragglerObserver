@@ -255,6 +255,15 @@ struct Args {
     /// edge cannot linger forever.
     #[arg(long, default_value_t = 5)]
     propagation_draining_timeout_iterations: usize,
+
+    /// Phase 4 (docs/rank-anomaly-propagation-design.md section 14):
+    /// optional directory to write a per-job Graphviz DOT snapshot of the
+    /// current propagation graph (`straggler-propagation-<hash>.dot`),
+    /// overwritten whenever a `straggler_rank_propagation` event is
+    /// emitted. Disabled by default; has no effect unless
+    /// `propagation_enabled` is also set.
+    #[arg(long)]
+    propagation_dot_dir: Option<PathBuf>,
 }
 
 impl Args {
@@ -1801,6 +1810,122 @@ impl PropagationGate {
     }
 }
 
+/// Phase 4 (docs/rank-anomaly-propagation-design.md section 14): escapes a
+/// string for safe use inside a Graphviz DOT quoted label/id.
+fn dot_escape(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// Phase 4: node fill color per design section 14 ("红色实心：
+/// suspected_source / 橙色实心：affected_path / 蓝色实心：
+/// downstream_sync_affected / 灰色：正常、warming up 或 unknown"). The design's
+/// three-way gray distinction (normal/warming_up/unknown) collapses here to
+/// two styles, since `PropagationNodeReport` does not carry a separate
+/// warming-up flag: `unknown` (rank absent this iteration) gets a dashed
+/// border, everything else known-but-not-abnormal gets a solid border.
+fn dot_node_style(node: &PropagationNodeReport) -> (&'static str, &'static str) {
+    match node.primary_role {
+        "suspected_source" => ("solid", "#d62728"), // red
+        "forward_path_affected" => ("solid", "#ff8c00"), // orange
+        "downstream_sync_affected" => ("solid", "#1f77b4"), // blue
+        _ if node.evidence_status == "unknown" => ("dashed", "#bdbdbd"), // gray, dashed border
+        _ => ("solid", "#bdbdbd"), // gray, solid border (normal)
+    }
+}
+
+/// Phase 4: edge color/style per design section 14. `draining`/`recovering`
+/// get their own fixed dotted styles regardless of ratio; all other visible
+/// states (`active`/`source_active_effect_absent`) are colored by
+/// `propagation_ratio` against the configured red/orange thresholds.
+fn dot_edge_style(edge: &PropagationEdgeReport, args: &Args) -> (&'static str, &'static str) {
+    match edge.state {
+        "draining" => ("dotted", "#ffb066"), // light orange dotted
+        "recovering" => ("dotted", "#9e9e9e"), // gray dotted
+        _ => {
+            if edge.propagation_ratio >= args.propagation_red_ratio {
+                ("dashed", "#d62728") // red dashed
+            } else if edge.propagation_ratio >= args.propagation_orange_ratio {
+                ("dashed", "#ff8c00") // orange dashed
+            } else {
+                ("dashed", "#bdbdbd") // gray dashed
+            }
+        }
+    }
+}
+
+/// Phase 4 (docs/rank-anomaly-propagation-design.md section 14): renders a
+/// Graphviz DOT snapshot of the current propagation graph for one job. Edge
+/// labels deliberately show raw counts first ("7/8 iterations · onset +1 ·
+/// inferred") rather than only a percentage, so a reader is not tempted to
+/// misread `propagation_ratio` as a causal probability.
+fn render_propagation_dot(
+    job_id: &str,
+    iteration_id: i64,
+    nodes: &[PropagationNodeReport],
+    edges: &[PropagationEdgeReport],
+    args: &Args,
+) -> String {
+    let mut dot = String::new();
+    dot.push_str("digraph propagation {\n");
+    dot.push_str(&format!(
+        "  label=\"job={} iteration={}\";\n  labelloc=t;\n  rankdir=LR;\n",
+        dot_escape(job_id),
+        iteration_id
+    ));
+    for node in nodes {
+        let (border_style, color) = dot_node_style(node);
+        let label = format!(
+            "rank {}\\n{}\\n{}",
+            node.global_rank,
+            dot_escape(&node.hostname),
+            dot_escape(node.primary_role)
+        );
+        dot.push_str(&format!(
+            "  \"{}\" [label=\"{}\", style=\"filled,{}\", fillcolor=\"{}\", color=\"#333333\"];\n",
+            node.global_rank, label, border_style, color
+        ));
+    }
+    for edge in edges {
+        let (style, color) = dot_edge_style(edge, args);
+        let onset_segment = match edge.onset_lag {
+            Some(lag) if lag >= 0 => format!(" · onset +{lag}"),
+            Some(lag) => format!(" · onset {lag}"),
+            None => String::new(),
+        };
+        let label = format!(
+            "{}/{} iterations{} · inferred",
+            edge.supporting_iterations, edge.source_iterations, onset_segment
+        );
+        dot.push_str(&format!(
+            "  \"{}\" -> \"{}\" [label=\"{}\", style=\"{}\", color=\"{}\"];\n",
+            edge.from_rank,
+            edge.to_rank,
+            dot_escape(&label),
+            style,
+            color
+        ));
+    }
+    dot.push_str("}\n");
+    dot
+}
+
+/// Phase 4: writes (overwriting) a per-job DOT snapshot into `directory`,
+/// mirroring `charts::ChartPublisher::publish`'s hash-filename,
+/// create_dir_all, and write-to-temp-then-rename pattern for atomicity. Any
+/// failure here is non-fatal to the caller: the `straggler_rank_propagation`
+/// JSON event is the primary output and must still be printed even if this
+/// best-effort visualization artifact cannot be written.
+fn write_propagation_dot(directory: &std::path::Path, job_id: &str, dot: &str) -> std::io::Result<()> {
+    std::fs::create_dir_all(directory)?;
+    let hash = job_id.bytes().fold(0xcbf29ce484222325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+    });
+    let path = directory.join(format!("straggler-propagation-{hash:016x}.dot"));
+    let temporary = path.with_extension("dot.tmp");
+    std::fs::write(&temporary, dot)?;
+    std::fs::rename(&temporary, &path)
+}
+
 fn topology_residuals(observations: &[TopologySpanObservation]) -> Vec<TopologyResidualCandidate> {
     let mut by_host: BTreeMap<(i32, String), Vec<&TopologySpanObservation>> = BTreeMap::new();
     for observation in observations {
@@ -2802,6 +2927,22 @@ impl IterationGate {
                     args,
                 );
                 if !edges.is_empty() {
+                    if let Some(dot_dir) = args.propagation_dot_dir.as_ref() {
+                        let dot = render_propagation_dot(
+                            &key.job_id,
+                            key.iteration_id,
+                            &nodes,
+                            &edges,
+                            args,
+                        );
+                        if let Err(error) = write_propagation_dot(dot_dir, &key.job_id, &dot) {
+                            eprintln!(
+                                "straggler-analyzer propagation dot export failed job={} dir={} reason={error:?}",
+                                key.job_id,
+                                dot_dir.display()
+                            );
+                        }
+                    }
                     let event = RankPropagationEvent {
                         schema_version: 1,
                         event: "straggler_rank_propagation",
@@ -4526,8 +4667,13 @@ async fn main() -> Result<()> {
     } else {
         "off"
     };
+    let propagation_dot_dir_path = args
+        .propagation_dot_dir
+        .as_ref()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| "disabled".to_string());
     eprintln!(
-        "straggler-analyzer bind={} pending_limit={} finalized_limit={} history_limit={} job_limit={} iteration_state_limit={} window_timeout_ms={} finalized_ttl_ms={} history_ttl_ms={} job_idle_ttl_ms={} iteration_state_ttl_ms={} iteration_correlation_wait_ms={} required_slow_iterations={} iteration_top_k={} iteration_forward_top_k={} iteration_auxiliary_top_k={} ratio_threshold={} device_corroborating_ratio_threshold={} transfer_ratio_threshold={} robust_z_threshold={} history_windows={} required_bad_windows={} transfer_min_bytes={} transfer_min_excess_ms={} temporal_baseline_windows={} temporal_min_samples={} temporal_z_threshold={} episode_recovery_windows={} min_explanation_ratio={} debug_records_mode={} auto_debug_buffer_bytes={} auto_debug_recovery_iterations={} auto_debug_post_alert_iterations={} dingtalk_enabled={} suppressed_anomaly_log={} suppressed_anomaly_max_bytes={} suppressed_anomaly_retained_files={} suppressed_anomaly_max_candidates_per_iteration={} propagation_enabled={} propagation_window_iterations={} propagation_min_source_iterations={} propagation_min_supporting_iterations={} propagation_recovering_iterations={} propagation_hide_iterations={} propagation_draining_timeout_iterations={}",
+        "straggler-analyzer bind={} pending_limit={} finalized_limit={} history_limit={} job_limit={} iteration_state_limit={} window_timeout_ms={} finalized_ttl_ms={} history_ttl_ms={} job_idle_ttl_ms={} iteration_state_ttl_ms={} iteration_correlation_wait_ms={} required_slow_iterations={} iteration_top_k={} iteration_forward_top_k={} iteration_auxiliary_top_k={} ratio_threshold={} device_corroborating_ratio_threshold={} transfer_ratio_threshold={} robust_z_threshold={} history_windows={} required_bad_windows={} transfer_min_bytes={} transfer_min_excess_ms={} temporal_baseline_windows={} temporal_min_samples={} temporal_z_threshold={} episode_recovery_windows={} min_explanation_ratio={} debug_records_mode={} auto_debug_buffer_bytes={} auto_debug_recovery_iterations={} auto_debug_post_alert_iterations={} dingtalk_enabled={} suppressed_anomaly_log={} suppressed_anomaly_max_bytes={} suppressed_anomaly_retained_files={} suppressed_anomaly_max_candidates_per_iteration={} propagation_enabled={} propagation_window_iterations={} propagation_min_source_iterations={} propagation_min_supporting_iterations={} propagation_recovering_iterations={} propagation_hide_iterations={} propagation_draining_timeout_iterations={} propagation_dot_dir={}",
         args.bind, args.resolved_max_pending_cohorts(), args.resolved_max_finalized_tombstones(),
         args.resolved_max_rank_histories(), args.max_active_jobs, args.max_iteration_states, args.window_timeout_ms,
         args.finalized_ttl().as_millis(), args.rank_history_ttl_ms, args.job_idle_ttl_ms,
@@ -4548,7 +4694,7 @@ async fn main() -> Result<()> {
         args.propagation_enabled, args.propagation_window_iterations,
         args.propagation_min_source_iterations, args.propagation_min_supporting_iterations,
         args.propagation_recovering_iterations, args.propagation_hide_iterations,
-        args.propagation_draining_timeout_iterations,
+        args.propagation_draining_timeout_iterations, propagation_dot_dir_path,
     );
 
     loop {
@@ -5005,6 +5151,7 @@ mod tests {
             propagation_recovering_iterations: 3,
             propagation_hide_iterations: 5,
             propagation_draining_timeout_iterations: 5,
+            propagation_dot_dir: None,
         }
     }
 
@@ -6367,6 +6514,167 @@ mod tests {
         let edge = gate.jobs["job"].edges.values().next().unwrap();
         assert_eq!(edge.clean_streak, 2);
         assert_eq!(edge.state, EdgeState::Recovering);
+    }
+
+    fn sample_node(
+        global_rank: i64,
+        primary_role: &'static str,
+        evidence_status: &'static str,
+    ) -> PropagationNodeReport {
+        PropagationNodeReport {
+            global_rank,
+            hostname: format!("host-{global_rank}"),
+            pp_rank: 0,
+            ep_rank: 0,
+            primary_role,
+            role_tags: vec![primary_role],
+            strongest_ratio: 1.5,
+            streak: 3,
+            evidence_status,
+        }
+    }
+
+    fn sample_edge(state: &'static str, propagation_ratio: f64, onset_lag: Option<i64>) -> PropagationEdgeReport {
+        PropagationEdgeReport {
+            from_rank: 1,
+            to_rank: 2,
+            relation: "pp_adjacent",
+            state,
+            source_iterations: 8,
+            supporting_iterations: 7,
+            propagation_ratio,
+            source_onset_iteration: Some(10),
+            affected_onset_iteration: onset_lag.map(|lag| 10 + lag),
+            onset_lag,
+            source_last_abnormal_iteration: None,
+            affected_last_abnormal_iteration: None,
+            recovery_lag: None,
+            inferred: true,
+            observed_wait: false,
+        }
+    }
+
+    /// Phase 4 (docs/rank-anomaly-propagation-design.md section 14): node
+    /// fill color/border must follow the role-based rules, with the
+    /// `unknown` evidence status producing a dashed gray border distinct
+    /// from a known-normal (solid gray) node.
+    #[test]
+    fn dot_node_style_follows_primary_role_and_evidence_status() {
+        assert_eq!(
+            dot_node_style(&sample_node(1, "suspected_source", "abnormal")),
+            ("solid", "#d62728")
+        );
+        assert_eq!(
+            dot_node_style(&sample_node(2, "forward_path_affected", "abnormal")),
+            ("solid", "#ff8c00")
+        );
+        assert_eq!(
+            dot_node_style(&sample_node(3, "downstream_sync_affected", "abnormal")),
+            ("solid", "#1f77b4")
+        );
+        assert_eq!(
+            dot_node_style(&sample_node(4, "affected_rank", "normal")),
+            ("solid", "#bdbdbd")
+        );
+        assert_eq!(
+            dot_node_style(&sample_node(5, "unknown", "unknown")),
+            ("dashed", "#bdbdbd")
+        );
+    }
+
+    /// Phase 4: `draining`/`recovering` states use their own fixed dotted
+    /// styles regardless of `propagation_ratio`, while other visible states
+    /// are colored by the ratio thresholds (section 14 color bands).
+    #[test]
+    fn dot_edge_style_prioritizes_state_overrides_over_ratio_bands() {
+        let mut args = args();
+        args.propagation_red_ratio = 0.80;
+        args.propagation_orange_ratio = 0.50;
+
+        assert_eq!(
+            dot_edge_style(&sample_edge("draining", 0.95, None), &args),
+            ("dotted", "#ffb066")
+        );
+        assert_eq!(
+            dot_edge_style(&sample_edge("recovering", 0.95, None), &args),
+            ("dotted", "#9e9e9e")
+        );
+        assert_eq!(
+            dot_edge_style(&sample_edge("active", 0.90, None), &args),
+            ("dashed", "#d62728")
+        );
+        assert_eq!(
+            dot_edge_style(&sample_edge("active", 0.60, None), &args),
+            ("dashed", "#ff8c00")
+        );
+        assert_eq!(
+            dot_edge_style(&sample_edge("active", 0.10, None), &args),
+            ("dashed", "#bdbdbd")
+        );
+    }
+
+    /// Phase 4: edge label must show raw supporting/source counts and a
+    /// signed onset lag rather than only a percentage
+    /// (docs/rank-anomaly-propagation-design.md section 14 explicitly warns
+    /// against a bare "87.5%" being misread as a causal probability).
+    #[test]
+    fn render_propagation_dot_formats_edge_label_with_counts_and_signed_onset() {
+        let args = args();
+        let nodes = vec![
+            sample_node(1, "suspected_source", "abnormal"),
+            sample_node(2, "forward_path_affected", "abnormal"),
+        ];
+        let edges = vec![sample_edge("active", 0.90, Some(1))];
+        let dot = render_propagation_dot("job-1", 42, &nodes, &edges, &args);
+
+        assert!(dot.contains("7/8 iterations · onset +1 · inferred"));
+        assert!(dot.contains("digraph propagation"));
+        assert!(dot.contains("job=job-1 iteration=42"));
+
+        let negative_edges = vec![sample_edge("active", 0.90, Some(-2))];
+        let dot_negative = render_propagation_dot("job-1", 42, &nodes, &negative_edges, &args);
+        assert!(dot_negative.contains("7/8 iterations · onset -2 · inferred"));
+
+        let no_onset_edges = vec![sample_edge("active", 0.90, None)];
+        let dot_no_onset = render_propagation_dot("job-1", 42, &nodes, &no_onset_edges, &args);
+        assert!(!dot_no_onset.contains("onset"));
+        assert!(dot_no_onset.contains("7/8 iterations · inferred"));
+    }
+
+    /// Phase 4: DOT output must escape quotes/backslashes in attacker- or
+    /// operator-controlled strings (hostname, job_id) so a crafted value
+    /// cannot break out of a quoted DOT attribute.
+    #[test]
+    fn dot_escape_neutralizes_quotes_and_backslashes() {
+        assert_eq!(dot_escape(r#"host"1\2"#), r#"host\"1\\2"#);
+    }
+
+    /// Phase 4: `write_propagation_dot` must create the target directory,
+    /// write content atomically (no partial file visible under the final
+    /// name), and overwrite on repeated calls for the same job_id.
+    #[test]
+    fn write_propagation_dot_creates_directory_and_overwrites_on_repeat() {
+        let base = std::env::temp_dir().join(format!(
+            "straggler-propagation-dot-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+
+        write_propagation_dot(&base, "job-a", "digraph propagation {}\n").unwrap();
+        let entries: Vec<_> = std::fs::read_dir(&base).unwrap().collect();
+        assert_eq!(entries.len(), 1);
+        let path = entries[0].as_ref().unwrap().path();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "digraph propagation {}\n");
+
+        write_propagation_dot(&base, "job-a", "digraph propagation { updated }\n").unwrap();
+        let entries_after: Vec<_> = std::fs::read_dir(&base).unwrap().collect();
+        assert_eq!(entries_after.len(), 1, "same job_id must overwrite, not accumulate files");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "digraph propagation { updated }\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// Default configuration must never build or report any propagation
