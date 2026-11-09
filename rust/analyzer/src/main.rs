@@ -1475,6 +1475,7 @@ impl PropagationGate {
     /// when `args.propagation_enabled` is true; callers are responsible for
     /// that gate so the default-disabled configuration never allocates or
     /// mutates any propagation state.
+    #[cfg(test)]
     fn observe_iteration(
         &mut self,
         job_id: &str,
