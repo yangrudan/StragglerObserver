@@ -1378,6 +1378,7 @@ struct PropagationEdgeKey {
 /// rolling count).
 #[derive(Default)]
 struct JobPropagationState {
+    last_evaluated_iteration: Option<i64>,
     evaluated_iterations: BTreeSet<i64>,
     source_iterations: HashMap<i64, BTreeSet<i64>>,
     rank_coords: HashMap<i64, RankCoord>,
@@ -1511,6 +1512,13 @@ impl PropagationGate {
         args: &Args,
     ) -> (Vec<PropagationNodeReport>, Vec<PropagationEdgeReport>, bool) {
         let job = self.jobs.entry(job_id.to_string()).or_default();
+        if job
+            .last_evaluated_iteration
+            .is_some_and(|last| iteration_id <= last)
+        {
+            return (Vec::new(), Vec::new(), false);
+        }
+        job.last_evaluated_iteration = Some(iteration_id);
 
         // 1. Refresh coordinate cache for every rank seen this iteration,
         // evicting the least-recently-touched rank when at capacity.
@@ -2963,7 +2971,7 @@ impl IterationGate {
                 }
             }
         }
-        let ready: Vec<_> = self
+        let mut ready: Vec<_> = self
             .states
             .iter()
             .filter(|(_, state)| {
@@ -2978,6 +2986,11 @@ impl IterationGate {
             })
             .map(|(key, _)| key.clone())
             .collect();
+        ready.sort_by(|left, right| {
+            left.job_id
+                .cmp(&right.job_id)
+                .then_with(|| left.iteration_id.cmp(&right.iteration_id))
+        });
         for key in ready {
             let Some((timing, mut candidates, propagation_ranks, topology_observations)) =
                 self.states.get(&key).and_then(|state| {
@@ -6272,6 +6285,46 @@ mod tests {
         assert_eq!(edge.supporting_iterations, 7);
         assert!((edge.propagation_ratio - 0.875).abs() < 1e-9);
         assert!(edge.inferred);
+    }
+
+    #[test]
+    fn out_of_order_iteration_cannot_reenter_propagation_window() {
+        let mut args = args();
+        args.propagation_enabled = true;
+        args.propagation_window_iterations = 2;
+        args.propagation_min_source_iterations = 1;
+        args.propagation_min_supporting_iterations = 1;
+        let mut gate = PropagationGate::default();
+        let mut stats = IterationGateStats::default();
+
+        for iteration in [10, 11] {
+            gate.observe_iteration(
+                "job",
+                iteration,
+                &propagation_pair_candidates(true, true),
+                &mut stats,
+                &args,
+            );
+        }
+        gate.observe_iteration(
+            "job",
+            9,
+            &propagation_pair_candidates(true, true),
+            &mut stats,
+            &args,
+        );
+
+        let job = &gate.jobs["job"];
+        assert_eq!(job.last_evaluated_iteration, Some(11));
+        assert_eq!(job.evaluated_iterations.iter().copied().collect::<Vec<_>>(), vec![10, 11]);
+        assert_eq!(
+            job.source_iterations[&2].iter().copied().collect::<Vec<_>>(),
+            vec![10, 11]
+        );
+        assert_eq!(
+            job.edges.values().next().unwrap().supporting_iterations.iter().copied().collect::<Vec<_>>(),
+            vec![10, 11]
+        );
     }
 
     #[test]
