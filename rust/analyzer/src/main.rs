@@ -1080,11 +1080,21 @@ struct IterationState {
     last_seen: Instant,
     timing: Option<IterationTiming>,
     candidates: Vec<IterationCandidate>,
+    propagation_ranks: HashMap<i64, PropagationRankObservation>,
     topology_observations: Vec<TopologySpanObservation>,
     suppressed_candidates: Vec<IterationCandidate>,
     suppressed_written: HashSet<SuppressedCandidateKey>,
+    propagation_processed: bool,
     diagnosed: bool,
     notified: bool,
+}
+
+#[derive(Clone, Debug)]
+struct PropagationRankObservation {
+    hostname: String,
+    global_rank: i64,
+    pp_rank: i32,
+    ep_rank: i32,
 }
 
 const TOPOLOGY_RESIDUAL_MIN_MS: f64 = 25.0;
@@ -1471,12 +1481,40 @@ impl PropagationGate {
         stats: &mut IterationGateStats,
         args: &Args,
     ) -> (Vec<PropagationNodeReport>, Vec<PropagationEdgeReport>) {
+        let ranks: Vec<_> = candidates
+            .iter()
+            .map(|candidate| PropagationRankObservation {
+                hostname: candidate.hostname.clone(),
+                global_rank: candidate.global_rank,
+                pp_rank: candidate.pp_rank,
+                ep_rank: candidate.ep_rank,
+            })
+            .collect();
+        self.observe_iteration_with_ranks(
+            job_id,
+            iteration_id,
+            &ranks,
+            candidates,
+            stats,
+            args,
+        )
+    }
+
+    fn observe_iteration_with_ranks(
+        &mut self,
+        job_id: &str,
+        iteration_id: i64,
+        ranks: &[PropagationRankObservation],
+        candidates: &[IterationCandidate],
+        stats: &mut IterationGateStats,
+        args: &Args,
+    ) -> (Vec<PropagationNodeReport>, Vec<PropagationEdgeReport>) {
         let job = self.jobs.entry(job_id.to_string()).or_default();
 
         // 1. Refresh coordinate cache for every rank seen this iteration,
         // evicting the least-recently-touched rank when at capacity.
-        for candidate in candidates {
-            let rank = candidate.global_rank;
+        for observation in ranks {
+            let rank = observation.global_rank;
             if !job.rank_coords.contains_key(&rank)
                 && job.rank_coords.len() >= args.max_propagation_ranks_per_job
             {
@@ -1496,13 +1534,13 @@ impl PropagationGate {
             job.rank_coords
                 .entry(rank)
                 .and_modify(|coord| {
-                    coord.pp_rank = candidate.pp_rank;
-                    coord.ep_rank = candidate.ep_rank;
+                    coord.pp_rank = observation.pp_rank;
+                    coord.ep_rank = observation.ep_rank;
                     coord.last_touch_iteration = iteration_id;
                 })
                 .or_insert(RankCoord {
-                    pp_rank: candidate.pp_rank,
-                    ep_rank: candidate.ep_rank,
+                    pp_rank: observation.pp_rank,
+                    ep_rank: observation.ep_rank,
                     last_touch_iteration: iteration_id,
                 });
         }
@@ -1530,7 +1568,7 @@ impl PropagationGate {
         // for this iteration (docs/rank-anomaly-propagation-design.md 8.2's
         // tri-state evidence: absence is treated as `unknown`, never as a
         // confirmed-normal counter-example).
-        let known_ranks: HashSet<i64> = candidates.iter().map(|c| c.global_rank).collect();
+        let known_ranks: HashSet<i64> = ranks.iter().map(|rank| rank.global_rank).collect();
         let mut source_ranks: HashSet<i64> = HashSet::new();
         let mut affected_ranks: HashSet<i64> = HashSet::new();
         for candidate in candidates {
@@ -1786,6 +1824,18 @@ impl PropagationGate {
                     strongest_ratio: candidate.ratio,
                     streak: candidate.bad_windows,
                     evidence_status: evidence_status.as_str(),
+                });
+            } else if let Some(observation) = ranks.iter().find(|item| item.global_rank == rank) {
+                nodes.push(PropagationNodeReport {
+                    global_rank: rank,
+                    hostname: observation.hostname.clone(),
+                    pp_rank: observation.pp_rank,
+                    ep_rank: observation.ep_rank,
+                    primary_role: "affected_rank",
+                    role_tags: Vec::new(),
+                    strongest_ratio: 0.0,
+                    streak: 0,
+                    evidence_status: NodeEvidenceStatus::Normal.as_str(),
                 });
             } else if let Some(coord) = job.rank_coords.get(&rank) {
                 nodes.push(PropagationNodeReport {
@@ -2581,9 +2631,11 @@ impl IterationGate {
                     last_seen: now,
                     timing: None,
                     candidates: Vec::new(),
+                    propagation_ranks: HashMap::new(),
                     topology_observations: Vec::new(),
                     suppressed_candidates: Vec::new(),
                     suppressed_written: HashSet::new(),
+                    propagation_processed: false,
                     diagnosed: false,
                     notified: false,
                 },
@@ -2748,10 +2800,27 @@ impl IterationGate {
         resources: &mut ResourceCounters,
         args: &Args,
     ) {
-        if key.iteration_id < 0
-            || key.iteration_id < warmup as i64
-            || (candidate.ratio <= 1.0 && !candidate.self_bad)
-        {
+        if key.iteration_id < 0 || key.iteration_id < warmup as i64 {
+            return;
+        }
+        if args.propagation_enabled {
+            let state = self.state_mut(key.clone(), now, resources, args);
+            if !state.diagnosed
+                && (state.propagation_ranks.contains_key(&candidate.global_rank)
+                    || state.propagation_ranks.len() < args.max_propagation_ranks_per_job)
+            {
+                state.propagation_ranks.insert(
+                    candidate.global_rank,
+                    PropagationRankObservation {
+                        hostname: candidate.hostname.clone(),
+                        global_rank: candidate.global_rank,
+                        pp_rank: candidate.pp_rank,
+                        ep_rank: candidate.ep_rank,
+                    },
+                );
+            }
+        }
+        if candidate.ratio <= 1.0 && !candidate.self_bad {
             return;
         }
         self.stats.candidate_observations += 1;
@@ -2895,20 +2964,25 @@ impl IterationGate {
             .states
             .iter()
             .filter(|(_, state)| {
-                !state.diagnosed
-                    && state.timing.as_ref().is_some_and(|timing| {
-                        timing.slow && now.saturating_duration_since(timing.received_at) >= wait
-                    })
+                state.timing.as_ref().is_some_and(|timing| {
+                    now.saturating_duration_since(timing.received_at) >= wait
+                        && if timing.slow {
+                            !state.diagnosed
+                        } else {
+                            args.propagation_enabled && !state.propagation_processed
+                        }
+                })
             })
             .map(|(key, _)| key.clone())
             .collect();
         for key in ready {
-            let Some((timing, mut candidates, topology_observations)) =
+            let Some((timing, mut candidates, propagation_ranks, topology_observations)) =
                 self.states.get(&key).and_then(|state| {
                     state.timing.as_ref().map(|timing| {
                         (
                             timing.clone(),
                             state.candidates.clone(),
+                            state.propagation_ranks.values().cloned().collect::<Vec<_>>(),
                             state.topology_observations.clone(),
                         )
                     })
@@ -2919,9 +2993,10 @@ impl IterationGate {
             let iteration_excess_ms = (timing.actual_ms - timing.expected_ms).max(f64::EPSILON);
             finalize_iteration_candidates(&mut candidates, iteration_excess_ms, args);
             if args.propagation_enabled {
-                let (nodes, edges) = self.propagation.observe_iteration(
+                let (nodes, edges) = self.propagation.observe_iteration_with_ranks(
                     &key.job_id,
                     key.iteration_id,
+                    &propagation_ranks,
                     &candidates,
                     &mut self.stats,
                     args,
@@ -2956,6 +3031,12 @@ impl IterationGate {
                     }
                     self.stats.propagation_events_emitted += 1;
                 }
+                if let Some(state) = self.states.get_mut(&key) {
+                    state.propagation_processed = true;
+                }
+            }
+            if !timing.slow {
+                continue;
             }
             let topology_residual_candidates =
                 persistent_topology_residuals(&self.states, &key, &topology_observations);
@@ -6343,6 +6424,68 @@ mod tests {
         assert_eq!(edge.affected_onset_iteration, Some(5));
     }
 
+    #[test]
+    fn normal_iterations_advance_propagation_recovery_through_flush_due() {
+        let mut args = args();
+        args.propagation_enabled = true;
+        args.iteration_correlation_wait_ms = 1;
+        args.propagation_min_source_iterations = 2;
+        args.propagation_min_supporting_iterations = 2;
+        args.propagation_recovering_iterations = 2;
+        args.propagation_hide_iterations = 3;
+        let mut gate = IterationGate::default();
+        let mut resources = ResourceCounters::default();
+        let mut stats = IterationGateStats::default();
+
+        for iteration in 10..12 {
+            gate.propagation.observe_iteration(
+                "job",
+                iteration,
+                &propagation_pair_candidates(true, true),
+                &mut stats,
+                &args,
+            );
+        }
+        assert_eq!(
+            gate.propagation.jobs["job"].edges.values().next().unwrap().state,
+            EdgeState::Active
+        );
+
+        for iteration in 12..15 {
+            let observed_at = Instant::now();
+            for mut candidate in propagation_pair_candidates(false, false) {
+                candidate.ratio = 1.0;
+                candidate.self_bad = false;
+                gate.observe_candidate(
+                    IterationKey {
+                        job_id: "job".into(),
+                        iteration_id: iteration,
+                    },
+                    candidate,
+                    5,
+                    observed_at,
+                    &mut resources,
+                    &args,
+                );
+            }
+            gate.observe_timing(
+                iteration_record(iteration, 26_000.0),
+                observed_at,
+                &mut resources,
+                &args,
+            );
+            gate.flush_due(
+                observed_at + Duration::from_millis(2),
+                &DingTalkNotifier::disabled(),
+                &args,
+            );
+        }
+
+        let edge = gate.propagation.jobs["job"].edges.values().next().unwrap();
+        assert_eq!(edge.state, EdgeState::Hidden);
+        assert_eq!(edge.clean_streak, 0);
+    }
+
     /// docs/rank-anomaly-propagation-design.md section 8.4: `onset_lag` is
     /// `affected_onset_iteration - source_onset_iteration`, i.e. how many
     /// iterations after the source first showed evidence before the
@@ -7901,9 +8044,11 @@ mod tests {
                     last_seen: now,
                     timing: None,
                     candidates: Vec::new(),
+                    propagation_ranks: HashMap::new(),
                     topology_observations: observations([260.0, 270.0, 145.0, 260.0]),
                     suppressed_candidates: Vec::new(),
                     suppressed_written: HashSet::new(),
+                    propagation_processed: false,
                     diagnosed: true,
                     notified: false,
                 },
