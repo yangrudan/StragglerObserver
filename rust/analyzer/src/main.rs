@@ -820,7 +820,8 @@ fn annotate_source_evidence(candidates: &mut [IterationCandidate], args: &Args) 
             || !candidate
                 .self_baseline_ratio
                 .is_some_and(|r| r >= args.device_corroborating_ratio_threshold)
-            || (peer_ratio_informative && candidate.ratio < args.device_corroborating_ratio_threshold)
+            || (peer_ratio_informative
+                && candidate.ratio < args.device_corroborating_ratio_threshold)
         {
             continue;
         }
@@ -1621,7 +1622,8 @@ impl PropagationGate {
                     to_rank: affected_rank,
                     relation,
                 };
-                if !job.edges.contains_key(&key) && job.edges.len() >= args.max_propagation_edges_per_job
+                if !job.edges.contains_key(&key)
+                    && job.edges.len() >= args.max_propagation_edges_per_job
                 {
                     if let Some(evict_key) = job
                         .edges
@@ -1633,19 +1635,22 @@ impl PropagationGate {
                         stats.propagation_edges_evicted_capacity += 1;
                     }
                 }
-                let edge = job.edges.entry(key).or_insert_with(|| PropagationEdgeState {
-                    supporting_iterations: BTreeSet::new(),
-                    last_updated_iteration: iteration_id,
-                    state: EdgeState::InsufficientEvidence,
-                    clean_streak: 0,
-                    draining_iterations: 0,
-                    source_onset_iteration: None,
-                    affected_onset_iteration: None,
-                    source_last_abnormal_iteration: None,
-                    affected_last_abnormal_iteration: None,
-                    episodes_seen: 0,
-                    last_emitted: None,
-                });
+                let edge = job
+                    .edges
+                    .entry(key)
+                    .or_insert_with(|| PropagationEdgeState {
+                        supporting_iterations: BTreeSet::new(),
+                        last_updated_iteration: iteration_id,
+                        state: EdgeState::InsufficientEvidence,
+                        clean_streak: 0,
+                        draining_iterations: 0,
+                        source_onset_iteration: None,
+                        affected_onset_iteration: None,
+                        source_last_abnormal_iteration: None,
+                        affected_last_abnormal_iteration: None,
+                        episodes_seen: 0,
+                        last_emitted: None,
+                    });
                 edge.supporting_iterations.insert(iteration_id);
                 edge.last_updated_iteration = iteration_id;
             }
@@ -1819,12 +1824,12 @@ impl PropagationGate {
                 .filter(|c| c.global_rank == rank)
                 .max_by(|left, right| left.ratio.total_cmp(&right.ratio));
             if let Some(candidate) = best_candidate {
-                let evidence_status = if source_ranks.contains(&rank) || affected_ranks.contains(&rank)
-                {
-                    NodeEvidenceStatus::Abnormal
-                } else {
-                    NodeEvidenceStatus::Normal
-                };
+                let evidence_status =
+                    if source_ranks.contains(&rank) || affected_ranks.contains(&rank) {
+                        NodeEvidenceStatus::Abnormal
+                    } else {
+                        NodeEvidenceStatus::Normal
+                    };
                 nodes.push(PropagationNodeReport {
                     global_rank: rank,
                     hostname: candidate.hostname.clone(),
@@ -1886,11 +1891,11 @@ fn dot_escape(value: &str) -> String {
 /// border, everything else known-but-not-abnormal gets a solid border.
 fn dot_node_style(node: &PropagationNodeReport) -> (&'static str, &'static str) {
     match node.primary_role {
-        "suspected_source" => ("solid", "#d62728"), // red
-        "forward_path_affected" => ("solid", "#ff8c00"), // orange
+        "suspected_source" => ("solid", "#d62728"),         // red
+        "forward_path_affected" => ("solid", "#ff8c00"),    // orange
         "downstream_sync_affected" => ("solid", "#1f77b4"), // blue
         _ if node.evidence_status == "unknown" => ("dashed", "#bdbdbd"), // gray, dashed border
-        _ => ("solid", "#bdbdbd"), // gray, solid border (normal)
+        _ => ("solid", "#bdbdbd"),                          // gray, solid border (normal)
     }
 }
 
@@ -1900,7 +1905,7 @@ fn dot_node_style(node: &PropagationNodeReport) -> (&'static str, &'static str) 
 /// `propagation_ratio` against the configured red/orange thresholds.
 fn dot_edge_style(edge: &PropagationEdgeReport, args: &Args) -> (&'static str, &'static str) {
     match edge.state {
-        "draining" => ("dotted", "#ffb066"), // light orange dotted
+        "draining" => ("dotted", "#ffb066"),   // light orange dotted
         "recovering" => ("dotted", "#9e9e9e"), // gray dotted
         _ => {
             if edge.propagation_ratio >= args.propagation_red_ratio {
@@ -1976,7 +1981,11 @@ fn render_propagation_dot(
 /// failure here is non-fatal to the caller: the `straggler_rank_propagation`
 /// JSON event is the primary output and must still be printed even if this
 /// best-effort visualization artifact cannot be written.
-fn write_propagation_dot(directory: &std::path::Path, job_id: &str, dot: &str) -> std::io::Result<()> {
+fn write_propagation_dot(
+    directory: &std::path::Path,
+    job_id: &str,
+    dot: &str,
+) -> std::io::Result<()> {
     std::fs::create_dir_all(directory)?;
     let hash = job_id.bytes().fold(0xcbf29ce484222325_u64, |hash, byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
@@ -2998,7 +3007,11 @@ impl IterationGate {
                         (
                             timing.clone(),
                             state.candidates.clone(),
-                            state.propagation_ranks.values().cloned().collect::<Vec<_>>(),
+                            state
+                                .propagation_ranks
+                                .values()
+                                .cloned()
+                                .collect::<Vec<_>>(),
                             state.topology_observations.clone(),
                         )
                     })
@@ -4397,8 +4410,7 @@ fn analyze_window(
             && temporal
                 .self_z
                 .is_some_and(|z| z >= args.temporal_z_threshold)
-            && self_baseline_ratio
-                .is_some_and(|r| r >= args.device_corroborating_ratio_threshold);
+            && self_baseline_ratio.is_some_and(|r| r >= args.device_corroborating_ratio_threshold);
         let self_streak = history.observe_self_decision(self_bad);
         let self_high_confidence = self_bad && self_streak >= args.required_bad_windows.max(1);
         if bad && transfer {
@@ -6316,13 +6328,26 @@ mod tests {
 
         let job = &gate.jobs["job"];
         assert_eq!(job.last_evaluated_iteration, Some(11));
-        assert_eq!(job.evaluated_iterations.iter().copied().collect::<Vec<_>>(), vec![10, 11]);
         assert_eq!(
-            job.source_iterations[&2].iter().copied().collect::<Vec<_>>(),
+            job.evaluated_iterations.iter().copied().collect::<Vec<_>>(),
             vec![10, 11]
         );
         assert_eq!(
-            job.edges.values().next().unwrap().supporting_iterations.iter().copied().collect::<Vec<_>>(),
+            job.source_iterations[&2]
+                .iter()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![10, 11]
+        );
+        assert_eq!(
+            job.edges
+                .values()
+                .next()
+                .unwrap()
+                .supporting_iterations
+                .iter()
+                .copied()
+                .collect::<Vec<_>>(),
             vec![10, 11]
         );
     }
@@ -6459,7 +6484,10 @@ mod tests {
         );
         let edge = gate.jobs["job"].edges.values().next().unwrap();
         assert_eq!(edge.state, EdgeState::Hidden);
-        assert_eq!(edge.episodes_seen, 0, "first episode never fully recorded as 'seen' until a new one starts");
+        assert_eq!(
+            edge.episodes_seen, 0,
+            "first episode never fully recorded as 'seen' until a new one starts"
+        );
         assert_eq!(
             edge.source_onset_iteration, None,
             "onset bookkeeping must clear once the episode is hidden"
@@ -6475,8 +6503,15 @@ mod tests {
         );
         let edge = gate.jobs["job"].edges.values().next().unwrap();
         assert_eq!(edge.state, EdgeState::Active);
-        assert_eq!(edge.episodes_seen, 1, "hidden -> active must start a new episode");
-        assert_eq!(edge.source_onset_iteration, Some(5), "onset starts fresh for the new episode");
+        assert_eq!(
+            edge.episodes_seen, 1,
+            "hidden -> active must start a new episode"
+        );
+        assert_eq!(
+            edge.source_onset_iteration,
+            Some(5),
+            "onset starts fresh for the new episode"
+        );
         assert_eq!(edge.affected_onset_iteration, Some(5));
     }
 
@@ -6503,7 +6538,12 @@ mod tests {
             );
         }
         assert_eq!(
-            gate.propagation.jobs["job"].edges.values().next().unwrap().state,
+            gate.propagation.jobs["job"]
+                .edges
+                .values()
+                .next()
+                .unwrap()
+                .state,
             EdgeState::Active
         );
 
@@ -6579,13 +6619,18 @@ mod tests {
                 ep_rank: candidate.ep_rank,
             })
             .collect();
-        let (nodes, edges, graph_changed) = gate.observe_iteration_with_ranks(
-            "job", 2, &ranks, &normal, &mut stats, &args,
-        );
+        let (nodes, edges, graph_changed) =
+            gate.observe_iteration_with_ranks("job", 2, &ranks, &normal, &mut stats, &args);
 
-        assert!(graph_changed, "visible-to-hidden transition must publish a snapshot");
+        assert!(
+            graph_changed,
+            "visible-to-hidden transition must publish a snapshot"
+        );
         assert!(nodes.is_empty());
-        assert!(edges.is_empty(), "the snapshot must clear the last visible edge");
+        assert!(
+            edges.is_empty(),
+            "the snapshot must clear the last visible edge"
+        );
     }
 
     /// docs/rank-anomaly-propagation-design.md section 8.4: `onset_lag` is
@@ -6626,7 +6671,10 @@ mod tests {
                 &args,
             );
         }
-        assert_eq!(gate.jobs["job"].edges.values().next().unwrap().state, EdgeState::Hidden);
+        assert_eq!(
+            gate.jobs["job"].edges.values().next().unwrap().state,
+            EdgeState::Hidden
+        );
 
         // iteration 5: source alone goes abnormal again while still hidden.
         gate.observe_iteration(
@@ -6744,7 +6792,10 @@ mod tests {
         source_only.truncate(1);
         gate.observe_iteration("job", 3, &source_only, &mut stats, &args);
         let edge = gate.jobs["job"].edges.values().next().unwrap();
-        assert_eq!(edge.clean_streak, 1, "unknown iterations must not change clean_streak");
+        assert_eq!(
+            edge.clean_streak, 1,
+            "unknown iterations must not change clean_streak"
+        );
         assert_eq!(edge.state, EdgeState::Active);
 
         // iteration 4: both known-normal again resumes the streak from where
@@ -6779,7 +6830,11 @@ mod tests {
         }
     }
 
-    fn sample_edge(state: &'static str, propagation_ratio: f64, onset_lag: Option<i64>) -> PropagationEdgeReport {
+    fn sample_edge(
+        state: &'static str,
+        propagation_ratio: f64,
+        onset_lag: Option<i64>,
+    ) -> PropagationEdgeReport {
         PropagationEdgeReport {
             from_rank: 1,
             to_rank: 2,
@@ -6909,11 +6964,18 @@ mod tests {
         let entries: Vec<_> = std::fs::read_dir(&base).unwrap().collect();
         assert_eq!(entries.len(), 1);
         let path = entries[0].as_ref().unwrap().path();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "digraph propagation {}\n");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "digraph propagation {}\n"
+        );
 
         write_propagation_dot(&base, "job-a", "digraph propagation { updated }\n").unwrap();
         let entries_after: Vec<_> = std::fs::read_dir(&base).unwrap().collect();
-        assert_eq!(entries_after.len(), 1, "same job_id must overwrite, not accumulate files");
+        assert_eq!(
+            entries_after.len(),
+            1,
+            "same job_id must overwrite, not accumulate files"
+        );
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             "digraph propagation { updated }\n"
@@ -6930,7 +6992,10 @@ mod tests {
     #[test]
     fn propagation_disabled_by_default_builds_no_state_through_flush_due() {
         let mut args = args();
-        assert!(!args.propagation_enabled, "propagation must default to disabled");
+        assert!(
+            !args.propagation_enabled,
+            "propagation must default to disabled"
+        );
         args.iteration_correlation_wait_ms = 0;
         args.iteration_top_k = 2;
         args.min_explanation_ratio = 0.001;
@@ -7283,7 +7348,8 @@ mod tests {
                 record.window_id = window as u64;
                 record.iteration_warmup = Some(0);
                 record.iteration_overrun_ratio = Some(0.2);
-                let records: HashMap<_, _> = std::iter::once((record.global_rank, record)).collect();
+                let records: HashMap<_, _> =
+                    std::iter::once((record.global_rank, record)).collect();
                 let key = CohortKey::from(records.values().next().unwrap());
                 analyze_window(
                     &key,
@@ -7319,13 +7385,14 @@ mod tests {
         // attributed as `suspected_source` across both corroborating regions.
         assert_eq!(candidates.len(), 1);
         let survivor = &candidates[0];
-        assert!(
-            survivor.region == "mlp_compute" || survivor.region == "attention_core_compute"
-        );
+        assert!(survivor.region == "mlp_compute" || survivor.region == "attention_core_compute");
         assert_eq!(survivor.attribution_role, "suspected_source");
         assert_eq!(survivor.primary_role, "suspected_source");
         assert_eq!(survivor.source_evidence_regions.len(), 2);
-        assert!((survivor.ratio - 1.0).abs() < 1e-9, "peer ratio degenerates to 1.0 for a single-rank cohort");
+        assert!(
+            (survivor.ratio - 1.0).abs() < 1e-9,
+            "peer ratio degenerates to 1.0 for a single-rank cohort"
+        );
     }
 
     /// A single direct compute region degrading alone must not escalate to
@@ -7456,7 +7523,8 @@ mod tests {
                 record.window_id = window as u64;
                 record.iteration_warmup = Some(0);
                 record.iteration_overrun_ratio = Some(0.2);
-                let records: HashMap<_, _> = std::iter::once((record.global_rank, record)).collect();
+                let records: HashMap<_, _> =
+                    std::iter::once((record.global_rank, record)).collect();
                 let key = CohortKey::from(records.values().next().unwrap());
                 analyze_window(
                     &key,
