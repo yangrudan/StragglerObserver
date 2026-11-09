@@ -1490,14 +1490,15 @@ impl PropagationGate {
                 ep_rank: candidate.ep_rank,
             })
             .collect();
-        self.observe_iteration_with_ranks(
+        let (nodes, edges, _) = self.observe_iteration_with_ranks(
             job_id,
             iteration_id,
             &ranks,
             candidates,
             stats,
             args,
-        )
+        );
+        (nodes, edges)
     }
 
     fn observe_iteration_with_ranks(
@@ -1508,7 +1509,7 @@ impl PropagationGate {
         candidates: &[IterationCandidate],
         stats: &mut IterationGateStats,
         args: &Args,
-    ) -> (Vec<PropagationNodeReport>, Vec<PropagationEdgeReport>) {
+    ) -> (Vec<PropagationNodeReport>, Vec<PropagationEdgeReport>, bool) {
         let job = self.jobs.entry(job_id.to_string()).or_default();
 
         // 1. Refresh coordinate cache for every rank seen this iteration,
@@ -1652,6 +1653,7 @@ impl PropagationGate {
             source_iterations,
             ..
         } = job;
+        let mut visibility_changed = false;
         for (key, edge) in edges.iter_mut() {
             let u_known = known_ranks.contains(&key.from_rank);
             let v_known = known_ranks.contains(&key.to_rank);
@@ -1693,6 +1695,7 @@ impl PropagationGate {
                 &mut edge.draining_iterations,
                 args,
             );
+            visibility_changed |= previous_state.is_visible() != edge.state.is_visible();
             if edge.state != EdgeState::Draining {
                 edge.draining_iterations = 0;
             }
@@ -1730,7 +1733,7 @@ impl PropagationGate {
         // retained internally) are included, and only when they changed
         // state or ratio since the last emission for this job.
         let mut reports: Vec<PropagationEdgeReport> = Vec::new();
-        let mut changed = false;
+        let mut changed = visibility_changed;
         for (key, edge) in job.edges.iter_mut() {
             if !edge.state.is_visible() {
                 continue;
@@ -1788,8 +1791,8 @@ impl PropagationGate {
                 .then_with(|| left.to_rank.cmp(&right.to_rank))
         });
 
-        if reports.is_empty() || !changed {
-            return (Vec::new(), Vec::new());
+        if !changed {
+            return (Vec::new(), Vec::new(), false);
         }
 
         // 7. Build node entries for every rank referenced by a reported edge
@@ -1852,7 +1855,7 @@ impl PropagationGate {
             }
         }
 
-        (nodes, reports)
+        (nodes, reports, true)
     }
 
     fn remove_jobs(&mut self, jobs: &HashSet<String>) {
@@ -2993,7 +2996,7 @@ impl IterationGate {
             let iteration_excess_ms = (timing.actual_ms - timing.expected_ms).max(f64::EPSILON);
             finalize_iteration_candidates(&mut candidates, iteration_excess_ms, args);
             if args.propagation_enabled {
-                let (nodes, edges) = self.propagation.observe_iteration_with_ranks(
+                let (nodes, edges, graph_changed) = self.propagation.observe_iteration_with_ranks(
                     &key.job_id,
                     key.iteration_id,
                     &propagation_ranks,
@@ -3001,7 +3004,7 @@ impl IterationGate {
                     &mut self.stats,
                     args,
                 );
-                if !edges.is_empty() {
+                if graph_changed {
                     if let Some(dot_dir) = args.propagation_dot_dir.as_ref() {
                         let dot = render_propagation_dot(
                             &key.job_id,
@@ -6484,6 +6487,52 @@ mod tests {
         let edge = gate.propagation.jobs["job"].edges.values().next().unwrap();
         assert_eq!(edge.state, EdgeState::Hidden);
         assert_eq!(edge.clean_streak, 0);
+    }
+
+    #[test]
+    fn hiding_last_propagation_edge_emits_empty_graph_snapshot() {
+        let mut args = args();
+        args.propagation_enabled = true;
+        args.propagation_min_source_iterations = 1;
+        args.propagation_min_supporting_iterations = 1;
+        args.propagation_recovering_iterations = 1;
+        args.propagation_hide_iterations = 2;
+        let mut gate = PropagationGate::default();
+        let mut stats = IterationGateStats::default();
+
+        let (_, active) = gate.observe_iteration(
+            "job",
+            0,
+            &propagation_pair_candidates(true, true),
+            &mut stats,
+            &args,
+        );
+        assert_eq!(active.len(), 1);
+
+        gate.observe_iteration(
+            "job",
+            1,
+            &propagation_pair_candidates(false, false),
+            &mut stats,
+            &args,
+        );
+        let normal = propagation_pair_candidates(false, false);
+        let ranks: Vec<_> = normal
+            .iter()
+            .map(|candidate| PropagationRankObservation {
+                hostname: candidate.hostname.clone(),
+                global_rank: candidate.global_rank,
+                pp_rank: candidate.pp_rank,
+                ep_rank: candidate.ep_rank,
+            })
+            .collect();
+        let (nodes, edges, graph_changed) = gate.observe_iteration_with_ranks(
+            "job", 2, &ranks, &normal, &mut stats, &args,
+        );
+
+        assert!(graph_changed, "visible-to-hidden transition must publish a snapshot");
+        assert!(nodes.is_empty());
+        assert!(edges.is_empty(), "the snapshot must clear the last visible edge");
     }
 
     /// docs/rank-anomaly-propagation-design.md section 8.4: `onset_lag` is
