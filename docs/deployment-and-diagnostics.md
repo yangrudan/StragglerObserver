@@ -629,8 +629,10 @@ megatron-straggler-wandb-workspace \
 ```
 
 命令创建名为 `Straggler Observer — 训练概览` 的新 Workspace 视图并输出链接。
-W&B SDK 支持 `>=0.25,<0.32`；布局工具使用 `wandb-workspaces>=0.4.0,<0.4.1`，
-避免较新布局工具的依赖将已有 0.25 自动升级。需要固定 0.25 时可安装：
+W&B SDK 支持 `>=0.25,<0.32`；布局工具使用 `wandb-workspaces>=0.4.2,<0.4.3`，
+同时兼容 0.25 的旧 GraphQL transport 与 0.31 的 service API，避免较新布局工具
+的依赖将已有 0.25 自动升级。0.4.0/0.4.1 直接导入 `wandb_gql`，不兼容 0.31。
+需要固定 0.25 时可安装：
 
 ```bash
 python -m pip install 'wandb==0.25.0' './python[wandb-workspace]'

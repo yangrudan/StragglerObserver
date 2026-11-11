@@ -6,7 +6,8 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from megatron_straggler_patch.wandb_exporter import WandbExporter
 from megatron_straggler_patch.wandb_workspace import build_workspace
@@ -75,6 +76,26 @@ class RealWandbSdkTests(unittest.TestCase):
         # Validate the SDK's actual panel serialization without saving or networking.
         for section in workspace.sections:
             section._to_model()
+
+    def test_workspace_graphql_transport_for_installed_sdk(self):
+        from wandb_workspaces._graphql import execute_graphql
+
+        # Exercise the real compatibility helper without authenticating or
+        # modifying a remote workspace. 0.31 removed the legacy wandb_gql module.
+        query = "query { viewer { id } }"
+        expected = {"viewer": {"id": "test"}}
+        service = SimpleNamespace(execute_graphql=Mock(return_value=expected))
+        api = SimpleNamespace(_service_api=service)
+        self.assertEqual(execute_graphql(api, query), expected)
+        service.execute_graphql.assert_called_once_with(query, variables={})
+
+        try:
+            import wandb_gql
+        except ImportError:
+            return  # The 0.31 matrix job has no legacy transport.
+        client = SimpleNamespace(execute=Mock(return_value=expected))
+        self.assertEqual(execute_graphql(SimpleNamespace(client=client), query), expected)
+        self.assertEqual(client.execute.call_args.kwargs, {"variable_values": {}})
 
 
 if __name__ == "__main__":
