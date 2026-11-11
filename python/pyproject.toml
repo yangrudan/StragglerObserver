@@ -30,8 +30,9 @@ megatron-straggler-wandb-export = "megatron_straggler_patch.wandb_exporter:main"
 megatron-straggler-wandb-workspace = "megatron_straggler_patch.wandb_workspace:main"
 
 [project.optional-dependencies]
-wandb = ["wandb>=0.31,<0.32"]
-wandb-workspace = ["wandb>=0.31,<0.32", "wandb-workspaces>=0.4.13,<0.5"]
+wandb = ["wandb>=0.25,<0.32"]
+# Newer workspace releases require wandb>=0.28.2 and would upgrade 0.25 installations.
+wandb-workspace = ["wandb>=0.25,<0.32", "wandb-workspaces>=0.4.0,<0.4.1"]
 
 [tool.setuptools]
 py-modules = ["_megatron_straggler_bootstrap", "_megatron_straggler_release_startup"]

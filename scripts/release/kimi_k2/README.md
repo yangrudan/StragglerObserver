@@ -164,7 +164,7 @@ prints the actual directory as `logs=...`. Useful overrides:
 - `STRAGGLER_DINGTALK_CHART_BASE_URL` (optional HTTP(S) directory URL serving the same PNG filenames;
   required for inline images with a Webhook-only robot)
 - `STRAGGLER_WANDB_ENABLED` (default false; starts one fail-open exporter on rank 0)
-- `STRAGGLER_WANDB_PYTHON` (optional Python 3.10+ interpreter with `wandb>=0.31,<0.32` installed)
+- `STRAGGLER_WANDB_PYTHON` (optional Python 3.10+ interpreter with `wandb>=0.25,<0.32` installed)
 - `STRAGGLER_WANDB_RUN_NAME`, `STRAGGLER_WANDB_GROUP`, `STRAGGLER_WANDB_TAGS` (optional run display metadata)
 - `WANDB_PROJECT` (default `straggler-observer`), `WANDB_ENTITY`, `WANDB_API_KEY`, `WANDB_BASE_URL`, `WANDB_MODE`
 - `STRAGGLER_DEBUG_RECORDS` (`0`, `1`, or `auto`; default 0)
@@ -204,7 +204,7 @@ shutdown. Missing dependencies, authentication, or network access only stop the 
 reported in `wandb-exporter.log`.
 
 ```bash
-python3.10 -m pip install 'wandb>=0.31,<0.32'
+python3.10 -m pip install 'wandb>=0.25,<0.32'
 export STRAGGLER_WANDB_ENABLED=1
 export STRAGGLER_WANDB_PYTHON=python3.10
 export WANDB_PROJECT=straggler-observer

@@ -111,7 +111,8 @@ class TestInstalledWheel(unittest.TestCase):
             metadata = next(path for path in files if path.endswith(".dist-info/METADATA"))
             metadata_text = wheel.read(metadata).decode()
             self.assertIn("Provides-Extra: wandb", metadata_text)
-            self.assertIn("wandb<0.32,>=0.31", metadata_text)
+            self.assertIn("wandb<0.32,>=0.25", metadata_text)
+            self.assertIn("wandb-workspaces<0.4.1,>=0.4.0", metadata_text)
 
     def test_startup_is_lazy_and_idempotent(self):
         result = self.run_python("-c", """

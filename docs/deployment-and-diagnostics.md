@@ -629,6 +629,13 @@ megatron-straggler-wandb-workspace \
 ```
 
 命令创建名为 `Straggler Observer — 训练概览` 的新 Workspace 视图并输出链接。
+W&B SDK 支持 `>=0.25,<0.32`；布局工具使用 `wandb-workspaces>=0.4.0,<0.4.1`，
+避免较新布局工具的依赖将已有 0.25 自动升级。需要固定 0.25 时可安装：
+
+```bash
+python -m pip install 'wandb==0.25.0' './python[wandb-workspace]'
+```
+
 打开输出链接或在项目的 Workspace 视图选择器中选择该视图；原有视图不会被覆盖。
 重复执行会创建新的视图，因此每个项目通常只需执行一次。训练和 exporter 不需要
 `wandb-workspaces` 依赖；它只用于一次性设置网页布局，也适用于已有 run。
