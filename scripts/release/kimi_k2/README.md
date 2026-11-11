@@ -189,6 +189,12 @@ A Webhook alone cannot upload local PNGs. Text alerts still send if chart render
 The chart directory retains at most 128 generated PNGs, without touching log files.
 
 W&B support is optional and does not change the release's Python 3.8+ training instrumentation.
+For the curated three-section view (overview, affected ranks, collapsed analyzer diagnostics),
+install `./python[wandb-workspace]` in a logged-in Python 3.10+ environment, then run
+`megatron-straggler-wandb-workspace --entity <team> --project straggler-observer` once.
+Open the printed workspace URL; the command creates a new view and preserves existing views.
+New runs include slowdown percentages and a dedicated affected-rank table. W&B-enabled launchers
+enable iteration timing with an 80% overrun threshold when no timing configuration was supplied.
 When enabled, the exporter itself requires Python 3.10+ and a preinstalled W&B SDK; the installer
 never downloads packages at job startup. It tails `analyzer.log` from a separate process and uploads
 iteration metrics, alerts, analyzer health, recent-event tables, and chart images to one independent

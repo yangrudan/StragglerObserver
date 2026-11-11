@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from megatron_straggler_patch.wandb_exporter import (
+    AFFECTED_RANK_COLUMNS,
     EVENT_COLUMNS,
     WandbExporter,
     event_kind,
@@ -141,6 +142,8 @@ class WandbExporterTests(unittest.TestCase):
         self.assertEqual(timing["observer/iteration_id"], 7)
         self.assertEqual(timing["iteration/actual_ms"], 180.0)
         self.assertEqual(timing["iteration/slow"], 1.0)
+        self.assertEqual(timing["iteration/slowdown_pct"], 80.0)
+        self.assertEqual(timing["iteration/threshold_pct"], 20.0)
         self.assertEqual(len(self.exporter.run.logs), 1)
         self.assertEqual(self.exporter.events_skipped_other_job, 1)
 
@@ -206,6 +209,38 @@ class WandbExporterTests(unittest.TestCase):
         self.assertEqual(table.columns, EVENT_COLUMNS)
         self.assertEqual(len(table.data), 3)
         self.assertTrue(all(len(row) == len(EVENT_COLUMNS) for row in table.data))
+
+    def test_affected_rank_table_excludes_topology_and_preserves_identity(self):
+        self.exporter.process_payload({"event": "straggler_topology", "job_id": "job/42", "global_rank": 0})
+        self.exporter.process_payload(
+            {
+                "event": "straggler_iteration_diagnostic",
+                "job_id": "job/42",
+                "iteration_id": 7,
+                "candidates": [
+                    {
+                        "global_rank": 2,
+                        "hostname": "node-a",
+                        "host_ip": "10.0.0.2",
+                        "region": "forward_callback_span",
+                        "elapsed_ms": 80,
+                        "ratio": 4,
+                        "attribution_scope": "forward_path_ep_coupled",
+                    }
+                ],
+            }
+        )
+        self.exporter.flush_table(force=True)
+        table = self.exporter.run.logs[-1]["affected_ranks/recent"]
+        self.assertEqual(table.columns, AFFECTED_RANK_COLUMNS)
+        self.assertEqual(len(table.data), 1)
+        row = dict(zip(table.columns, table.data[0]))
+        self.assertEqual(row["global_rank"], 2)
+        self.assertEqual(row["iteration"], 7)
+        self.assertEqual(row["hostname"], "node-a")
+        self.assertEqual(row["region"], "forward_callback_span")
+        definitions = dict((args[0], kwargs) for args, kwargs in self.exporter.run.metric_definitions)
+        self.assertTrue(definitions["analyzer/*"]["hidden"])
 
     def test_slowdown_candidates_and_propagation(self):
         self.exporter.process_payload(

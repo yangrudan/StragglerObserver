@@ -618,6 +618,44 @@ Analyzer 重启不会恢复内存队列，队列满时尚未接纳的新通知�
 
 ### W&B 实时输出（可选）
 
+#### 三个区域的 Workspace 布局
+
+在 Python 3.10+ 且已登录 W&B 的环境中，从仓库根目录执行一次：
+
+```bash
+python -m pip install './python[wandb-workspace]'
+megatron-straggler-wandb-workspace \
+  --entity cookieyang1112-zhlab --project straggler-observer
+```
+
+命令创建名为 `Straggler Observer — 训练概览` 的新 Workspace 视图并输出链接。
+打开输出链接或在项目的 Workspace 视图选择器中选择该视图；原有视图不会被覆盖。
+重复执行会创建新的视图，因此每个项目通常只需执行一次。训练和 exporter 不需要
+`wandb-workspaces` 依赖；它只用于一次性设置网页布局，也适用于已有 run。
+
+布局按以下顺序展示，并关闭自动生成面板，避免内部指标重新铺满首页：
+
+- **训练概览**：置顶展开，显示实际/基线耗时、变慢百分比/阈值、超阈值状态；横轴为训练 iteration。
+- **受影响 rank**：展开，显示最近 1000 条 rank 观测表（含主机、region、耗时和 ratio）及已有前向耗时 PNG。
+- **Analyzer 诊断**：默认折叠，显示常用接收、排队、错误、内存指标及完整事件表。
+
+`analyzer/*` 与 `debug/*` 仍上传，但禁止自动生成面板。诊断区域保留常用的七张图，
+其他内部指标可在需要时手动添加。`iteration/slowdown_pct=50` 表示比基线慢 50%，
+负值表示比基线快。受影响 rank 表只含异常观测，不是全部正常 rank 的连续采样。
+没有告警或 PNG 时对应区域可以为空；图表生成仍受现有 Analyzer 通知配置影响。
+
+启用 W&B 的启动脚本在未提供任何 iteration timing 配置时，自动启用基线学习，
+默认阈值为比基线慢 80%，保留显式配置。旧 run 缺少的百分比和专用 rank 表不能
+仅凭布局生成，需要使用更新后的 exporter 运行；旧事件仍可在诊断区域的事件表查看。
+
+可先预览布局而不联网：
+
+```bash
+PYTHONPATH=python/src python -m megatron_straggler_patch.wandb_workspace --dry-run
+```
+
+#### 安装和运行
+
 W&B exporter 是独立 Python 进程，只 tail `analyzer.log`，不进入训练 rank、Node Agent
 或 Analyzer 的接收与判定路径。基础 observer 仍支持 Python 3.8–3.15；只有启用 W&B
 时才要求 exporter 使用 Python 3.10 及以上并预装可选依赖：

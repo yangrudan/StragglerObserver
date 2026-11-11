@@ -54,6 +54,11 @@ export WANDB_PROJECT=straggler-observer
 exporter 只读取 Analyzer 日志，故障不会回压训练或 Analyzer。完整 online、offline 和
 自托管配置见部署文档。
 
+需要“训练概览 → 受影响 rank → Analyzer 诊断（折叠）”布局时，在已登录 W&B 的
+Python 3.10+ 环境安装 `./python[wandb-workspace]`，再执行一次
+`megatron-straggler-wandb-workspace --entity <user-or-team> --project straggler-observer`，
+打开命令输出的新 Workspace 链接即可。布局关闭自动生成面板，保留已有视图。
+
 ## 文档
 
 | 文档 | 内容 |

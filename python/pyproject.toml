@@ -27,9 +27,11 @@ megatron-straggler-launch = "megatron_straggler_patch.launcher:main"
 megatron-straggler-metax-launch = "megatron_straggler_patch.metax_launcher:main"
 megatron-straggler-x1w-launch = "megatron_straggler_patch.x1w_launcher:main"
 megatron-straggler-wandb-export = "megatron_straggler_patch.wandb_exporter:main"
+megatron-straggler-wandb-workspace = "megatron_straggler_patch.wandb_workspace:main"
 
 [project.optional-dependencies]
 wandb = ["wandb>=0.31,<0.32"]
+wandb-workspace = ["wandb>=0.31,<0.32", "wandb-workspaces>=0.4.13,<0.5"]
 
 [tool.setuptools]
 py-modules = ["_megatron_straggler_bootstrap", "_megatron_straggler_release_startup"]

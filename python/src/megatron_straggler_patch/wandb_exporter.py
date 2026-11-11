@@ -37,6 +37,18 @@ EVENT_COLUMNS = [
     "details_json",
 ]
 
+AFFECTED_RANK_COLUMNS = [
+    "iteration",
+    "global_rank",
+    "hostname",
+    "host_ip",
+    "region",
+    "elapsed_ms",
+    "ratio",
+    "event",
+    "attribution_scope",
+]
+
 
 def _json_report(event: str, **fields: Any) -> None:
     print(json.dumps({"schema_version": 1, "event": event, **fields}, sort_keys=True), file=sys.stderr, flush=True)
@@ -171,6 +183,7 @@ class WandbExporter:
         self.poll_interval = max(0.05, poll_interval)
         self.table_flush_seconds = max(0.1, table_flush_seconds)
         self.event_rows: Deque[List[Any]] = deque(maxlen=max(1, max_table_rows))
+        self.affected_rank_rows: Deque[List[Any]] = deque(maxlen=max(1, max_table_rows))
         self.stop_requested = False
         self.last_table_flush = 0.0
         self.table_dirty = False
@@ -209,7 +222,9 @@ class WandbExporter:
 
     def _define_metrics(self) -> None:
         try:
-            self.run.define_metric("observer/iteration_id")
+            self.run.define_metric("observer/iteration_id", hidden=True)
+            self.run.define_metric("analyzer/*", hidden=True)
+            self.run.define_metric("debug/*", hidden=True)
             for pattern in (
                 "iteration/*",
                 "alerts/*",
@@ -270,12 +285,32 @@ class WandbExporter:
             return
         try:
             table = self.wandb.Table(columns=EVENT_COLUMNS, data=list(self.event_rows))
-            self.run.log({"events/recent": table})
+            ranks = self.wandb.Table(columns=AFFECTED_RANK_COLUMNS, data=list(self.affected_rank_rows))
+            self.run.log({"events/recent": table, "affected_ranks/recent": ranks})
             self.table_dirty = False
             self.last_table_flush = now
         except Exception as error:
             self.log_failures += 1
             _json_report("straggler_wandb_table_failed", reason=type(error).__name__)
+
+    def _append_affected_rank(self, kind: str, payload: Mapping[str, Any]) -> None:
+        rank = _integer(payload.get("global_rank"))
+        if rank < 0:
+            return
+        self.affected_rank_rows.append(
+            [
+                _integer(payload.get("iteration_id")),
+                rank,
+                str(payload.get("hostname", "")),
+                str(payload.get("host_ip", "")),
+                str(payload.get("region", "")),
+                _finite_number(payload.get("elapsed_ms")),
+                _finite_number(payload.get("ratio")),
+                kind,
+                str(payload.get("attribution_scope", "")),
+            ]
+        )
+        self.table_dirty = True
 
     def _update_config(self, payload: Mapping[str, Any]) -> None:
         values = {
@@ -307,6 +342,8 @@ class WandbExporter:
 
         iteration_id = _integer(payload.get("iteration_id"))
         if kind == "straggler_iteration_timing":
+            overrun = _finite_number(payload.get("overrun_ratio"))
+            threshold = _finite_number(payload.get("overrun_threshold"))
             self._log(
                 {
                     "iteration/actual_ms": _finite_number(payload.get("actual_iteration_ms")),
@@ -315,6 +352,8 @@ class WandbExporter:
                     "iteration/overrun_threshold": _finite_number(payload.get("overrun_threshold")),
                     "iteration/slow": float(bool(payload.get("slow"))),
                     "iteration/consecutive_slow": _finite_number(payload.get("consecutive_slow_iterations")),
+                    "iteration/slowdown_pct": None if overrun is None else overrun * 100.0,
+                    "iteration/threshold_pct": None if threshold is None else threshold * 100.0,
                 },
                 iteration_id,
             )
@@ -344,6 +383,7 @@ class WandbExporter:
             }
             self._log({key: value for key, value in metrics.items() if value is not None}, iteration_id)
             self._append_event_row(kind, payload)
+            self._append_affected_rank(kind, payload)
             return
 
         if kind in {"straggler_iteration_slowdown", "straggler_iteration_diagnostic"}:
@@ -365,6 +405,7 @@ class WandbExporter:
                     combined.setdefault("job_id", self.job_id)
                     combined.setdefault("iteration_id", iteration_id)
                     self._append_event_row(kind + "/candidate", combined)
+                    self._append_affected_rank(kind, combined)
             return
 
         if kind == "straggler_device_compute_degradation":
@@ -378,6 +419,15 @@ class WandbExporter:
                 iteration_id,
             )
             self._append_event_row(kind, payload)
+            evidence = payload.get("evidence")
+            if isinstance(evidence, list) and evidence:
+                for item in evidence:
+                    if isinstance(item, Mapping):
+                        combined = dict(payload)
+                        combined.update(item)
+                        self._append_affected_rank(kind, combined)
+            else:
+                self._append_affected_rank(kind, payload)
             return
 
         if kind == "straggler_rank_propagation":

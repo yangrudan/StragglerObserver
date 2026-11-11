@@ -144,6 +144,7 @@ for required_path in \
   straggler-observer/python/src/_megatron_straggler_bootstrap.py \
   straggler-observer/python/src/_megatron_straggler_release_startup.py \
   straggler-observer/python/src/megatron_straggler_patch/wandb_exporter.py \
+  straggler-observer/python/src/megatron_straggler_patch/wandb_workspace.py \
   straggler-observer/python/src/megatron_straggler_patch/install_startup.py; do
   grep -Fxq "$required_path" <<<"$listing" || fail "archive is missing $required_path"
 done

@@ -18,6 +18,14 @@ straggler_wandb_is_enabled() {
 straggler_start_wandb_exporter() {
     straggler_wandb_is_enabled || return 0
 
+    # Enable iteration wall timing for W&B overview unless the job already
+    # supplied explicit timing settings. This runs before training starts.
+    if [[ -z ${MCORE_STRAGGLER_EXPECTED_ITERATION_MS:-} &&
+          -z ${MCORE_STRAGGLER_ITERATION_OVERRUN_RATIO:-} &&
+          -z ${MCORE_STRAGGLER_ITERATION_WARMUP:-} ]]; then
+        export MCORE_STRAGGLER_ITERATION_OVERRUN_RATIO=0.80
+    fi
+
     local observer_root=$1
     local analyzer_log=$2
     local job_id=$3
