@@ -93,7 +93,7 @@ done
 stage=$(mktemp -d)
 trap 'rm -rf -- "$stage"' EXIT
 release_root="$stage/straggler-observer"
-mkdir -p -- "$release_root/python" "$release_root/rust" "$release_root/scripts"
+mkdir -p -- "$release_root/python" "$release_root/rust" "$release_root/scripts/lib"
 
 # Some shared /tmp filesystems reject preserving source metadata. Package
 # contents do not depend on Python source modes, ownership, or timestamps.
@@ -112,6 +112,7 @@ install -m 0755 -- \
   "$ROOT/scripts/release/kimi_k2/install-straggler-observer.sh" \
   "$ROOT/scripts/release/kimi_k2/run_kimi_k2_with_straggler.sh" \
   "$release_root/scripts/"
+install -m 0644 -- "$ROOT/scripts/lib/wandb_exporter.sh" "$release_root/scripts/lib/"
 install -m 0644 -- "$ROOT/scripts/release/kimi_k2/README.md" "$release_root/README-K8S.md"
 
 cat >"$release_root/RELEASE-METADATA" <<EOF
@@ -139,8 +140,10 @@ for required_path in \
   straggler-observer/rust/straggler-node-agent \
   straggler-observer/rust/CHART-FONT-LICENSE.txt \
   straggler-observer/scripts/install-straggler-observer.sh \
+  straggler-observer/scripts/lib/wandb_exporter.sh \
   straggler-observer/python/src/_megatron_straggler_bootstrap.py \
   straggler-observer/python/src/_megatron_straggler_release_startup.py \
+  straggler-observer/python/src/megatron_straggler_patch/wandb_exporter.py \
   straggler-observer/python/src/megatron_straggler_patch/install_startup.py; do
   grep -Fxq "$required_path" <<<"$listing" || fail "archive is missing $required_path"
 done

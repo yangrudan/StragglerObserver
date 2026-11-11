@@ -26,6 +26,10 @@ classifiers = [
 megatron-straggler-launch = "megatron_straggler_patch.launcher:main"
 megatron-straggler-metax-launch = "megatron_straggler_patch.metax_launcher:main"
 megatron-straggler-x1w-launch = "megatron_straggler_patch.x1w_launcher:main"
+megatron-straggler-wandb-export = "megatron_straggler_patch.wandb_exporter:main"
+
+[project.optional-dependencies]
+wandb = ["wandb>=0.31,<0.32"]
 
 [tool.setuptools]
 py-modules = ["_megatron_straggler_bootstrap", "_megatron_straggler_release_startup"]

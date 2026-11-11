@@ -3,6 +3,7 @@ set -Eeuo pipefail
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 OBSERVER_ROOT=$(cd -- "$SCRIPT_DIR/.." && pwd)
+source "$SCRIPT_DIR/lib/wandb_exporter.sh"
 MEGATRON_ROOT=${MEGATRON_ROOT:-"$(cd -- "$OBSERVER_ROOT/../Megatron-LM" 2>/dev/null && pwd || true)"}
 PYTHON_BIN=${PYTHON_BIN:-python3}
 
@@ -74,6 +75,7 @@ cleanup() {
     [[ -n "$ANALYZER_PID" ]] && kill "$ANALYZER_PID" 2>/dev/null || true
     [[ -n "$AGENT_PID" ]] && wait "$AGENT_PID" 2>/dev/null || true
     [[ -n "$ANALYZER_PID" ]] && wait "$ANALYZER_PID" 2>/dev/null || true
+    straggler_stop_wandb_exporter
     echo "[straggler] logs: $LOG_DIR"
     exit "$status"
 }
@@ -95,6 +97,8 @@ echo "[straggler] starting analyzer at $ANALYZER_BIND"
     "${ANALYZER_DEBUG_ARGS[@]}" \
     >"$LOG_DIR/analyzer.log" 2>&1 &
 ANALYZER_PID=$!
+straggler_start_wandb_exporter \
+    "$OBSERVER_ROOT" "$LOG_DIR/analyzer.log" "$RUN_ID" "$ANALYZER_PID" "$LOG_DIR"
 
 echo "[straggler] starting node agent at $MCORE_STRAGGLER_AGENT_SOCKET"
 "$AGENT_BIN" \

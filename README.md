@@ -43,6 +43,17 @@ MEGATRON_ROOT=/path/to/Megatron-LM bash scripts/run_a100_4gpu.sh
 
 日志写入 `logs/<job-id>/`。集群部署按 **Analyzer → 每节点一个 Agent → 训练入口** 的顺序启动，完整命令见[部署与诊断手册](docs/deployment-and-diagnostics.md)。
 
+Python 3.10 及以上可选择安装独立 W&B exporter；基础 observer 不依赖 W&B，功能也默认关闭：
+
+```bash
+python -m pip install './python[wandb]'
+export STRAGGLER_WANDB_ENABLED=1
+export WANDB_PROJECT=straggler-observer
+```
+
+exporter 只读取 Analyzer 日志，故障不会回压训练或 Analyzer。完整 online、offline 和
+自托管配置见部署文档。
+
 ## 文档
 
 | 文档 | 内容 |

@@ -28,6 +28,8 @@ class TestReleasePth(unittest.TestCase):
         (cls.release / "python/src").symlink_to(cls.repo / "python/src", target_is_directory=True)
         shutil.copytree(cls.repo / "scripts/release/kimi_k2", cls.release / "scripts",
                         ignore=shutil.ignore_patterns("bin"))
+        (cls.release / "scripts/lib").mkdir()
+        shutil.copy2(cls.repo / "scripts/lib/wandb_exporter.sh", cls.release / "scripts/lib/wandb_exporter.sh")
         cls.environment = cls.root / "venv"
         venv.EnvBuilder(with_pip=False, symlinks=os.name != "nt").create(cls.environment)
         cls.python = cls.environment / "bin/python"

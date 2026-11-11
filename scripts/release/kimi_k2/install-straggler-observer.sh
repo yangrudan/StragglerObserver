@@ -25,6 +25,12 @@ _straggler_is_ipv4_literal() {
   done
 }
 _straggler_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+if [[ -f "$_straggler_dir/lib/wandb_exporter.sh" ]]; then
+  _straggler_wandb_helper="$_straggler_dir/lib/wandb_exporter.sh"
+else
+  _straggler_wandb_helper="$_straggler_dir/../../lib/wandb_exporter.sh"
+fi
+source "$_straggler_wandb_helper" || return 1
 export JOB_ID=${SLURM_JOB_ID:-${JOB_NAME:-${VC_MASTER_HOSTS:-${MASTER_ADDR:-kimi-k2}-${MASTER_PORT:-6000}}}}
 source "$_straggler_dir/source_kimi_k2_straggler.sh" || return 1
 
@@ -178,9 +184,12 @@ _straggler_min=${STRAGGLER_MIN_SAMPLES:-$_straggler_expected}
 
 if (( _straggler_rank == 0 )); then
   _straggler_analyzer_pid="/tmp/straggler-analyzer-${JOB_ID}.pid"
+  _straggler_analyzer_log_path="/tmp/straggler-analyzer-${JOB_ID}.log-path"
   if [[ ! -s "$_straggler_analyzer_pid" ]] || ! kill -0 "$(<"$_straggler_analyzer_pid")" 2>/dev/null; then
     _straggler_analyzer_args=(
       --bind "0.0.0.0:$STRAGGLER_ANALYZER_PORT"
+      --propagation-enabled
+      --propagation-dot-dir "${STRAGGLER_DINGTALK_CHART_DIR:-$_straggler_log_base}"
       --max-frame-bytes "${STRAGGLER_MAX_FRAME_BYTES:-65536}"
       --ingest-queue-capacity "${STRAGGLER_INGEST_QUEUE_CAPACITY:-4096}"
       --max-tcp-connections "${STRAGGLER_MAX_TCP_CONNECTIONS:-4096}"
@@ -238,12 +247,23 @@ if (( _straggler_rank == 0 )); then
     STRAGGLER_DINGTALK_CHART_DIR="${STRAGGLER_DINGTALK_CHART_DIR:-$_straggler_log_base}" \
       OUTPUT_DIR="${OUTPUT_DIR:-}" nohup "$_straggler_analyzer" "${_straggler_analyzer_args[@]}" >"$_straggler_log_base/analyzer.log" 2>&1 &
     echo $! >"$_straggler_analyzer_pid"
+    echo "$_straggler_log_base/analyzer.log" >"$_straggler_analyzer_log_path"
   fi
   sleep 0.2
   kill -0 "$(<"$_straggler_analyzer_pid")" 2>/dev/null || {
     _straggler_fail "analyzer failed; see $_straggler_log_base/analyzer.log"
     return 1
   }
+  _straggler_active_analyzer_log="$_straggler_log_base/analyzer.log"
+  if [[ -s "$_straggler_analyzer_log_path" ]]; then
+    _straggler_active_analyzer_log=$(<"$_straggler_analyzer_log_path")
+  fi
+  _straggler_active_log_dir=$(dirname -- "$_straggler_active_analyzer_log")
+  _straggler_active_suppressed_log=${STRAGGLER_SUPPRESSED_ANOMALY_LOG:-"$_straggler_active_log_dir/suppressed-hook-anomalies.jsonl"}
+  straggler_start_wandb_exporter \
+    "$STRAGGLER_OBSERVER_ROOT" "$_straggler_active_analyzer_log" "$JOB_ID" \
+    "$(<"$_straggler_analyzer_pid")" "${STRAGGLER_DINGTALK_CHART_DIR:-$_straggler_active_log_dir}" \
+    "$_straggler_active_suppressed_log"
 fi
 
 _straggler_agent_pid="/tmp/straggler-agent-${JOB_ID}.pid"
@@ -284,6 +304,8 @@ unset _straggler_analyzer_host _straggler_analyzer_ip _straggler_python
 unset _straggler_dns_retries _straggler_dns_interval _straggler_dns_attempt
 unset _straggler_log_base _straggler_host _straggler_expected _straggler_min _straggler_wait
 unset _straggler_suppressed_log
+unset _straggler_wandb_helper _straggler_analyzer_log_path _straggler_active_analyzer_log
+unset _straggler_active_log_dir _straggler_active_suppressed_log
 unset _straggler_analyzer_args _straggler_agent_args
 unset _straggler_name _straggler_value
 unset -f _straggler_require_positive_integer _straggler_is_ipv4_literal

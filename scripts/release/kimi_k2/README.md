@@ -163,10 +163,20 @@ prints the actual directory as `logs=...`. Useful overrides:
 - `STRAGGLER_DINGTALK_CHART_DIR` (default: the same directory as `analyzer.log` with the release launcher)
 - `STRAGGLER_DINGTALK_CHART_BASE_URL` (optional HTTP(S) directory URL serving the same PNG filenames;
   required for inline images with a Webhook-only robot)
+- `STRAGGLER_WANDB_ENABLED` (default false; starts one fail-open exporter on rank 0)
+- `STRAGGLER_WANDB_PYTHON` (optional Python 3.10+ interpreter with `wandb>=0.31,<0.32` installed)
+- `STRAGGLER_WANDB_RUN_NAME`, `STRAGGLER_WANDB_GROUP`, `STRAGGLER_WANDB_TAGS` (optional run display metadata)
+- `WANDB_PROJECT` (default `straggler-observer`), `WANDB_ENTITY`, `WANDB_API_KEY`, `WANDB_BASE_URL`, `WANDB_MODE`
 - `STRAGGLER_DEBUG_RECORDS` (`0`, `1`, or `auto`; default 0)
 - `STRAGGLER_AUTO_DEBUG_BUFFER_BYTES` (default 67108864)
 - `STRAGGLER_AUTO_DEBUG_RECOVERY_ITERATIONS` (default 3)
 - `STRAGGLER_AUTO_DEBUG_POST_ALERT_ITERATIONS` (deprecated compatibility option; capture continues until recovery)
+
+The release launcher enables rank propagation analysis and writes
+`straggler-propagation-<hash>.dot` snapshots to the same directory as the PNG charts
+(`STRAGGLER_DINGTALK_CHART_DIR`, default: beside `analyzer.log`). Snapshots update when
+the propagation graph changes. Restart the analyzer to apply these launch settings;
+sourcing the installer again reuses an existing analyzer process.
 
 Charts compare all sampled ranks in affected PP stages with the same rank's median of up to four
 previous healthy iterations. They include peers outside the machine Top 3, paginate automatically,
@@ -177,6 +187,24 @@ is displayed as text in DingTalk. To additionally display inline images, an opti
 image server can serve `STRAGGLER_DINGTALK_CHART_DIR` at `STRAGGLER_DINGTALK_CHART_BASE_URL`.
 A Webhook alone cannot upload local PNGs. Text alerts still send if chart rendering fails.
 The chart directory retains at most 128 generated PNGs, without touching log files.
+
+W&B support is optional and does not change the release's Python 3.8+ training instrumentation.
+When enabled, the exporter itself requires Python 3.10+ and a preinstalled W&B SDK; the installer
+never downloads packages at job startup. It tails `analyzer.log` from a separate process and uploads
+iteration metrics, alerts, analyzer health, recent-event tables, and chart images to one independent
+run per `JOB_ID`. Raw metric lines are not logged individually; the analyzer log, suppressed-anomaly
+JSONL, and PNGs are attached as an Artifact after auto-debug capture stops and on graceful exporter
+shutdown. Missing dependencies, authentication, or network access only stop the exporter and are
+reported in `wandb-exporter.log`.
+
+```bash
+python3.10 -m pip install 'wandb>=0.31,<0.32'
+export STRAGGLER_WANDB_ENABLED=1
+export STRAGGLER_WANDB_PYTHON=python3.10
+export WANDB_PROJECT=straggler-observer
+export WANDB_API_KEY='<secret>'
+# Set WANDB_MODE=offline when the training cluster cannot reach W&B.
+```
 
 With `STRAGGLER_DEBUG_RECORDS=1`, Analyzer adds one `straggler_raw_metric` JSON line for every
 valid incoming `MetricRecord`, including all normal peer ranks rather than only anomaly output.

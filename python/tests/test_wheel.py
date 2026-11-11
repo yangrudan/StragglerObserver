@@ -103,6 +103,15 @@ class TestInstalledWheel(unittest.TestCase):
                          "_megatron_straggler_bootstrap.py"):
                 self.assertIn(name, files)
                 self.assertIn(name, records)
+            entry_points = next(path for path in files if path.endswith(".dist-info/entry_points.txt"))
+            self.assertIn(
+                "megatron-straggler-wandb-export = megatron_straggler_patch.wandb_exporter:main",
+                wheel.read(entry_points).decode(),
+            )
+            metadata = next(path for path in files if path.endswith(".dist-info/METADATA"))
+            metadata_text = wheel.read(metadata).decode()
+            self.assertIn("Provides-Extra: wandb", metadata_text)
+            self.assertIn("wandb<0.32,>=0.31", metadata_text)
 
     def test_startup_is_lazy_and_idempotent(self):
         result = self.run_python("-c", """

@@ -616,6 +616,56 @@ stats 的 `dingtalk` 对象会输出 `enabled`、`enqueued`、`sent`、`failed`�
 表示耗尽三次 HTTP 请求的失败轮数，并非消息已永久丢弃。补发是进程内 FIFO 语义；
 Analyzer 重启不会恢复内存队列，队列满时尚未接纳的新通知仍会计入 `dropped_queue_full`。
 
+### W&B 实时输出（可选）
+
+W&B exporter 是独立 Python 进程，只 tail `analyzer.log`，不进入训练 rank、Node Agent
+或 Analyzer 的接收与判定路径。基础 observer 仍支持 Python 3.8–3.15；只有启用 W&B
+时才要求 exporter 使用 Python 3.10 及以上并预装可选依赖：
+
+```bash
+python3.10 -m pip install './python[wandb]'
+
+export STRAGGLER_WANDB_ENABLED=1
+export STRAGGLER_WANDB_PYTHON=python3.10   # 未设置时使用 PYTHON_BIN/python3
+export WANDB_PROJECT=straggler-observer
+export WANDB_ENTITY=<team>                 # 可选
+export WANDB_API_KEY=<secret>              # 应由 Secret 注入
+```
+
+Kimi-K2 安装脚本以及仓库内 A100/MUSA 启动脚本只在 Analyzer 所在的 rank 0 启动一个
+exporter。Python 版本不足、`wandb` 未安装、认证失败或 exporter 退出时，只写
+`wandb-exporter.log`/stderr 警告，不改变训练、Agent 或 Analyzer 的返回值。作业启动
+期间不会自动执行 `pip install`。
+
+默认使用 W&B online 模式。无外网集群可沿用官方变量写到本地，实验结束后同步：
+
+```bash
+export WANDB_MODE=offline
+# 训练结束后，在有网络和凭据的环境执行：
+wandb sync /path/to/straggler-logs/JOB/TIMESTAMP/wandb/offline-run-*
+```
+
+自托管实例使用 `WANDB_BASE_URL`。run 默认名为 `straggler-$JOB_ID`，project 未设置时
+为 `straggler-observer`；可用 `STRAGGLER_WANDB_RUN_NAME`、
+`STRAGGLER_WANDB_GROUP` 和逗号分隔的 `STRAGGLER_WANDB_TAGS` 覆盖展示属性。
+exporter 不复用训练侧 `WANDB_RUN_ID`，而是按 `JOB_ID` 生成稳定的独立 run ID，重启后
+从日志目录的 `.wandb-exporter-state.json` 断点续传。
+
+实时输出包括 iteration timing、NodeAlert、slowdown/diagnostic、设备退化、传播摘要、
+Analyzer 状态和新生成的 PNG。事件详情保存在最近 1000 行的 W&B Table 中。
+`straggler_raw_metric` 不逐条调用 `wandb.log()`；完整 `analyzer.log`、suppressed JSONL
+和图表在 auto-debug 停止及 exporter 正常退出时作为 Artifact 版本上传。因此 W&B
+项目应使用受控权限，上传内容保留 hostname、host_ip 和原始日志。
+
+也可绕过启动脚本手动运行：
+
+```bash
+megatron-straggler-wandb-export \
+  --analyzer-log /path/to/analyzer.log \
+  --job-id "$JOB_ID" \
+  --chart-dir /path/to/straggler-charts
+```
+
 ## 性能与失效边界
 
 - Python hook 将观测准备、上下文进入/退出和观测收尾与原训练调用分开。
