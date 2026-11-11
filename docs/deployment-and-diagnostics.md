@@ -692,11 +692,15 @@ export WANDB_MODE=offline
 wandb sync /path/to/straggler-logs/JOB/TIMESTAMP/wandb/offline-run-*
 ```
 
-自托管实例使用 `WANDB_BASE_URL`。run 默认名为 `straggler-$JOB_ID`，project 未设置时
+自托管实例使用 `WANDB_BASE_URL`。run 默认名为 `straggler-$JOB_ID-<随机后缀>`，project 未设置时
 为 `straggler-observer`；可用 `STRAGGLER_WANDB_RUN_NAME`、
 `STRAGGLER_WANDB_GROUP` 和逗号分隔的 `STRAGGLER_WANDB_TAGS` 覆盖展示属性。
-exporter 不复用训练侧 `WANDB_RUN_ID`，而是按 `JOB_ID` 生成稳定的独立 run ID，重启后
-从日志目录的 `.wandb-exporter-state.json` 断点续传。
+每次启动 exporter 都生成随机独立 run ID，并设置 `resume=never`，即使 `JOB_ID` 相同
+也不会写入旧 run。自定义名称后也会添加随机后缀，方便在图例中区分。Group 默认仍为
+`JOB_ID`，仅用于分组，不合并数据。Artifact 名称同样按独立 run ID 隔离。
+`.wandb-exporter-state.json` 仅记录本次运行的游标用于诊断；重启不复用旧游标，
+而是将当前日志从开头读取到新 run。不同日志目录的 exporter 使用各自 PID 文件，
+不会因为 `JOB_ID` 相同而互相跳过启动。同一日志目录仍只启动一个 exporter。
 
 实时输出包括 iteration timing、NodeAlert、slowdown/diagnostic、设备退化、传播摘要、
 Analyzer 状态和新生成的 PNG。事件详情保存在最近 1000 行的 W&B Table 中。

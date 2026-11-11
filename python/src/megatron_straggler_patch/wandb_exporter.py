@@ -8,7 +8,6 @@ only started with Python 3.10+ and an explicitly installed W&B SDK.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import math
 import os
@@ -16,6 +15,7 @@ import re
 import signal
 import sys
 import time
+import uuid
 from collections import deque
 from pathlib import Path
 from typing import Any, Deque, Dict, List, Mapping, Optional, Sequence, Set
@@ -52,12 +52,6 @@ AFFECTED_RANK_COLUMNS = [
 
 def _json_report(event: str, **fields: Any) -> None:
     print(json.dumps({"schema_version": 1, "event": event, **fields}, sort_keys=True), file=sys.stderr, flush=True)
-
-
-def stable_run_id(job_id: str) -> str:
-    """Return a W&B-safe, deterministic observer run id for one training job."""
-
-    return "so-" + hashlib.sha256(job_id.encode("utf-8", "replace")).hexdigest()[:20]
 
 
 def metric_component(value: Any) -> str:
@@ -125,23 +119,12 @@ class ExportState:
         self.inode: Optional[int] = None
         self.offset = 0
         self.uploaded_charts: Set[str] = set()
-
-    def load(self) -> None:
-        try:
-            value = json.loads(self.path.read_text(encoding="utf-8"))
-            self.device = int(value["device"]) if value.get("device") is not None else None
-            self.inode = int(value["inode"]) if value.get("inode") is not None else None
-            self.offset = max(0, int(value.get("offset", 0)))
-            self.uploaded_charts = {str(item) for item in value.get("uploaded_charts", [])}
-        except (OSError, TypeError, ValueError, KeyError):
-            self.device = None
-            self.inode = None
-            self.offset = 0
-            self.uploaded_charts = set()
+        self.run_id: Optional[str] = None
 
     def save(self) -> None:
         value = {
             "schema_version": 1,
+            "run_id": self.run_id,
             "device": self.device,
             "inode": self.inode,
             "offset": self.offset,
@@ -175,10 +158,13 @@ class WandbExporter:
         self.wandb = wandb
         self.analyzer_log = analyzer_log
         self.job_id = job_id
+        self.run_id = "so-" + uuid.uuid4().hex
         self.chart_dir = chart_dir
         self.suppressed_log = suppressed_log
         self.state = ExportState(state_file or analyzer_log.parent / ".wandb-exporter-state.json")
-        self.state.load()
+        # Each exporter invocation owns a new W&B run. Never carry an old
+        # run's read offset or uploaded-image set into the new run.
+        self.state.run_id = self.run_id
         self.analyzer_pid = analyzer_pid
         self.poll_interval = max(0.05, poll_interval)
         self.table_flush_seconds = max(0.1, table_flush_seconds)
@@ -199,15 +185,16 @@ class WandbExporter:
         project = os.environ.get("WANDB_PROJECT") or "straggler-observer"
         entity = os.environ.get("WANDB_ENTITY") or None
         run_name = os.environ.get("STRAGGLER_WANDB_RUN_NAME") or f"straggler-{self.job_id}"
+        run_name = f"{run_name}-{self.run_id[-8:]}"
         group = os.environ.get("STRAGGLER_WANDB_GROUP") or self.job_id
         tags = [item.strip() for item in os.environ.get("STRAGGLER_WANDB_TAGS", "").split(",") if item.strip()]
         kwargs: Dict[str, Any] = {
             "project": project,
-            "id": stable_run_id(self.job_id),
+            "id": self.run_id,
             "name": run_name,
             "group": group,
             "job_type": "straggler-observer",
-            "resume": "allow",
+            "resume": "never",
             "tags": tags,
             "dir": str(self.analyzer_log.parent),
             "config": {
@@ -536,7 +523,7 @@ class WandbExporter:
     def log_artifact(self, reason: str) -> None:
         try:
             artifact = self.wandb.Artifact(
-                name=f"straggler-observer-{stable_run_id(self.job_id)}",
+                name=f"straggler-observer-{self.run_id}",
                 type="straggler-observer-log",
                 metadata={"job_id": self.job_id, "reason": reason},
             )
@@ -599,7 +586,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--job-id", required=True)
     parser.add_argument("--chart-dir", type=Path)
     parser.add_argument("--suppressed-log", type=Path)
-    parser.add_argument("--state-file", type=Path)
+    parser.add_argument("--state-file", type=Path, help="Diagnostic cursor file; never reused across exporter starts")
     parser.add_argument("--analyzer-pid", type=int)
     parser.add_argument("--poll-interval", type=float, default=1.0)
     parser.add_argument("--table-flush-seconds", type=float, default=10.0)
@@ -644,7 +631,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "straggler_wandb_exporter_started",
         job_id=args.job_id,
         analyzer_log=str(args.analyzer_log),
-        run_id=stable_run_id(args.job_id),
+        run_id=exporter.run_id,
         mode=os.environ.get("WANDB_MODE", "online"),
     )
     exporter.run_forever()

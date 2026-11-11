@@ -33,8 +33,7 @@ straggler_start_wandb_exporter() {
     local chart_dir=$5
     local suppressed_log=${6:-}
     local python_bin=${STRAGGLER_WANDB_PYTHON:-${PYTHON_BIN:-python3}}
-    local safe_job=${job_id//[^a-zA-Z0-9_.-]/_}
-    local pid_file=${STRAGGLER_WANDB_PID_FILE:-/tmp/straggler-wandb-${safe_job}.pid}
+    local pid_file=${STRAGGLER_WANDB_PID_FILE:-$(dirname -- "$analyzer_log")/wandb-exporter.pid}
     local exporter_log=${STRAGGLER_WANDB_LOG:-$(dirname -- "$analyzer_log")/wandb-exporter.log}
     local python_path="$observer_root/python/src${PYTHONPATH:+:$PYTHONPATH}"
     local -a args=(

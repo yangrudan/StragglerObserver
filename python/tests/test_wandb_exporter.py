@@ -16,7 +16,6 @@ from megatron_straggler_patch.wandb_exporter import (
     event_kind,
     main,
     parse_json_line,
-    stable_run_id,
 )
 
 
@@ -102,13 +101,40 @@ class WandbExporterTests(unittest.TestCase):
                 max_table_rows=3,
             )
 
-    def test_run_is_independent_and_deterministic(self):
+    def test_run_is_independent_and_never_resumes(self):
         self.assertEqual(self.wandb.init_kwargs["project"], "observer-test")
-        self.assertEqual(self.wandb.init_kwargs["id"], stable_run_id("job/42"))
+        self.assertEqual(self.wandb.init_kwargs["id"], self.exporter.run_id)
         self.assertNotEqual(self.wandb.init_kwargs["id"], "training-run")
-        self.assertEqual(self.wandb.init_kwargs["resume"], "allow")
+        self.assertEqual(self.wandb.init_kwargs["resume"], "never")
         self.assertEqual(self.wandb.init_kwargs["job_type"], "straggler-observer")
         self.assertTrue(any(args == ("iteration/*",) for args, _ in self.exporter.run.metric_definitions))
+
+    def test_same_job_and_log_restart_gets_new_run_and_replays_log(self):
+        self.log.write_text(
+            json.dumps(
+                {
+                    "event": "straggler_iteration_timing",
+                    "job_id": "job/42",
+                    "iteration_id": 5,
+                    "actual_iteration_ms": 12,
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        self.exporter._process_new_lines()
+        self.assertGreater(self.exporter.state.offset, 0)
+        other_sdk = FakeWandb()
+        restarted = WandbExporter(other_sdk, self.log, "job/42", self.root, state_file=self.root / "state.json")
+        self.assertNotEqual(self.exporter.run_id, restarted.run_id)
+        self.assertNotEqual(self.exporter.run.kwargs["name"], restarted.run.kwargs["name"])
+        self.assertEqual(restarted.state.offset, 0)
+        self.assertEqual(restarted.state.uploaded_charts, set())
+        self.assertEqual(restarted._process_new_lines(), 1)
+        self.assertEqual(restarted.run.logs[-1]["observer/iteration_id"], 5)
+        self.exporter.log_artifact("test")
+        restarted.log_artifact("test")
+        self.assertNotEqual(self.exporter.run.artifacts[-1][0].name, restarted.run.artifacts[-1][0].name)
 
     def test_mixed_log_parser_and_legacy_node_alert_detection(self):
         self.assertEqual(parse_json_line('prefix {"event":"ok"}\n'), {"event": "ok"})

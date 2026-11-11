@@ -198,7 +198,10 @@ enable iteration timing with an 80% overrun threshold when no timing configurati
 When enabled, the exporter itself requires Python 3.10+ and a preinstalled W&B SDK; the installer
 never downloads packages at job startup. It tails `analyzer.log` from a separate process and uploads
 iteration metrics, alerts, analyzer health, recent-event tables, and chart images to one independent
-run per `JOB_ID`. Raw metric lines are not logged individually; the analyzer log, suppressed-anomaly
+run per exporter invocation, with a random ID and `resume=never` even when `JOB_ID` is reused.
+Display names have a random suffix and Artifacts are isolated by run ID. Restarting an exporter
+replays the current log from the beginning into a new run. PID files are scoped to the log directory.
+Raw metric lines are not logged individually; the analyzer log, suppressed-anomaly
 JSONL, and PNGs are attached as an Artifact after auto-debug capture stops and on graceful exporter
 shutdown. Missing dependencies, authentication, or network access only stop the exporter and are
 reported in `wandb-exporter.log`.
