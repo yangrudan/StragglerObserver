@@ -4,6 +4,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from collections import namedtuple
+from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
@@ -296,6 +298,24 @@ class WandbExporterTests(unittest.TestCase):
         self.assertEqual(result.stdout.strip(), "ok")
         self.assertIn("requires Python >=3.10", result.stderr)
 
+    def test_cli_rejects_unsupported_python_before_initializing_wandb(self):
+        version_info = namedtuple("VersionInfo", "major minor micro releaselevel serial")
+        for minor in (8, 9):
+            with self.subTest(python="3.%d" % minor):
+                fake = FakeWandb()
+                stderr = StringIO()
+                with patch.dict(sys.modules, {"wandb": fake}), patch(
+                    "megatron_straggler_patch.wandb_exporter.sys.version_info",
+                    version_info(3, minor, 0, "final", 0),
+                ), patch("sys.stderr", stderr):
+                    result = main(["--analyzer-log", str(self.log), "--job-id", "job/42"])
+                self.assertEqual(result, 2)
+                self.assertIsNone(fake.init_kwargs)
+                report = json.loads(stderr.getvalue())
+                self.assertEqual(report["reason"], "python_too_old")
+                self.assertEqual(report["actual"], "3.%d" % minor)
+
+    @unittest.skipIf(sys.version_info < (3, 10), "W&B CLI requires Python >=3.10")
     def test_cli_main_finishes_offline_run_when_analyzer_is_gone(self):
         event = {
             "event": "straggler_iteration_timing",
