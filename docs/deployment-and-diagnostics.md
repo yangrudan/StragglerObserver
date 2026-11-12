@@ -644,8 +644,8 @@ python -m pip install 'wandb==0.25.0' './python[wandb-workspace]'
 
 布局按以下顺序展示，并关闭自动生成面板，避免内部指标重新铺满首页：
 
-- **训练概览**：置顶展开，显示实际/基线耗时、变慢百分比/阈值、超阈值状态；横轴为训练 iteration。
-- **受影响 rank**：展开，显示最近 1000 条 rank 观测表（含主机、region、耗时和 ratio）及已有前向耗时 PNG。
+- **训练概览**：置顶展开，显示实际/基线耗时、变慢百分比/阈值、超阈值状态和慢迭代诊断选中的 rank 数；横轴为训练 iteration。
+- **受影响 rank**：展开，显示最近 1000 条 rank 观测表、按 rank 绘制的前向/本地计算自身历史倍率，以及已有前向耗时 PNG。
 - **Analyzer 诊断**：默认折叠，显示常用接收、排队、错误、内存指标及完整事件表。
 
 `analyzer/*` 与 `debug/*` 仍上传，但禁止自动生成面板。诊断区域保留常用的七张图，
@@ -653,9 +653,32 @@ python -m pip install 'wandb==0.25.0' './python[wandb-workspace]'
 负值表示比基线快。受影响 rank 表只含异常观测，不是全部正常 rank 的连续采样。
 没有告警或 PNG 时对应区域可以为空；图表生成仍受现有 Analyzer 通知配置影响。
 
+专用表直接展示 `self_baseline_ratio`、`ratio`、PP/EP、`cohort_received`、
+`self_high_confidence`、`analysis_mode` 和 `attribution_role`。`ratio` 是 peer/cohort 倍率；
+比较组只有一个 rank 时恒为 1，此时重点看相对自身历史的 `self_baseline_ratio`。
+例如 `9.7` 表示 Analyzer 分析值约为该调用点正常历史的 9.7 倍；单位工作量模式下
+该倍率比较的是归一化耗时，不是直接比较原始毫秒。缺少历史时留空，不伪造基线。
+
+`affected_ranks/rank_<N>/<region>/self_baseline_ratio` 与 `elapsed_ms` 来自慢迭代的候选，
+由专用面板按正则合并为图，不自动展开为数百个面板。无需配置钉钉或生成 PNG 即可查看。
+这些曲线只有候选采样点，不覆盖全部正常 rank；无点不能当作正常或恢复证据。
+最多保留 256 条 rank/region 序列以限制指标基数，达到上限时记录
+`diagnosis/rank_series_limit_reached=1`；表格仍继续记录候选。
+`diagnosis/*` 的 rank 数仅统计选中的候选，并非全作业故障数；自身历史确认也不等于根因确认。
+
 启用 W&B 的启动脚本在未提供任何 iteration timing 配置时，自动启用基线学习，
 默认阈值为比基线慢 80%，保留显式配置。旧 run 缺少的百分比和专用 rank 表不能
-仅凭布局生成，需要使用更新后的 exporter 运行；旧事件仍可在诊断区域的事件表查看。
+仅凭布局生成；可用更新后的 exporter 重新导入已有日志到独立新 run，无需重跑训练：
+
+```bash
+megatron-straggler-wandb-export \
+  --analyzer-log '/path/to/analyzer (23).log' \
+  --job-id jb-aitrain-164138959603522176 --once
+```
+
+沿用 `WANDB_API_KEY`、`WANDB_BASE_URL`、`WANDB_ENTITY`、`WANDB_PROJECT` 环境变量。
+`--once` 读取当前完整日志后刷新 Table/Artifact 并退出；未提供的 PNG 不会凭空生成。
+更新布局后重新执行 Workspace 创建命令并打开新链接，旧自动分组视图不会自动改版。
 
 可先预览布局而不联网：
 

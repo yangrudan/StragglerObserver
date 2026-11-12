@@ -44,10 +44,20 @@ AFFECTED_RANK_COLUMNS = [
     "host_ip",
     "region",
     "elapsed_ms",
+    "self_baseline_ratio",
     "ratio",
+    "pp_rank",
+    "ep_rank",
+    "cohort_received",
+    "self_high_confidence",
+    "analysis_mode",
+    "attribution_role",
     "event",
     "attribution_scope",
 ]
+
+DIRECT_COMPUTE_REGIONS = {"mlp_compute", "local_expert_compute", "attention_core_compute"}
+MAX_RANK_SERIES = 256
 
 
 def _json_report(event: str, **fields: Any) -> None:
@@ -178,6 +188,7 @@ class WandbExporter:
         self.events_exported = 0
         self.events_skipped_other_job = 0
         self.log_failures = 0
+        self._rank_series: Set[str] = set()
         self.run = self._init_run()
         self._define_metrics()
 
@@ -212,6 +223,9 @@ class WandbExporter:
             self.run.define_metric("observer/iteration_id", hidden=True)
             self.run.define_metric("analyzer/*", hidden=True)
             self.run.define_metric("debug/*", hidden=True)
+            # Per-rank curves are selected by the curated workspace's regex
+            # panels; do not create hundreds of individual automatic panels.
+            self.run.define_metric("affected_ranks/*", hidden=True)
             for pattern in (
                 "iteration/*",
                 "alerts/*",
@@ -220,8 +234,10 @@ class WandbExporter:
                 "propagation/*",
                 "debug/*",
                 "charts/*",
+                "diagnosis/*",
             ):
                 self.run.define_metric(pattern, step_metric="observer/iteration_id")
+            self.run.define_metric("affected_ranks/*", step_metric="observer/iteration_id", hidden=True)
         except Exception as error:  # W&B failures must never affect the analyzer.
             self.log_failures += 1
             _json_report("straggler_wandb_define_metric_failed", reason=type(error).__name__)
@@ -292,12 +308,55 @@ class WandbExporter:
                 str(payload.get("host_ip", "")),
                 str(payload.get("region", "")),
                 _finite_number(payload.get("elapsed_ms")),
+                _finite_number(payload.get("self_baseline_ratio")),
                 _finite_number(payload.get("ratio")),
+                _integer(payload.get("pp_rank")),
+                _integer(payload.get("ep_rank")),
+                _finite_number(payload.get("cohort_received")),
+                payload.get("self_high_confidence"),
+                str(payload.get("analysis_mode", "")),
+                str(payload.get("attribution_role", payload.get("primary_role", "affected_rank"))),
                 kind,
                 str(payload.get("attribution_scope", "")),
             ]
         )
         self.table_dirty = True
+
+    def _candidate_metrics(self, candidates: List[Mapping[str, Any]]) -> Dict[str, Any]:
+        """Expose self-history evidence separately from singleton peer ratios.
+
+        These are selected diagnostic candidates, not all ranks or proven
+        fault sources. Missing iterations remain gaps, never synthetic zeros.
+        """
+        metrics: Dict[str, Any] = {
+            "diagnosis/candidate_rank_count": len(
+                {_integer(item.get("global_rank")) for item in candidates if _integer(item.get("global_rank")) >= 0}
+            ),
+            "diagnosis/candidate_host_count": len({item["hostname"] for item in candidates if item.get("hostname")}),
+            "diagnosis/self_history_confirmed_rank_count": len(
+                {
+                    _integer(item.get("global_rank"))
+                    for item in candidates
+                    if item.get("self_high_confidence") and _integer(item.get("global_rank")) >= 0
+                }
+            ),
+        }
+        for candidate in candidates:
+            rank = _integer(candidate.get("global_rank"))
+            region = candidate.get("region")
+            if rank < 0 or region not in DIRECT_COMPUTE_REGIONS | {"forward_callback_span"}:
+                continue
+            prefix = f"affected_ranks/rank_{rank}/{region}"
+            if prefix not in self._rank_series and len(self._rank_series) >= MAX_RANK_SERIES:
+                metrics["diagnosis/rank_series_limit_reached"] = 1
+                continue
+            self._rank_series.add(prefix)
+            for field in ("self_baseline_ratio", "elapsed_ms"):
+                number = _finite_number(candidate.get(field))
+                if number is not None:
+                    key = f"{prefix}/{field}"
+                    metrics[key] = max(metrics.get(key, number), number)
+        return metrics
 
     def _update_config(self, payload: Mapping[str, Any]) -> None:
         values = {
@@ -374,6 +433,11 @@ class WandbExporter:
             return
 
         if kind in {"straggler_iteration_slowdown", "straggler_iteration_diagnostic"}:
+            candidates = (
+                [item for item in payload.get("candidates", []) if isinstance(item, Mapping)]
+                if isinstance(payload.get("candidates"), list)
+                else []
+            )
             prefix = "slowdown/confirmed" if kind.endswith("slowdown") else "slowdown/diagnostic"
             metrics = {
                 f"{prefix}/count": 1.0,
@@ -384,9 +448,10 @@ class WandbExporter:
                 f"{prefix}/impact_confidence_candidates": _finite_number(payload.get("impact_confidence_candidates")),
                 f"{prefix}/max_explanation_ratio": _finite_number(payload.get("max_candidate_explanation_ratio")),
             }
+            metrics.update(self._candidate_metrics(candidates))
             self._log({key: value for key, value in metrics.items() if value is not None}, iteration_id)
             self._append_event_row(kind, payload)
-            for candidate in payload.get("candidates", []) if isinstance(payload.get("candidates"), list) else []:
+            for candidate in candidates:
                 if isinstance(candidate, Mapping):
                     combined = dict(candidate)
                     combined.setdefault("job_id", self.job_id)
@@ -550,13 +615,13 @@ class WandbExporter:
         except PermissionError:
             return True
 
-    def run_forever(self) -> None:
+    def run_forever(self, once: bool = False) -> None:
         try:
             while not self.stop_requested:
                 self._process_new_lines()
                 self._scan_charts()
                 self.flush_table()
-                if not self._analyzer_alive():
+                if once or not self._analyzer_alive():
                     self._process_new_lines()
                     break
                 time.sleep(self.poll_interval)
@@ -591,11 +656,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--poll-interval", type=float, default=1.0)
     parser.add_argument("--table-flush-seconds", type=float, default=10.0)
     parser.add_argument("--max-table-rows", type=int, default=1000)
+    parser.add_argument("--once", action="store_true", help="Import an existing log into a new run, then exit")
     return parser
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.once and not args.analyzer_log.is_file():
+        parser.error("--once requires an existing --analyzer-log file")
     if sys.version_info < (3, 10):
         _json_report(
             "straggler_wandb_unavailable",
@@ -634,7 +703,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         run_id=exporter.run_id,
         mode=os.environ.get("WANDB_MODE", "online"),
     )
-    exporter.run_forever()
+    exporter.run_forever(once=args.once)
     return 0
 
 

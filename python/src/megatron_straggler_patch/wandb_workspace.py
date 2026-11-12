@@ -42,6 +42,13 @@ def workspace_spec() -> dict:
                         "y": ["iteration/slow"],
                         "unit": "超阈值状态",
                     },
+                    {
+                        "kind": "line",
+                        "title": "慢迭代诊断选中的受影响 rank 数（非全量扫描）",
+                        "x": iteration,
+                        "y": ["diagnosis/candidate_rank_count", "diagnosis/self_history_confirmed_rank_count"],
+                        "unit": "候选 rank 数",
+                    },
                 ],
             },
             {
@@ -49,7 +56,23 @@ def workspace_spec() -> dict:
                 "is_open": True,
                 "panels": [
                     {"kind": "table", "key": "affected_ranks/recent"},
-                    {"kind": "media", "title": "各 rank 前向耗时与历史基线对比", "key": "charts/forward_timing"},
+                    {
+                        "kind": "line",
+                        "title": "哪些 rank 前向变慢：相对自身历史倍率",
+                        "x": iteration,
+                        "y": [],
+                        "unit": "自身历史倍率（1 为基线）",
+                        "metric_regex": r"^affected_ranks/rank_[0-9]+/forward_callback_span/self_baseline_ratio$",
+                    },
+                    {
+                        "kind": "line",
+                        "title": "哪些 rank 本地计算变慢：相对自身历史倍率",
+                        "x": iteration,
+                        "y": [],
+                        "unit": "自身历史倍率（按 Analyzer 分析单位）",
+                        "metric_regex": r"^affected_ranks/rank_[0-9]+/(mlp_compute|local_expert_compute|attention_core_compute)/self_baseline_ratio$",
+                    },
+                    {"kind": "media", "title": "各 rank 前向耗时与历史基线对比（已有 PNG）", "key": "charts/forward_timing"},
                 ],
             },
             {
@@ -78,9 +101,11 @@ def build_workspace(ws: Any, wr: Any, entity: str, project: str, name: Optional[
     sections = []
     for section in spec["sections"]:
         panels = []
-        for index, panel in enumerate(section["panels"]):
+        row = column = 0
+        for panel in section["panels"]:
             # Two columns; tables and images get the full width and their own row.
             if panel["kind"] == "line":
+                extra = {"metric_regex": panel["metric_regex"]} if panel.get("metric_regex") else {}
                 panels.append(
                     wr.LinePlot(
                         title=panel["title"],
@@ -88,24 +113,38 @@ def build_workspace(ws: Any, wr: Any, entity: str, project: str, name: Optional[
                         y=panel["y"],
                         title_x="训练 iteration" if panel["x"] != "Step" else "Exporter 记录次数",
                         title_y=panel["unit"],
-                        layout=wr.Layout(x=(index % 2) * 12, y=(index // 2) * 6, w=12, h=6),
+                        layout=wr.Layout(x=column * 12, y=row * 6, w=12, h=6),
+                        aggregate=False,
+                        **extra,
                     )
                 )
+                column += 1
+                if column == 2:
+                    row += 1
+                    column = 0
             elif panel["kind"] == "table":
+                if column:
+                    row += 1
+                    column = 0
                 panels.append(
                     wr.WeavePanelSummaryTable(
                         table_name=panel["key"],
-                        layout=wr.Layout(x=0, y=index * 6, w=24, h=6),
+                        layout=wr.Layout(x=0, y=row * 6, w=24, h=6),
                     )
                 )
+                row += 1
             else:
+                if column:
+                    row += 1
+                    column = 0
                 panels.append(
                     wr.MediaBrowser(
                         title=panel["title"],
                         media_keys=[panel["key"]],
-                        layout=wr.Layout(x=0, y=index * 6, w=24, h=6),
+                        layout=wr.Layout(x=0, y=row * 6, w=24, h=6),
                     )
                 )
+                row += 1
         sections.append(
             ws.Section(
                 name=section["name"],

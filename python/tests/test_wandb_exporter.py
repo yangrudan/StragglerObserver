@@ -296,6 +296,82 @@ class WandbExporterTests(unittest.TestCase):
         self.assertEqual(propagation["propagation/max_ratio"], 0.75)
         self.assertTrue(any(row[1].endswith("/candidate") for row in self.exporter.event_rows))
 
+    def test_singleton_peer_ratio_does_not_hide_self_history_evidence(self):
+        self.exporter.process_payload(
+            {
+                "event": "straggler_iteration_slowdown",
+                "job_id": "job/42",
+                "iteration_id": 91,
+                "candidates": [
+                    {
+                        "global_rank": 28,
+                        "pp_rank": 3,
+                        "hostname": "node-pp3",
+                        "region": "forward_callback_span",
+                        "ratio": 1.0,
+                        "self_baseline_ratio": 9.719,
+                        "elapsed_ms": 767.972,
+                        "self_high_confidence": True,
+                        "cohort_received": 1,
+                        "analysis_mode": "elapsed_ms",
+                        "attribution_role": "forward_path_affected",
+                    },
+                    {
+                        "global_rank": 26,
+                        "pp_rank": 3,
+                        "hostname": "node-pp3",
+                        "region": "local_expert_compute",
+                        "ratio": 1.0,
+                        "self_baseline_ratio": 8.221,
+                        "elapsed_ms": 93.151,
+                        "self_high_confidence": True,
+                        "cohort_received": 1,
+                        "analysis_mode": "elapsed_ms_per_work_unit",
+                        "attribution_role": "forward_path_affected",
+                    },
+                ],
+            }
+        )
+        metrics = self.exporter.run.logs[-1]
+        self.assertEqual(metrics["affected_ranks/rank_28/forward_callback_span/self_baseline_ratio"], 9.719)
+        self.assertEqual(metrics["affected_ranks/rank_26/local_expert_compute/self_baseline_ratio"], 8.221)
+        self.assertEqual(metrics["diagnosis/candidate_rank_count"], 2)
+        self.assertEqual(metrics["diagnosis/self_history_confirmed_rank_count"], 2)
+        self.assertEqual(metrics["diagnosis/candidate_host_count"], 1)
+        self.assertEqual(metrics["observer/iteration_id"], 91)
+        self.exporter.flush_table(force=True)
+        table = self.exporter.run.logs[-1]["affected_ranks/recent"]
+        row = dict(zip(table.columns, table.data[-1]))
+        self.assertEqual(row["ratio"], 1)
+        self.assertEqual(row["self_baseline_ratio"], 8.221)
+        self.assertEqual(row["pp_rank"], 3)
+        self.assertEqual(row["analysis_mode"], "elapsed_ms_per_work_unit")
+
+    @unittest.skipIf(sys.version_info < (3, 10), "W&B CLI requires Python >=3.10")
+    def test_once_replays_existing_log_and_exits_without_analyzer_pid(self):
+        self.log.write_text(
+            json.dumps(
+                {
+                    "event": "straggler_iteration_diagnostic",
+                    "job_id": "job/42",
+                    "iteration_id": 87,
+                    "candidates": [
+                        {"global_rank": 28, "region": "forward_callback_span", "self_baseline_ratio": 10.2}
+                    ],
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        fake = FakeWandb()
+        with patch.dict(sys.modules, {"wandb": fake}), patch(
+            "megatron_straggler_patch.wandb_exporter.time.sleep", side_effect=AssertionError("must exit")
+        ), patch("megatron_straggler_patch.wandb_exporter.signal.signal"):
+            self.assertEqual(main(["--analyzer-log", str(self.log), "--job-id", "job/42", "--once"]), 0)
+        self.assertTrue(fake.run.finished)
+        self.assertEqual(fake.run.logs[0]["observer/iteration_id"], 87)
+        self.assertEqual(fake.run.logs[0]["affected_ranks/rank_28/forward_callback_span/self_baseline_ratio"], 10.2)
+
     def test_tail_state_handles_partial_lines_and_replacement(self):
         first = {
             "event": "straggler_iteration_timing",

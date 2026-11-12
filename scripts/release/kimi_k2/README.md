@@ -195,6 +195,12 @@ install `./python[wandb-workspace]` in a logged-in Python 3.10+ environment, the
 Open the printed workspace URL; the command creates a new view and preserves existing views.
 New runs include slowdown percentages and a dedicated affected-rank table. W&B-enabled launchers
 enable iteration timing with an 80% overrun threshold when no timing configuration was supplied.
+The table includes self-history ratios, peer ratios, PP/EP coordinates and evidence roles.
+Dedicated per-rank forward/local-compute curves show self-history evidence even for singleton
+cohorts whose peer ratio is always 1, without requiring DingTalk or PNG generation.
+Use `megatron-straggler-wandb-export --analyzer-log <log> --job-id <job> --once` to import
+an existing log into a new run and exit. Recreate the curated workspace and open its printed URL
+to see new panels; an old automatic view is not changed by updating the exporter.
 When enabled, the exporter itself requires Python 3.10+ and a preinstalled W&B SDK; the installer
 never downloads packages at job startup. It tails `analyzer.log` from a separate process and uploads
 iteration metrics, alerts, analyzer health, recent-event tables, and chart images to one independent
