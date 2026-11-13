@@ -258,12 +258,6 @@ def setup(config):
     if len(matches) != 1:
         raise RuntimeError("expected one webhook assignment in installer")
     lines[matches[0]] = 'export STRAGGLER_DINGTALK_WEBHOOK=""'
-    # Test-only CLI settings absent from the production installer are added
-    # exclusively to this isolated copy; the source installer stays unchanged.
-    if config.get("correlation_wait_ms") is not None:
-        marker = "    _straggler_analyzer_args=("
-        index = lines.index(marker)
-        lines.insert(index + 1, '      --iteration-correlation-wait-ms "%d"' % config["correlation_wait_ms"])
     installer = release / "scripts/install-straggler-observer.sh"
     installer.write_text("\n".join(lines) + "\n")
     shutil.copy2(source.parent / "source_kimi_k2_straggler.sh", installer.parent)
@@ -291,6 +285,10 @@ def setup(config):
         env["STRAGGLER_DEBUG_RECORDS"] = config["debug_records"]
     if config.get("window_timeout_ms") is not None:
         env["STRAGGLER_WINDOW_TIMEOUT_MS"] = str(config["window_timeout_ms"])
+    if config.get("correlation_wait_ms") is not None:
+        env["STRAGGLER_ITERATION_CORRELATION_WAIT_MS"] = str(config["correlation_wait_ms"])
+    if config.get("max_iteration_states") is not None:
+        env["STRAGGLER_MAX_ITERATION_STATES"] = str(config["max_iteration_states"])
     # Deliberately leave PP/EP seeds at their production fallback 1: runtime
     # records must expand capacity and derive the actual 40-rank cohorts.
     with (output / "installer.log").open("w") as log:
@@ -300,10 +298,16 @@ def setup(config):
     config["batch_size"] = int(installed_env.get("STRAGGLER_BATCH_SIZE", 64))
     config["max_frame_bytes"] = int(installed_env.get("STRAGGLER_MAX_FRAME_BYTES", 65536))
     pids = {kind: int(Path("/tmp/straggler-%s-%s.pid" % (kind, config["job_id"])).read_text()) for kind in ("analyzer", "agent")}
+    command_lines = {name: Path("/proc/%d/cmdline" % pid).read_bytes().decode().split("\0")[:-1] for name, pid in pids.items()}
+    analyzer_args = command_lines["analyzer"]
+    config["analysis_drain_seconds"] = max(7, math.ceil(max(
+        int(analyzer_args[analyzer_args.index(flag) + 1])
+        for flag in ("--window-timeout-ms", "--iteration-correlation-wait-ms")
+    ) / 1000) + 2)
     dump(output / "effective-config.json", dict(
         installer_sha256=hash_file(source),
         binary_sha256={name: hash_file(release / "rust" / name) for name in ("straggler-analyzer", "straggler-node-agent")},
-        command_lines={name: Path("/proc/%d/cmdline" % pid).read_bytes().decode().split("\0")[:-1] for name, pid in pids.items()},
+        command_lines=command_lines,
         process_limits={name: Path("/proc/%d/limits" % pid).read_text() for name, pid in pids.items()},
         environment={name: value for name, value in installed_env.items() if name.startswith(("MCORE_STRAGGLER_", "STRAGGLER_")) and "WEBHOOK" not in name},
         test_changes=["webhook disabled in isolated installer copy", "W&B disabled", "isolated virtualenv, paths, localhost and free port"],
@@ -415,9 +419,9 @@ def run(args):
                 time.sleep(1)
         if any(proc.returncode != 0 for proc in processes):
             raise RuntimeError("load generator failed; inspect worker logs")
-        # Let the 200ms cohort ticker, 5s correlation wait and 5s stats settle.
+        # Let actual cohort/correlation waits settle before collecting the report.
         with (output / "resources.jsonl").open("a") as resource_log:
-            for _ in range(7):
+            for _ in range(config["analysis_drain_seconds"]):
                 time.sleep(1)
                 now = time.monotonic()
                 sample = dict(elapsed_s=now - began, processes={})

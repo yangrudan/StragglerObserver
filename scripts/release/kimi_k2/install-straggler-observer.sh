@@ -169,8 +169,8 @@ print(json.dumps({"event": "straggler_pth_ready", "injection": "pth", "python": 
 
 export MCORE_STRAGGLER_ITERATION_OVERRUN_RATIO="${MCORE_STRAGGLER_ITERATION_OVERRUN_RATIO:-0.2}"
 export MCORE_STRAGGLER_ITERATION_WARMUP="${MCORE_STRAGGLER_ITERATION_WARMUP:-5}"
-export STRAGGLER_DEBUG_RECORDS="${STRAGGLER_DEBUG_RECORDS:-auto}"
-export MCORE_STRAGGLER_STATS_EVERY_WINDOWS="${MCORE_STRAGGLER_STATS_EVERY_WINDOWS:-0}"
+export STRAGGLER_DEBUG_RECORDS="${STRAGGLER_DEBUG_RECORDS:-0}"
+export MCORE_STRAGGLER_STATS_EVERY_WINDOWS="${MCORE_STRAGGLER_STATS_EVERY_WINDOWS:-10}"
 
 export STRAGGLER_DINGTALK_WEBHOOK=https://oapi.dingtalk.com/robot/send?access_token=a2462bdfae86e4dd0813650628296bf224fd2280869e3d9f82995d37a7d4f713
 
@@ -204,9 +204,11 @@ if (( _straggler_rank == 0 )); then
       --max-pending-cohorts "${STRAGGLER_MAX_PENDING_COHORTS:-0}"
       --max-finalized-tombstones "${STRAGGLER_MAX_FINALIZED_TOMBSTONES:-0}"
       --max-rank-histories "${STRAGGLER_MAX_RANK_HISTORIES:-0}"
+      --max-iteration-states "${STRAGGLER_MAX_ITERATION_STATES:-50000}"
       --expected-per-cohort "$_straggler_expected"
       --min-samples "$_straggler_min"
-      --window-timeout-ms "${STRAGGLER_WINDOW_TIMEOUT_MS:-5000}"
+      --window-timeout-ms "${STRAGGLER_WINDOW_TIMEOUT_MS:-60000}"
+      --iteration-correlation-wait-ms "${STRAGGLER_ITERATION_CORRELATION_WAIT_MS:-65000}"
       --ratio-threshold "${STRAGGLER_RATIO_THRESHOLD:-1.30}"
       --transfer-ratio-threshold "${STRAGGLER_TRANSFER_RATIO_THRESHOLD:-2.0}"
       --robust-z-threshold "${STRAGGLER_ROBUST_Z_THRESHOLD:-5.0}"
