@@ -156,7 +156,8 @@ torchrun --nnodes 1 train.py --untouched "two words"
 
     def test_install_passes_kimi_collection_defaults_and_environment_overrides(self):
         cases = [
-            ({}, ("60000", "65000", "50000", "10", "0")),
+            ({}, ("60000", "65000", "50000", "10", "auto")),
+            ({"STRAGGLER_DEBUG_RECORDS": "0"}, ("60000", "65000", "50000", "10", "0")),
             ({"STRAGGLER_WINDOW_TIMEOUT_MS": "12000",
               "STRAGGLER_ITERATION_CORRELATION_WAIT_MS": "15000",
               "STRAGGLER_MAX_ITERATION_STATES": "75000",

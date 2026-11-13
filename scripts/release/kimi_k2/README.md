@@ -170,7 +170,7 @@ prints the actual directory as `logs=...`. Useful overrides:
 - `STRAGGLER_WANDB_PYTHON` (optional Python 3.10+ interpreter with `wandb>=0.25,<0.32` installed)
 - `STRAGGLER_WANDB_RUN_NAME`, `STRAGGLER_WANDB_GROUP`, `STRAGGLER_WANDB_TAGS` (optional run display metadata)
 - `WANDB_PROJECT` (default `straggler-observer`), `WANDB_ENTITY`, `WANDB_API_KEY`, `WANDB_BASE_URL`, `WANDB_MODE`
-- `STRAGGLER_DEBUG_RECORDS` (`0`, `1`, or `auto`; default 0)
+- `STRAGGLER_DEBUG_RECORDS` (`0`, `1`, or `auto`; default auto)
 - `MCORE_STRAGGLER_STATS_EVERY_WINDOWS` (default 10; 0 disables periodic per-rank collection statistics)
 - `STRAGGLER_AUTO_DEBUG_BUFFER_BYTES` (default 67108864)
 - `STRAGGLER_AUTO_DEBUG_RECOVERY_ITERATIONS` (default 3)
@@ -197,8 +197,9 @@ export STRAGGLER_WINDOW_TIMEOUT_MS=5000
 export STRAGGLER_ITERATION_CORRELATION_WAIT_MS=15000
 ```
 
-Raw records are off by default; enable `STRAGGLER_DEBUG_RECORDS=auto` explicitly
-when collecting diagnostic evidence. Per-rank collection statistics are emitted
+Raw records use `STRAGGLER_DEBUG_RECORDS=auto` by default to capture diagnostic
+evidence on slow iterations; set `STRAGGLER_DEBUG_RECORDS=0` to disable them.
+Per-rank collection statistics are emitted
 every 10 windows by default so queue-full, Event-timeout and sink drops remain
 observable. At 25s per iteration this is approximately once every 250s per rank.
 
