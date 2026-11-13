@@ -1399,6 +1399,12 @@ mod tests {
             num_microbatches: node.num_microbatches,
             vp_stage: node.vp_stage,
             call_index: node.call_index,
+            self_bad: false,
+            self_streak: 0,
+            self_high_confidence: false,
+            cohort_received: 2,
+            role_tags: Vec::new(),
+            primary_role: "affected_rank",
         };
         let mut loss_candidate = candidate.clone();
         loss_candidate.hostname = "loss-host".into();
@@ -1501,6 +1507,12 @@ mod tests {
             num_microbatches: node.num_microbatches,
             vp_stage: node.vp_stage,
             call_index: node.call_index,
+            self_bad: false,
+            self_streak: 0,
+            self_high_confidence: false,
+            cohort_received: 2,
+            role_tags: Vec::new(),
+            primary_role: "affected_rank",
         };
         let alert = IterationSlowdownAlert {
             schema_version: 1,

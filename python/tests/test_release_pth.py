@@ -28,6 +28,8 @@ class TestReleasePth(unittest.TestCase):
         (cls.release / "python/src").symlink_to(cls.repo / "python/src", target_is_directory=True)
         shutil.copytree(cls.repo / "scripts/release/kimi_k2", cls.release / "scripts",
                         ignore=shutil.ignore_patterns("bin"))
+        (cls.release / "scripts/lib").mkdir()
+        shutil.copy2(cls.repo / "scripts/lib/wandb_exporter.sh", cls.release / "scripts/lib/wandb_exporter.sh")
         cls.environment = cls.root / "venv"
         venv.EnvBuilder(with_pip=False, symlinks=os.name != "nt").create(cls.environment)
         cls.python = cls.environment / "bin/python"
@@ -151,6 +153,83 @@ torchrun --nnodes 1 train.py --untouched "two words"
                 with contextlib.suppress(ProcessLookupError):
                     os.kill(int(pid_file.read_text()), signal.SIGTERM)
                 pid_file.unlink()
+
+    def test_install_passes_kimi_collection_defaults_and_environment_overrides(self):
+        cases = [
+            ({}, ("60000", "65000", "50000", "10", "0")),
+            ({"STRAGGLER_WINDOW_TIMEOUT_MS": "12000",
+              "STRAGGLER_ITERATION_CORRELATION_WAIT_MS": "15000",
+              "STRAGGLER_MAX_ITERATION_STATES": "75000",
+              "MCORE_STRAGGLER_STATS_EVERY_WINDOWS": "3",
+              "STRAGGLER_DEBUG_RECORDS": "auto"},
+             ("12000", "15000", "75000", "3", "auto")),
+        ]
+        for overrides, expected in cases:
+            with self.subTest(overrides=overrides), tempfile.TemporaryDirectory(dir=self.root) as directory:
+                root = Path(directory)
+                release = root / "release"
+                release.mkdir()
+                (release / "python").symlink_to(self.release / "python", target_is_directory=True)
+                shutil.copytree(self.repo / "scripts/release/kimi_k2", release / "scripts",
+                                ignore=shutil.ignore_patterns("bin"))
+                (release / "scripts/lib").mkdir()
+                shutil.copy2(self.repo / "scripts/lib/wandb_exporter.sh", release / "scripts/lib")
+                (release / "rust").mkdir()
+                for role in ("analyzer", "node-agent"):
+                    (release / "rust" / ("straggler-" + role)).write_text(
+                        f"#!{self.python}\n"
+                        "import json, os, socket, sys, time\nfrom pathlib import Path\n"
+                        f"role = {role!r}\n"
+                        "Path(os.environ['CAPTURE_DIR'], role + '.json').write_text(json.dumps({"
+                        "'args': sys.argv[1:], 'stats': os.environ['MCORE_STRAGGLER_STATS_EVERY_WINDOWS'],"
+                        "'debug': os.environ['STRAGGLER_DEBUG_RECORDS']}))\n"
+                        "if role == 'node-agent':\n"
+                        "    sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)\n"
+                        "    sock.bind(sys.argv[sys.argv.index('--socket-path') + 1])\n"
+                        "time.sleep(30)\n"
+                    )
+                job_id = root.name + "-options"
+                env = {
+                    **self.env, "STRAGGLER_OBSERVER_ROOT": str(release),
+                    "PYTHON_BIN": str(self.python), "RANK": "0", "NNODES": "4",
+                    "GPUS_PER_NODE": "8", "MASTER_ADDR": "127.0.0.1", "JOB_NAME": job_id,
+                    "MCORE_STRAGGLER_AGENT_SOCKET": str(root / "agent.sock"),
+                    "STRAGGLER_LOCAL_ROOT": str(root / "local"),
+                    "STRAGGLER_LOG_DIR": str(root / "logs"), "CAPTURE_DIR": str(root),
+                    "STRAGGLER_WANDB_ENABLED": "0", **overrides,
+                }
+                for name in ("SLURM_JOB_ID", "VC_MASTER_HOSTS"):
+                    env.pop(name, None)
+                try:
+                    result = subprocess.run(
+                        ["bash", "-c", 'source "$STRAGGLER_OBSERVER_ROOT/scripts/install-straggler-observer.sh"'],
+                        env=env, capture_output=True, text=True, timeout=15)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    analyzer = json.loads((root / "analyzer.json").read_text())
+                    agent = json.loads((root / "node-agent.json").read_text())
+                    args = analyzer["args"]
+                    for flag, value in zip(
+                        ("--window-timeout-ms", "--iteration-correlation-wait-ms", "--max-iteration-states"),
+                        expected[:3],
+                    ):
+                        self.assertEqual(args.count(flag), 1)
+                        self.assertEqual(args[args.index(flag) + 1], value)
+                    self.assertEqual((analyzer["stats"], agent["stats"]), (expected[3], expected[3]))
+                    self.assertEqual(analyzer["debug"], expected[4])
+                    self.assertEqual("--auto-debug-records" in args, expected[4] == "auto")
+                    self.assertNotIn("--debug-records", args)
+                    for flag, value in (("--batch-size", "64"), ("--flush-ms", "250"),
+                                        ("--max-frame-bytes", "65536"), ("--send-queue-capacity", "256"),
+                                        ("--priority-queue-capacity", "64")):
+                        self.assertEqual(agent["args"][agent["args"].index(flag) + 1], value)
+                finally:
+                    for role in ("agent", "analyzer"):
+                        pid_file = Path("/tmp") / ("straggler-" + role + "-" + job_id + ".pid")
+                        if pid_file.exists():
+                            with contextlib.suppress(ProcessLookupError):
+                                os.kill(int(pid_file.read_text()), signal.SIGTERM)
+                            pid_file.unlink()
+                    (Path("/tmp") / ("straggler-analyzer-" + job_id + ".log-path")).unlink(missing_ok=True)
 
     def test_installer_falls_back_only_to_enabled_user_site_and_reports_failure(self):
         with tempfile.TemporaryDirectory(dir=self.root) as directory:

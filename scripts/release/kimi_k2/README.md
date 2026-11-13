@@ -140,6 +140,9 @@ prints the actual directory as `logs=...`. Useful overrides:
 - `STRAGGLER_MAX_PENDING_COHORTS` (default 0 = topology-derived)
 - `STRAGGLER_MAX_FINALIZED_TOMBSTONES` (default 0 = cohort-rate/TTL-derived)
 - `STRAGGLER_MAX_RANK_HISTORIES` (default 0 = world-size-derived, clamped to 200000..500000)
+- `STRAGGLER_MAX_ITERATION_STATES` (default 50000; also limits pending per-rank device evidence windows)
+- `STRAGGLER_WINDOW_TIMEOUT_MS` (default 60000; waits for cohort ranks to arrive)
+- `STRAGGLER_ITERATION_CORRELATION_WAIT_MS` (default 65000; waits for iteration evidence before diagnosis)
 - `STRAGGLER_ITERATION_TOP_K` (default 3 distinct ranks)
 - `STRAGGLER_ITERATION_FORWARD_TOP_K` (default 12 forward-path ranks, kept separate from downstream waits)
 - `STRAGGLER_ITERATION_AUXILIARY_TOP_K` (default 3 optimizer/device-synchronization ranks)
@@ -163,10 +166,41 @@ prints the actual directory as `logs=...`. Useful overrides:
 - `STRAGGLER_DINGTALK_CHART_DIR` (default: the same directory as `analyzer.log` with the release launcher)
 - `STRAGGLER_DINGTALK_CHART_BASE_URL` (optional HTTP(S) directory URL serving the same PNG filenames;
   required for inline images with a Webhook-only robot)
+- `STRAGGLER_WANDB_ENABLED` (default false; starts one fail-open exporter on rank 0)
+- `STRAGGLER_WANDB_PYTHON` (optional Python 3.10+ interpreter with `wandb>=0.25,<0.32` installed)
+- `STRAGGLER_WANDB_RUN_NAME`, `STRAGGLER_WANDB_GROUP`, `STRAGGLER_WANDB_TAGS` (optional run display metadata)
+- `WANDB_PROJECT` (default `straggler-observer`), `WANDB_ENTITY`, `WANDB_API_KEY`, `WANDB_BASE_URL`, `WANDB_MODE`
 - `STRAGGLER_DEBUG_RECORDS` (`0`, `1`, or `auto`; default 0)
+- `MCORE_STRAGGLER_STATS_EVERY_WINDOWS` (default 10; 0 disables periodic per-rank collection statistics)
 - `STRAGGLER_AUTO_DEBUG_BUFFER_BYTES` (default 67108864)
 - `STRAGGLER_AUTO_DEBUG_RECOVERY_ITERATIONS` (default 3)
 - `STRAGGLER_AUTO_DEBUG_POST_ALERT_ITERATIONS` (deprecated compatibility option; capture continues until recovery)
+
+The release launcher enables rank propagation analysis and writes
+`straggler-propagation-<hash>.dot` snapshots to the same directory as the PNG charts
+(`STRAGGLER_DINGTALK_CHART_DIR`, default: beside `analyzer.log`). Snapshots update when
+the propagation graph changes. Restart the analyzer to apply these launch settings;
+sourcing the installer again reuses an existing analyzer process.
+
+The 60s cohort timeout and 65s correlation wait target a single 10,240-rank
+Kimi job with a 25s reporting interval and up to 50s delayed evidence. This
+combination passed the production-region simulation; it also delays diagnosis
+and retains device evidence longer. Multiple jobs sharing an analyzer or faster
+iterations may exceed the default 50,000 device-window limit. Tune
+`STRAGGLER_MAX_ITERATION_STATES` against rank count, job count and overlapping
+iterations, and monitor capacity-eviction counters. Collection batch, flush and
+queue defaults are unchanged. For the tested 32-rank topology with approximately
+12s delayed evidence, a shorter wait can be selected before sourcing:
+
+```bash
+export STRAGGLER_WINDOW_TIMEOUT_MS=5000
+export STRAGGLER_ITERATION_CORRELATION_WAIT_MS=15000
+```
+
+Raw records are off by default; enable `STRAGGLER_DEBUG_RECORDS=auto` explicitly
+when collecting diagnostic evidence. Per-rank collection statistics are emitted
+every 10 windows by default so queue-full, Event-timeout and sink drops remain
+observable. At 25s per iteration this is approximately once every 250s per rank.
 
 Charts compare all sampled ranks in affected PP stages with the same rank's median of up to four
 previous healthy iterations. They include peers outside the machine Top 3, paginate automatically,
@@ -178,6 +212,39 @@ image server can serve `STRAGGLER_DINGTALK_CHART_DIR` at `STRAGGLER_DINGTALK_CHA
 A Webhook alone cannot upload local PNGs. Text alerts still send if chart rendering fails.
 The chart directory retains at most 128 generated PNGs, without touching log files.
 
+W&B support is optional and does not change the release's Python 3.8+ training instrumentation.
+For the curated three-section view (overview, affected ranks, collapsed analyzer diagnostics),
+install `./python[wandb-workspace]` in a logged-in Python 3.10+ environment, then run
+`megatron-straggler-wandb-workspace --entity <team> --project straggler-observer` once.
+Open the printed workspace URL; the command creates a new view and preserves existing views.
+New runs include slowdown percentages and a dedicated affected-rank table. W&B-enabled launchers
+enable iteration timing with an 80% overrun threshold when no timing configuration was supplied.
+The table includes self-history ratios, peer ratios, PP/EP coordinates and evidence roles.
+Dedicated per-rank forward/local-compute curves show self-history evidence even for singleton
+cohorts whose peer ratio is always 1, without requiring DingTalk or PNG generation.
+Use `megatron-straggler-wandb-export --analyzer-log <log> --job-id <job> --once` to import
+an existing log into a new run and exit. Recreate the curated workspace and open its printed URL
+to see new panels; an old automatic view is not changed by updating the exporter.
+When enabled, the exporter itself requires Python 3.10+ and a preinstalled W&B SDK; the installer
+never downloads packages at job startup. It tails `analyzer.log` from a separate process and uploads
+iteration metrics, alerts, analyzer health, recent-event tables, and chart images to one independent
+run per exporter invocation, with a random ID and `resume=never` even when `JOB_ID` is reused.
+Display names have a random suffix and Artifacts are isolated by run ID. Restarting an exporter
+replays the current log from the beginning into a new run. PID files are scoped to the log directory.
+Raw metric lines are not logged individually; the analyzer log, suppressed-anomaly
+JSONL, and PNGs are attached as an Artifact after auto-debug capture stops and on graceful exporter
+shutdown. Missing dependencies, authentication, or network access only stop the exporter and are
+reported in `wandb-exporter.log`.
+
+```bash
+python3.10 -m pip install 'wandb>=0.25,<0.32'
+export STRAGGLER_WANDB_ENABLED=1
+export STRAGGLER_WANDB_PYTHON=python3.10
+export WANDB_PROJECT=straggler-observer
+export WANDB_API_KEY='<secret>'
+# Set WANDB_MODE=offline when the training cluster cannot reach W&B.
+```
+
 With `STRAGGLER_DEBUG_RECORDS=1`, Analyzer adds one `straggler_raw_metric` JSON line for every
 valid incoming `MetricRecord`, including all normal peer ranks rather than only anomaly output.
 The complete wire record is nested under `record`, with `agent_hostname` and `batch_sent_at_ns`
@@ -187,9 +254,10 @@ disable it after collecting a short diagnostic interval.
 
 With `STRAGGLER_DEBUG_RECORDS=auto`, Analyzer keeps a bounded 64 MiB pre-trigger ring buffer.
 The first accepted slow iteration starts output only for that JOB and replays that JOB's buffered
-records. Collection stops after three consecutive normal iterations or after the alert confirmation
-window plus three iterations. A sustained slowdown then stays in cooldown until recovery, preventing
-repeated unbounded log bursts. Search for `straggler_auto_debug_started`, `straggler_auto_debug_stopped`, and
+records. Collection stops after three consecutive normal iterations by default.
+A sustained slowdown continues writing raw records until recovery; the deprecated
+post-alert iteration option does not impose a capture-length limit. Search for
+`straggler_auto_debug_started`, `straggler_auto_debug_stopped`, and
 `straggler_auto_debug_records_dropped` to see the exact range and buffer eviction counters.
 
 All ranked alert entries mean **affected rank**, not proven fault source. DP2 pairwise output carries

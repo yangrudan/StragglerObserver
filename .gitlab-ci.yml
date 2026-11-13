@@ -43,6 +43,21 @@ python-test:
     paths:
       - dist/python-*/*.whl
 
+wandb-sdk-test:
+  stage: test
+  image: python:3.10-slim
+  parallel:
+    matrix:
+      - WANDB_VERSION: ["0.25.0", "0.31.0"]
+  variables:
+    MCORE_STRAGGLER_AUTO_INSTALL: "0"
+    STRAGGLER_TEST_WANDB_SDK: "1"
+    WANDB_MODE: "offline"
+  before_script:
+    - python -m pip install --disable-pip-version-check 'pytest>=8,<10' "wandb==$WANDB_VERSION" './python[wandb-workspace]'
+  script:
+    - python -m pytest -q python/tests/test_wandb_sdk.py python/tests/test_wandb_workspace.py python/tests/test_wandb_exporter.py
+
 rust-test:
   stage: test
   image: rust:1.88-bookworm

@@ -616,6 +616,130 @@ stats 的 `dingtalk` 对象会输出 `enabled`、`enqueued`、`sent`、`failed`�
 表示耗尽三次 HTTP 请求的失败轮数，并非消息已永久丢弃。补发是进程内 FIFO 语义；
 Analyzer 重启不会恢复内存队列，队列满时尚未接纳的新通知仍会计入 `dropped_queue_full`。
 
+### W&B 实时输出（可选）
+
+#### 三个区域的 Workspace 布局
+
+在 Python 3.10+ 且已登录 W&B 的环境中，从仓库根目录执行一次：
+
+```bash
+python -m pip install './python[wandb-workspace]'
+megatron-straggler-wandb-workspace \
+  --entity cookieyang1112-zhlab --project straggler-observer
+```
+
+命令创建名为 `Straggler Observer — 训练概览` 的新 Workspace 视图并输出链接。
+W&B SDK 支持 `>=0.25,<0.32`；布局工具使用 `wandb-workspaces>=0.4.2,<0.4.3`，
+同时兼容 0.25 的旧 GraphQL transport 与 0.31 的 service API，避免较新布局工具
+的依赖将已有 0.25 自动升级。0.4.0/0.4.1 直接导入 `wandb_gql`，不兼容 0.31。
+需要固定 0.25 时可安装：
+
+```bash
+python -m pip install 'wandb==0.25.0' './python[wandb-workspace]'
+```
+
+打开输出链接或在项目的 Workspace 视图选择器中选择该视图；原有视图不会被覆盖。
+重复执行会创建新的视图，因此每个项目通常只需执行一次。训练和 exporter 不需要
+`wandb-workspaces` 依赖；它只用于一次性设置网页布局，也适用于已有 run。
+
+布局按以下顺序展示，并关闭自动生成面板，避免内部指标重新铺满首页：
+
+- **训练概览**：置顶展开，显示实际/基线耗时、变慢百分比/阈值、超阈值状态和慢迭代诊断选中的 rank 数；横轴为训练 iteration。
+- **受影响 rank**：展开，显示最近 1000 条 rank 观测表、按 rank 绘制的前向/本地计算自身历史倍率，以及已有前向耗时 PNG。
+- **Analyzer 诊断**：默认折叠，显示常用接收、排队、错误、内存指标及完整事件表。
+
+`analyzer/*` 与 `debug/*` 仍上传，但禁止自动生成面板。诊断区域保留常用的七张图，
+其他内部指标可在需要时手动添加。`iteration/slowdown_pct=50` 表示比基线慢 50%，
+负值表示比基线快。受影响 rank 表只含异常观测，不是全部正常 rank 的连续采样。
+没有告警或 PNG 时对应区域可以为空；图表生成仍受现有 Analyzer 通知配置影响。
+
+专用表直接展示 `self_baseline_ratio`、`ratio`、PP/EP、`cohort_received`、
+`self_high_confidence`、`analysis_mode` 和 `attribution_role`。`ratio` 是 peer/cohort 倍率；
+比较组只有一个 rank 时恒为 1，此时重点看相对自身历史的 `self_baseline_ratio`。
+例如 `9.7` 表示 Analyzer 分析值约为该调用点正常历史的 9.7 倍；单位工作量模式下
+该倍率比较的是归一化耗时，不是直接比较原始毫秒。缺少历史时留空，不伪造基线。
+
+`affected_ranks/rank_<N>/<region>/self_baseline_ratio` 与 `elapsed_ms` 来自慢迭代的候选，
+由专用面板按正则合并为图，不自动展开为数百个面板。无需配置钉钉或生成 PNG 即可查看。
+这些曲线只有候选采样点，不覆盖全部正常 rank；无点不能当作正常或恢复证据。
+最多保留 256 条 rank/region 序列以限制指标基数，达到上限时记录
+`diagnosis/rank_series_limit_reached=1`；表格仍继续记录候选。
+`diagnosis/*` 的 rank 数仅统计选中的候选，并非全作业故障数；自身历史确认也不等于根因确认。
+
+启用 W&B 的启动脚本在未提供任何 iteration timing 配置时，自动启用基线学习，
+默认阈值为比基线慢 80%，保留显式配置。旧 run 缺少的百分比和专用 rank 表不能
+仅凭布局生成；可用更新后的 exporter 重新导入已有日志到独立新 run，无需重跑训练：
+
+```bash
+megatron-straggler-wandb-export \
+  --analyzer-log '/path/to/analyzer (23).log' \
+  --job-id jb-aitrain-164138959603522176 --once
+```
+
+沿用 `WANDB_API_KEY`、`WANDB_BASE_URL`、`WANDB_ENTITY`、`WANDB_PROJECT` 环境变量。
+`--once` 读取当前完整日志后刷新 Table/Artifact 并退出；未提供的 PNG 不会凭空生成。
+更新布局后重新执行 Workspace 创建命令并打开新链接，旧自动分组视图不会自动改版。
+
+可先预览布局而不联网：
+
+```bash
+PYTHONPATH=python/src python -m megatron_straggler_patch.wandb_workspace --dry-run
+```
+
+#### 安装和运行
+
+W&B exporter 是独立 Python 进程，只 tail `analyzer.log`，不进入训练 rank、Node Agent
+或 Analyzer 的接收与判定路径。基础 observer 仍支持 Python 3.8–3.15；只有启用 W&B
+时才要求 exporter 使用 Python 3.10 及以上并预装可选依赖：
+
+```bash
+python3.10 -m pip install './python[wandb]'
+
+export STRAGGLER_WANDB_ENABLED=1
+export STRAGGLER_WANDB_PYTHON=python3.10   # 未设置时使用 PYTHON_BIN/python3
+export WANDB_PROJECT=straggler-observer
+export WANDB_ENTITY=<team>                 # 可选
+export WANDB_API_KEY=<secret>              # 应由 Secret 注入
+```
+
+Kimi-K2 安装脚本以及仓库内 A100/MUSA 启动脚本只在 Analyzer 所在的 rank 0 启动一个
+exporter。Python 版本不足、`wandb` 未安装、认证失败或 exporter 退出时，只写
+`wandb-exporter.log`/stderr 警告，不改变训练、Agent 或 Analyzer 的返回值。作业启动
+期间不会自动执行 `pip install`。
+
+默认使用 W&B online 模式。无外网集群可沿用官方变量写到本地，实验结束后同步：
+
+```bash
+export WANDB_MODE=offline
+# 训练结束后，在有网络和凭据的环境执行：
+wandb sync /path/to/straggler-logs/JOB/TIMESTAMP/wandb/offline-run-*
+```
+
+自托管实例使用 `WANDB_BASE_URL`。run 默认名为 `straggler-$JOB_ID-<随机后缀>`，project 未设置时
+为 `straggler-observer`；可用 `STRAGGLER_WANDB_RUN_NAME`、
+`STRAGGLER_WANDB_GROUP` 和逗号分隔的 `STRAGGLER_WANDB_TAGS` 覆盖展示属性。
+每次启动 exporter 都生成随机独立 run ID，并设置 `resume=never`，即使 `JOB_ID` 相同
+也不会写入旧 run。自定义名称后也会添加随机后缀，方便在图例中区分。Group 默认仍为
+`JOB_ID`，仅用于分组，不合并数据。Artifact 名称同样按独立 run ID 隔离。
+`.wandb-exporter-state.json` 仅记录本次运行的游标用于诊断；重启不复用旧游标，
+而是将当前日志从开头读取到新 run。不同日志目录的 exporter 使用各自 PID 文件，
+不会因为 `JOB_ID` 相同而互相跳过启动。同一日志目录仍只启动一个 exporter。
+
+实时输出包括 iteration timing、NodeAlert、slowdown/diagnostic、设备退化、传播摘要、
+Analyzer 状态和新生成的 PNG。事件详情保存在最近 1000 行的 W&B Table 中。
+`straggler_raw_metric` 不逐条调用 `wandb.log()`；完整 `analyzer.log`、suppressed JSONL
+和图表在 auto-debug 停止及 exporter 正常退出时作为 Artifact 版本上传。因此 W&B
+项目应使用受控权限，上传内容保留 hostname、host_ip 和原始日志。
+
+也可绕过启动脚本手动运行：
+
+```bash
+megatron-straggler-wandb-export \
+  --analyzer-log /path/to/analyzer.log \
+  --job-id "$JOB_ID" \
+  --chart-dir /path/to/straggler-charts
+```
+
 ## 性能与失效边界
 
 - Python hook 将观测准备、上下文进入/退出和观测收尾与原训练调用分开。

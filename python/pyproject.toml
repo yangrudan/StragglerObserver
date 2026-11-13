@@ -26,6 +26,14 @@ classifiers = [
 megatron-straggler-launch = "megatron_straggler_patch.launcher:main"
 megatron-straggler-metax-launch = "megatron_straggler_patch.metax_launcher:main"
 megatron-straggler-x1w-launch = "megatron_straggler_patch.x1w_launcher:main"
+megatron-straggler-wandb-export = "megatron_straggler_patch.wandb_exporter:main"
+megatron-straggler-wandb-workspace = "megatron_straggler_patch.wandb_workspace:main"
+
+[project.optional-dependencies]
+wandb = ["wandb>=0.25,<0.32"]
+# 0.4.2 supports both the legacy (0.25) and service-API (0.31) GraphQL transports.
+# Later workspace releases require wandb>=0.28.2 and would upgrade 0.25 installations.
+wandb-workspace = ["wandb>=0.25,<0.32", "wandb-workspaces>=0.4.2,<0.4.3"]
 
 [tool.setuptools]
 py-modules = ["_megatron_straggler_bootstrap", "_megatron_straggler_release_startup"]
